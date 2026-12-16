@@ -21,11 +21,14 @@ db.execute("""CREATE TABLE IF NOT EXISTS users (
     status TEXT NOT NULL DEFAULT 'new',
     dob TEXT,
     updated_at TEXT NOT NULL,
-    review_message_ids TEXT
+    review_message_ids TEXT,
+    keep_review INTEGER NOT NULL DEFAULT 0
 )""")
 columns = {r[1] for r in db.execute("PRAGMA table_info(users)")}
 if "review_message_ids" not in columns:
     db.execute("ALTER TABLE users ADD COLUMN review_message_ids TEXT")
+if "keep_review" not in columns:
+    db.execute("ALTER TABLE users ADD COLUMN keep_review INTEGER NOT NULL DEFAULT 0")
 # Remove DOB values persisted by earlier versions. New submissions are not stored in SQLite.
 db.execute("UPDATE users SET dob=NULL")
 db.commit()
@@ -41,7 +44,13 @@ def set_user(uid, status, review_ids=None):
 
 
 def get_user(uid):
-    return db.execute("SELECT status,review_message_ids FROM users WHERE user_id=?", (uid,)).fetchone()
+    return db.execute("SELECT status,review_message_ids,keep_review FROM users WHERE user_id=?", (uid,)).fetchone()
+
+
+def set_keep_review(uid, keep):
+    db.execute("UPDATE users SET keep_review=?,updated_at=? WHERE user_id=?",
+               (1 if keep else 0, datetime.now(timezone.utc).isoformat(), uid))
+    db.commit()
 
 
 def get_status(uid):
@@ -242,7 +251,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         keyboard = InlineKeyboardMarkup([[
             InlineKeyboardButton("Approve", callback_data=f"approve:{uid}"),
             InlineKeyboardButton("Reject", callback_data=f"reject:{uid}")
-        ]])
+        ], [InlineKeyboardButton("Keep review messages", callback_data=f"retain:{uid}")]])
         m = await context.bot.send_photo(
             ADMIN_ID, selfie_file_id,
             caption=f"SELFIE · Applicant {uid}", reply_markup=keyboard)
@@ -270,14 +279,37 @@ async def admin_actions(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     action, uid_text = q.data.split(":", 1)
     uid = int(uid_text)
+    if action == "retain":
+        row = get_user(uid)
+        if not row or row[0] != "pending":
+            await q.answer("This application is no longer pending.", show_alert=True)
+            return
+        keep = not bool(row[2])
+        set_keep_review(uid, keep)
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Approve", callback_data=f"approve:{uid}"),
+            InlineKeyboardButton("Reject", callback_data=f"reject:{uid}")
+        ], [InlineKeyboardButton("Keep review messages: ON" if keep else "Keep review messages: OFF",
+                                 callback_data=f"retain:{uid}")]])
+        try:
+            await q.edit_message_reply_markup(reply_markup=keyboard)
+        except Exception:
+            log.exception("Could not update retention control for applicant %s", uid)
+        await q.answer("Review messages will be kept after the decision." if keep else "Review messages will be deleted after the decision.")
+        return
     if get_status(uid) != "pending":
         await q.answer("This application is no longer pending.", show_alert=True)
         return
     status = "approved" if action == "approve" else "rejected"
     await q.answer("Approved" if action == "approve" else "Rejected")
-    # Delete using the persisted message IDs before set_user clears that list.
-    await delete_review_messages(context, uid)
-    set_user(uid, status)
+    # Retention is an explicit administrator choice. Default is deletion.
+    row = get_user(uid)
+    keep_review = bool(row[2]) if row else False
+    if keep_review:
+        set_user(uid, status, json.loads(row[1] or "[]"))
+    else:
+        await delete_review_messages(context, uid)
+        set_user(uid, status)
     try:
         await q.edit_message_reply_markup(reply_markup=None)
     except Exception:
@@ -316,7 +348,7 @@ def main():
     app.add_handler(CommandHandler("pending", pending))
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(CallbackQueryHandler(consent_action, pattern=r"^consent:"))
-    app.add_handler(CallbackQueryHandler(admin_actions, pattern=r"^(approve|reject):"))
+    app.add_handler(CallbackQueryHandler(admin_actions, pattern=r"^(approve|reject|retain):"))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.run_polling()
