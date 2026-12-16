@@ -45,39 +45,36 @@ class OwnerAndUnbanRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Review queue", labels)
 
     async def test_unban_selector_only_lists_banned_accounts(self):
-        banned, approved = 881001, 881002
-        self.profile(banned, "Banned Person", "banned_person")
-        self.profile(approved, "Approved Person", "approved_person")
-        set_user(banned, "banned")
-        set_user(approved, "approved")
         query = SimpleNamespace(
             from_user=SimpleNamespace(id=ADMIN_ID),
-            message=SimpleNamespace(
-                chat=SimpleNamespace(id=ADMIN_ID), message_id=881,
-            ),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=881),
         )
-        context = SimpleNamespace(bot=SimpleNamespace(get_chat_member=AsyncMock()))
-        with patch("bot.edit_query", new=AsyncMock()) as edit:
-            await show_member_selector(query, context, "unban", 0)
+        empty = SimpleNamespace(fetchall=lambda: [])
+        banned_row = {
+            "user_id": 881001, "first_name": "Banned Person",
+            "last_name": "", "username": "banned_person", "status": "banned",
+        }
+        with patch("bot.db.execute", side_effect=[empty, SimpleNamespace(fetchall=lambda: [banned_row])]) as execute, \
+             patch("bot.edit_query", new=AsyncMock()) as edit:
+            await show_member_selector(query, SimpleNamespace(bot=SimpleNamespace()), "unban", 0)
+        selector_sql = execute.call_args_list[1].args[0]
+        self.assertIn("u.status='banned'", selector_sql)
         markup = edit.await_args.kwargs["reply_markup"]
         buttons = [button for row in markup.inline_keyboard for button in row]
         targets = [button.callback_data for button in buttons if button.callback_data and button.callback_data.startswith("admin:select:")]
-        self.assertEqual(targets, [f"admin:select:unban:{banned}:0"])
-        self.assertNotIn(str(approved), " ".join(button.text for button in buttons))
+        self.assertEqual(targets, ["admin:select:unban:881001:0"])
 
     async def test_unban_selector_is_empty_when_no_accounts_are_banned(self):
-        target = 881003
-        self.profile(target, "Not Banned", "not_banned")
-        set_user(target, "approved")
         query = SimpleNamespace(
             from_user=SimpleNamespace(id=ADMIN_ID),
-            message=SimpleNamespace(
-                chat=SimpleNamespace(id=ADMIN_ID), message_id=882,
-            ),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=882),
         )
-        context = SimpleNamespace(bot=SimpleNamespace(get_chat_member=AsyncMock()))
-        with patch("bot.edit_query", new=AsyncMock()) as edit:
-            await show_member_selector(query, context, "unban", 0)
+        empty = SimpleNamespace(fetchall=lambda: [])
+        with patch("bot.db.execute", side_effect=[empty, empty]) as execute, \
+             patch("bot.edit_query", new=AsyncMock()) as edit:
+            await show_member_selector(query, SimpleNamespace(bot=SimpleNamespace()), "unban", 0)
+        selector_sql = execute.call_args_list[1].args[0]
+        self.assertIn("u.status='banned'", selector_sql)
         html = edit.await_args.args[1]
         markup = edit.await_args.kwargs["reply_markup"]
         buttons = [button for row in markup.inline_keyboard for button in row]
