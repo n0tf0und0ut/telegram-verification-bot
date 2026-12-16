@@ -16,7 +16,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user)
+from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user)
 
 
 def open_secondary_connection():
@@ -37,7 +37,8 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
     def test_consent_screen_has_clear_hierarchy_and_minimal_disclosure(self):
         text = consent_text()
         self.assertIn("<h2>THE BUS STOP</h2>", text)
-        self.assertIn("18+", text)
+        self.assertIn("21+", text)
+        self.assertNotIn("18+", text)
         self.assertIn("date of birth", text)
         self.assertIn("driver's license", text)
         self.assertIn("selfie", text)
@@ -45,6 +46,17 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("not end-to-end encrypted", text)
         self.assertNotIn("authenticity", text)
         self.assertNotIn("liveness", text)
+
+    def test_dob_picker_is_button_only_for_year_month_and_day(self):
+        years = [button for row in dob_year_markup(2).inline_keyboard for button in row]
+        months = [button for row in dob_month_markup(2000).inline_keyboard for button in row]
+        days = [button for row in dob_day_markup(2000, 2).inline_keyboard for button in row]
+        self.assertTrue(any(button.callback_data == "user:dobyear:2006:2" for button in years))
+        self.assertTrue(any(button.callback_data == "user:dobmonth:2" for button in months))
+        self.assertTrue(any(button.callback_data == "user:dobday:29" for button in days))
+        self.assertFalse(any(button.text == "29" for row in dob_day_markup(2001, 2).inline_keyboard for button in row))
+        self.assertTrue(all(button.callback_data for button in years + months + days))
+
 
     def test_consent_actions_are_button_driven_and_concise(self):
         labels = [button.text for row in consent_markup().inline_keyboard for button in row]
