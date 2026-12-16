@@ -16,7 +16,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message)
+from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album)
 
 
 def open_secondary_connection():
@@ -133,6 +133,65 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("style", buttons[0][0])
         self.assertNotIn("style", buttons[1][0])
 
+
+    async def test_review_album_keeps_same_type_uploads_in_one_media_group(self):
+        api = AsyncMock(side_effect=[
+            [{"message_id": 8101}, {"message_id": 8102}],
+            True,
+        ])
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Approve", callback_data="admin:approve:1")]])
+        with patch("bot.telegram_api", api):
+            ids = await send_review_album(
+                10001,
+                ({"kind": "photo", "file_id": "license-photo"}, {"kind": "photo", "file_id": "selfie-photo"}),
+                "NEW APPLICATION", [], keyboard,
+            )
+        self.assertEqual(ids, [8101, 8102])
+        self.assertEqual(api.await_args_list[0].args[0], "sendMediaGroup")
+        media = api.await_args_list[0].args[1]["media"]
+        self.assertEqual([item["type"] for item in media], ["photo", "photo"])
+        self.assertEqual(media[0]["caption"], "NEW APPLICATION")
+        self.assertEqual(api.await_args_list[1].args[0], "editMessageReplyMarkup")
+
+    async def test_mixed_review_uploads_are_normalized_to_document_album(self):
+        class Download:
+            content = b"image-bytes"
+            def raise_for_status(self):
+                return None
+
+        class Response:
+            def raise_for_status(self):
+                return None
+            def json(self):
+                return {"ok": True, "result": [{"message_id": 8201}, {"message_id": 8202}]}
+
+        class Client:
+            def __init__(self):
+                self.posts = []
+            async def get(self, url):
+                self.download_url = url
+                return Download()
+            async def post(self, url, **kwargs):
+                self.posts.append((url, kwargs))
+                return Response()
+
+        client = Client()
+        api = AsyncMock(side_effect=[{"file_path": "photos/file.jpg"}, True])
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Approve", callback_data="admin:approve:2")]])
+        with patch("bot.API_CLIENT", client), patch("bot.telegram_api", api):
+            ids = await send_review_album(
+                10001,
+                ({"kind": "document", "file_id": "license-document"}, {"kind": "photo", "file_id": "selfie-photo"}),
+                "NEW APPLICATION", [], keyboard,
+            )
+        self.assertEqual(ids, [8201, 8202])
+        payload = client.posts[0][1]
+        import json
+        media = json.loads(payload["data"]["media"])
+        self.assertEqual([item["type"] for item in media], ["document", "document"])
+        self.assertEqual(media[0]["media"], "license-document")
+        self.assertEqual(media[1]["media"], "attach://review_image_1")
+        self.assertEqual(payload["files"]["review_image_1"][1], b"image-bytes")
 
     async def test_top_level_ui_message_is_edited_instead_of_duplicated(self):
         set_setting = __import__("bot").set_setting
