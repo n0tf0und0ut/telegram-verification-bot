@@ -495,9 +495,12 @@ async def retry_community_removals(context, limit=50):
         async with account_action_lock():
             # Read current task and status after acquiring the moderation lock.
             current = db.execute(
-                "SELECT attempts,action FROM community_removal_tasks WHERE user_id=?", (uid,)
+                "SELECT attempts,action,next_attempt_at FROM community_removal_tasks WHERE user_id=?", (uid,)
             ).fetchone()
             if not current:
+                continue
+            scheduled = current["next_attempt_at"]
+            if scheduled and datetime.fromisoformat(scheduled) > datetime.now(timezone.utc):
                 continue
             action = current["action"] or "remove"
             expected = "banned" if action == "ban" else "revoked"
