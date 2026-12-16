@@ -815,6 +815,66 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
 
+class CallbackFailurePathTests(unittest.IsolatedAsyncioTestCase):
+    def query(self, data, uid):
+        return SimpleNamespace(
+            data=data,
+            from_user=SimpleNamespace(id=uid),
+            message=SimpleNamespace(
+                message_id=99009,
+                chat=SimpleNamespace(id=uid),
+            ),
+            answer=AsyncMock(),
+        )
+
+    async def test_unknown_and_malformed_callbacks_are_visible_and_non_mutating(self):
+        user_id = 799993006
+        set_user(user_id, "new")
+        context = SimpleNamespace(bot=SimpleNamespace())
+        for data in ("user:unknown-action", "user:dobyear:not-a-number:2"):
+            query = self.query(data, user_id)
+            with self.subTest(callback=data), patch("bot.edit_query", AsyncMock()) as edit:
+                await callback_router(SimpleNamespace(callback_query=query), context)
+            query.answer.assert_awaited_once()
+            edit.assert_awaited_once()
+            self.assertEqual(get_status(user_id), "new")
+            self.assertEqual(get_session(user_id), (None, {}))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+    async def test_stale_day_callback_cannot_change_a_decided_account(self):
+        user_id = 799993007
+        set_user(user_id, "approved")
+        query = self.query("user:dobday:1", user_id)
+        with patch("bot.edit_query", AsyncMock()) as edit:
+            await callback_router(
+                SimpleNamespace(callback_query=query),
+                SimpleNamespace(bot=SimpleNamespace()),
+            )
+        query.answer.assert_awaited_once()
+        self.assertEqual(get_status(user_id), "approved")
+        self.assertEqual(get_session(user_id), (None, {}))
+        edit.assert_awaited_once()
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+    async def test_withdrawal_callback_cannot_reverse_an_administrator_decision(self):
+        user_id = 799993008
+        set_user(user_id, "approved", [99108])
+        query = self.query("user:delete", user_id)
+        with patch("bot.edit_query", AsyncMock()) as edit, patch("bot.delete_review_messages", AsyncMock()) as deletion:
+            await callback_router(
+                SimpleNamespace(callback_query=query),
+                SimpleNamespace(bot=SimpleNamespace()),
+            )
+        query.answer.assert_awaited_once()
+        self.assertEqual(get_status(user_id), "approved")
+        deletion.assert_not_awaited()
+        edit.assert_awaited_once()
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+
 class InvitationIdempotencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_delivery_is_suppressed_and_explicit_resend_works(self):
         user_id = 799993005
