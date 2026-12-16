@@ -1236,6 +1236,16 @@ async def show_pending(q, page=0):
 async def show_member_selector(q, context, action, page=0):
     """List identities known to the bot; IDs remain internal callback/database keys."""
     page = max(0, min(int(page), 10000))
+    legacy = db.execute(
+        """SELECT u.user_id FROM users u LEFT JOIN user_profiles p ON p.user_id=u.user_id
+           WHERE p.user_id IS NULL ORDER BY u.updated_at DESC LIMIT 40"""
+    ).fetchall()
+    for item in legacy:
+        try:
+            member = await context.bot.get_chat_member(CHANNEL_ID, item["user_id"])
+            record_profile(member.user)
+        except (TelegramError, AttributeError):
+            continue
     rows = db.execute(
         """SELECT p.user_id,p.first_name,p.last_name,p.username,
                   COALESCE(u.status,'new') AS status
