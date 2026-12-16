@@ -1271,7 +1271,11 @@ async def show_member_selector(q, context, action, page=0):
             record_profile(member.user)
         except (TelegramError, AttributeError):
             continue
-    status_filter = "AND u.status='banned'" if action == "unban" else ""
+    status_filter = (
+        "AND u.status='banned'" if action == "unban"
+        else "AND COALESCE(u.status,'new')<>'banned'" if action == "ban"
+        else ""
+    )
     rows = db.execute(
         f"""SELECT p.user_id,p.first_name,p.last_name,p.username,
                    COALESCE(u.status,'new') AS status
@@ -1311,6 +1315,7 @@ async def show_member_selector(q, context, action, page=0):
     }.get(action, "SELECT MEMBER")
     body = ("<p>Select a person by name.</p>" if rows else
             "<p>No banned members to unban.</p>" if action == "unban" else
+            "<p>No eligible people to ban.</p>" if action == "ban" else
             "<p>No eligible people are available yet. A person must first start a private chat with the bot, apply, or submit a join request.</p>")
     await edit_query(q, f"<h2>{heading}</h2>{body}", reply_markup=InlineKeyboardMarkup(buttons))
 
