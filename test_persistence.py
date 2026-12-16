@@ -14,7 +14,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (audit, clear_session, db, delete_message_tracked, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, retry_deletions, save_session, set_user)
+from bot import (audit, clear_session, db, delete_message_tracked, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, retry_deletions, save_session, send_invitation, set_user)
 
 
 def open_secondary_connection():
@@ -101,6 +101,30 @@ class PersistentWorkflowTests(unittest.TestCase):
         values = (row["actor_id"], row["target_id"], row["event"]) if isinstance(row, dict) else tuple(row)
         self.assertEqual(values, (10001, 700005, "trusted_authorized"))
 
+
+
+class InvitationDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invitation_is_persisted_and_delivery_status_is_updated(self):
+        user_id = 799991235
+
+        class FakeBot:
+            async def create_chat_invite_link(self, **kwargs):
+                return SimpleNamespace(invite_link="https://t.me/+unit-test")
+
+            async def send_message(self, *args, **kwargs):
+                return True
+
+        set_user(user_id, "approved", [], source="application")
+        result = await send_invitation(SimpleNamespace(bot=FakeBot()), user_id)
+        row = db.execute(
+            "SELECT invite_link,delivery_status FROM invite_links WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+        self.assertEqual(result, "sent")
+        self.assertEqual((row["invite_link"], row["delivery_status"]), ("https://t.me/+unit-test", "sent"))
+        db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
 
 
 class PostgresMigrationTests(unittest.TestCase):
