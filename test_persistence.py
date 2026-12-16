@@ -1736,7 +1736,7 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.unbanned, [target])
         task = db.execute("SELECT action,last_error FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone()
         self.assertEqual((task["action"], task["last_error"]), ("unban", "InviteRevocationPending"))
-        self.assertEqual(get_status(target), "new")
+        self.assertEqual(get_status(target), "unbanning")
         db.execute("DELETE FROM invite_links WHERE user_id=?", (target,))
         db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target,))
         db.execute("DELETE FROM users WHERE user_id=?", (target,))
