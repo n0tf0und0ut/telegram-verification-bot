@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+from age_check import parse_dob_and_age
 
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
@@ -174,13 +175,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     raw = update.message.text.strip()
     try:
-        dob = date.fromisoformat(raw)
-        if dob.isoformat() != raw:
-            raise ValueError()
-        today = datetime.now(timezone.utc).date()
-        if dob > today:
-            raise ValueError()
-        age = today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+        dob, age = parse_dob_and_age(raw, datetime.now(timezone.utc).date())
     except ValueError:
         await update.message.reply_text("Enter a valid date as YYYY-MM-DD (example: 2000-04-23).")
         return
