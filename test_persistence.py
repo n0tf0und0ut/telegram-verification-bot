@@ -18,7 +18,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router)
+from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router, transition_user)
 
 
 def open_secondary_connection():
@@ -534,6 +534,100 @@ class ButtonEndToEndTests(unittest.IsolatedAsyncioTestCase):
         pending_labels = [button.text for row in main_menu(799991239).inline_keyboard for button in row]
         self.assertIn("Withdraw request", pending_labels)
         db.execute("DELETE FROM users WHERE user_id=?", (799991239,))
+        db.commit()
+
+
+class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise every user/admin callback family through the real callback router."""
+
+    def query(self, data, uid, chat_id=None):
+        return SimpleNamespace(
+            data=data,
+            from_user=SimpleNamespace(id=uid),
+            message=SimpleNamespace(
+                message_id=99001,
+                chat=SimpleNamespace(id=chat_id if chat_id is not None else uid),
+            ),
+            answer=AsyncMock(),
+        )
+
+    async def test_user_callback_paths_execute_with_valid_state(self):
+        user_id = 799992001
+        cases = [
+            ("user:start", "new", None, {}),
+            ("user:resume", "new", "consent", {}),
+            ("user:consent", "new", "consent", {}),
+            ("user:dobyears:2", "new", "dob_year", {"year_page": 2}),
+            ("user:dobyear:1990:2", "new", "dob_year", {"year_page": 2}),
+            ("user:dobmonth:1", "new", "dob_month", {"dob_year": 1990, "year_page": 2}),
+            ("user:dobbackmonth", "new", "dob_day", {"dob_year": 1990, "dob_month": 1, "year_page": 2}),
+            ("user:dobday:1", "new", "dob_day", {"dob_year": 1990, "dob_month": 1, "year_page": 2}),
+            ("user:cancel", "new", "consent", {}),
+            ("user:status", "new", None, {}),
+        ]
+        for index, (data, status, stage, payload) in enumerate(cases):
+            uid = user_id + index
+            set_user(uid, status)
+            if stage:
+                save_session(uid, stage, payload)
+            query = self.query(data, uid)
+            with self.subTest(callback=data), patch("bot.edit_query", AsyncMock()):
+                await callback_router(SimpleNamespace(callback_query=query), SimpleNamespace(bot=SimpleNamespace()))
+            self.assertEqual(query.answer.await_count, 1)
+            db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_admin_callback_paths_execute_with_valid_state(self):
+        admin_id = 10001
+        target = 799992100
+        actions = [
+            "admin:home", "admin:pending:0", f"admin:applicant:{target}",
+            f"admin:approve:{target}", f"admin:reject:{target}", "admin:allow",
+            "admin:revoke", "admin:approved:0", f"admin:resend:{target}",
+            "admin:cleanup", "admin:audit", "admin:stats",
+        ]
+        from contextlib import ExitStack
+        for index, data in enumerate(actions):
+            uid = target + index
+            needs_pending = any(token in data for token in (":applicant:", ":approve:", ":reject:"))
+            set_user(uid, "pending" if needs_pending else "approved")
+            query = self.query(data, admin_id, admin_id)
+            context = SimpleNamespace(bot=SimpleNamespace())
+            with self.subTest(callback=data), ExitStack() as stack:
+                stack.enter_context(patch("bot.edit_query", AsyncMock()))
+                stack.enter_context(patch("bot.edit_ui_message", AsyncMock()))
+                stack.enter_context(patch("bot.delete_review_messages", AsyncMock()))
+                stack.enter_context(patch("bot.send_invitation", AsyncMock(return_value="sent")))
+                stack.enter_context(patch("bot.send_ui_message", AsyncMock()))
+                stack.enter_context(patch("bot.retry_deletions", AsyncMock()))
+                await callback_router(SimpleNamespace(callback_query=query), context)
+            self.assertEqual(query.answer.await_count, 1)
+            db.execute("DELETE FROM sessions WHERE user_id=?", (admin_id,))
+            db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM invite_links WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_non_admin_cannot_execute_admin_callbacks(self):
+        uid = 799992200
+        set_user(uid, "pending")
+        query = self.query("admin:approve:799992200", uid)
+        with patch("bot.edit_query", AsyncMock()) as edit:
+            await callback_router(SimpleNamespace(callback_query=query), SimpleNamespace(bot=SimpleNamespace()))
+        query.answer.assert_awaited_once_with("Not authorized.", show_alert=True)
+        edit.assert_not_awaited()
+        self.assertEqual(get_status(uid), "pending")
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
+    def test_compare_and_set_rejects_duplicate_or_stale_transitions(self):
+        uid = 799992201
+        set_user(uid, "pending", [99101])
+        self.assertTrue(transition_user(uid, "pending", "approved"))
+        self.assertFalse(transition_user(uid, "pending", "rejected"))
+        self.assertEqual(get_status(uid), "approved")
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
 
 if __name__ == "__main__":
