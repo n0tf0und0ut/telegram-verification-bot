@@ -1348,13 +1348,18 @@ async def expire_pending_applications(context, days=30):
     for stale in stale_submissions:
         if transition_user(stale["user_id"], "submitting", "new"):
             audit(ADMIN_ID, stale["user_id"], "submission_reservation_expired")
+    expired_count = 0
     for row in rows:
         uid = row["user_id"]
+        # Claim the pending state before touching administrator evidence.
+        # Approval, rejection, withdrawal, and expiration therefore compete
+        # through the same atomic compare-and-set; a losing expiry is inert.
+        if not transition_user(uid, "pending", "expired"):
+            continue
         await delete_review_messages(context, uid)
-        remaining = json.loads(get_user(uid)["review_message_ids"] or "[]")
-        set_user(uid, "expired", remaining)
         audit(ADMIN_ID, uid, "application_expired")
-    return len(rows)
+        expired_count += 1
+    return expired_count
 
 
 async def maintenance_loop(app):
