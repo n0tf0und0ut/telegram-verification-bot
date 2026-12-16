@@ -20,7 +20,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, acquire_worker_lock)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, acquire_worker_lock, edit_ui_message)
 
 
 def open_secondary_connection():
@@ -84,6 +84,19 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             api.await_args.args[1]["text"], "02 / 03"
         )
+
+    async def test_identical_message_edit_is_treated_as_idempotent_success(self):
+        api = AsyncMock(side_effect=TelegramError("Bad Request: message is not modified"))
+        with patch("bot.telegram_api", api):
+            result = await edit_ui_message(700010, 456, "<h2>REQUEST STATUS</h2>", main_menu(700010))
+        self.assertIsNone(result)
+        api.assert_awaited_once()
+
+    async def test_message_edit_still_raises_real_telegram_errors(self):
+        api = AsyncMock(side_effect=TelegramError("Bad Request: message to edit not found"))
+        with patch("bot.telegram_api", api):
+            with self.assertRaisesRegex(TelegramError, "message to edit not found"):
+                await edit_ui_message(700010, 456, "<h2>REQUEST STATUS</h2>", main_menu(700010))
 
     async def test_applicant_prompt_recreates_missing_native_message(self):
         api = AsyncMock(side_effect=[
