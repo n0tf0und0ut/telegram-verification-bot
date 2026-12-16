@@ -1156,7 +1156,7 @@ async def _send_invitation_locked(context, uid, force=False):
         log.exception("Could not create invitation for approved account %s", uid)
         try:
             await send_ui_message(ADMIN_ID,
-                f"<h3>INVITATION CREATION FAILED</h3><p>Approved account <code>{uid}</code> could not receive an invite.</p><footer>Fix community invite permissions, then use Resend invitation.</footer>")
+                f"<h3>INVITATION CREATION FAILED</h3><p>{member_label(uid)}</p><footer>Fix community invite permissions, then use Resend invitation.</footer>")
         except TelegramError:
             log.exception("Could not alert administrator about invite creation failure")
         audit(ADMIN_ID, uid, "invitation_creation_failed", str(exc)[:500])
@@ -1203,7 +1203,7 @@ async def _send_invitation_locked(context, uid, force=False):
         log.exception("Could not deliver invitation to applicant %s", uid)
         try:
             await send_ui_message(ADMIN_ID,
-                f"<h3>INVITATION DELIVERY FAILED</h3><p>Account <code>{uid}</code></p>"
+                f"<h3>INVITATION DELIVERY FAILED</h3><p>{member_label(uid)}</p>"
                 f"<p><a href=\"{escape(link, quote=True)}\">Open invitation link</a></p>"
                 "<footer>Relay this controlled link manually. It expires in 24 hours.</footer>")
         except TelegramError:
@@ -1468,7 +1468,7 @@ async def admin_callback(q, context, action, parts):
         if not result["invite_revoked"]:
             details.append("The outstanding invitation could not be revoked; its join requests will still be declined.")
         await edit_query(q,
-            f"<h2>ACCESS REVOKED</h2><p>Account <code>{target}</code>.</p><footer>{escape(' '.join(details))}</footer>",
+            f"<h2>ACCESS REVOKED</h2><p><b>{member_label(target)}</b>.</p><footer>{escape(' '.join(details))}</footer>",
             reply_markup=admin_menu())
     elif action == "revoke_cancel":
         stage, _ = get_session(uid)
@@ -1489,7 +1489,7 @@ async def admin_callback(q, context, action, parts):
         clear_session(uid)
         result = await ban_account(context, target, actor_id=uid)
         message = "Permanent ban applied." if result["banned"] else "Ban is queued for retry; the account remains unauthorized."
-        await edit_query(q, f"<h2>BAN RESULT</h2><p>Account <code>{target}</code></p><p>{escape(message)}</p>", reply_markup=admin_menu())
+        await edit_query(q, f"<h2>BAN RESULT</h2><p><b>{member_label(target)}</b></p><p>{escape(message)}</p>", reply_markup=admin_menu())
     elif action == "ban_cancel":
         stage, _ = get_session(uid)
         if stage == "admin_ban_confirm":
@@ -1541,7 +1541,7 @@ async def admin_callback(q, context, action, parts):
     elif action == "audit":
         rows = db.execute("SELECT target_id,event,created_at FROM audit_events ORDER BY id DESC LIMIT 25").fetchall()
         body = ("<ul>" + "".join(
-            f"<li>{r['created_at'][:16]} · {escape(r['event'])} · <code>{r['target_id']}</code></li>" for r in rows
+            f"<li>{r['created_at'][:16]} · {escape(r['event'])} · {member_label(r['target_id'])}</li>" for r in rows
         ) + "</ul>") if rows else "<p>No recorded activity.</p>"
         await edit_query(q, "<h2>ACTIVITY LOG</h2><hr/>" + body, reply_markup=admin_back())
     elif action == "stats":
