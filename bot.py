@@ -633,7 +633,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             remaining = json.loads(get_user(uid)["review_message_ids"] or "[]")
             set_user(uid, "new", remaining)
         await q.edit_message_text(
-            "Your application state was cleared. Failed Telegram deletions are queued for automatic retry. "
+            "<b>APPLICATION DATA CLEARED</b>\nFailed Telegram deletions are queued for automatic retry. "
             "Telegram copies, screenshots, downloads, or administrator-saved copies may remain outside the bot's control.",
             reply_markup=main_menu(uid))
 
@@ -648,7 +648,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stage, _ = get_session(uid)
         if stage in ("admin_allow", "admin_revoke"):
             if not raw.isdigit():
-                await update.message.reply_text("That is not a numeric Telegram user ID. Try again or use Cancel.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
+                await update.message.reply_text("<b>INVALID ID</b>\nEnter a numeric Telegram user ID, or cancel.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
                 return
             target = int(raw)
             clear_session(uid)
@@ -706,7 +706,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     save_session(uid, "license", payload)
     await update.effective_chat.send_message(
         "<b>02 / 03</b>  ·  <b>DRIVER'S LICENSE</b>\n\nSend a clear photo of the FRONT of your driver's license. "
-        "Make sure the date of birth and ID photo are readable.", reply_markup=cancel_button())
+        "The date of birth and ID photo must be readable.", reply_markup=cancel_button())
 
 
 async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, file_ref):
@@ -726,7 +726,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         save_session(uid, "selfie", payload)
         await update.effective_chat.send_message(
             "<b>03 / 03</b>  ·  <b>SELFIE</b>\n\nSend a clear, recent selfie with your face fully visible. "
-            "You may send it as a photo or as an image file to preserve original quality.",
+            "<i>Send as a photo or image file to preserve original quality.</i>",
             reply_markup=cancel_button())
         return
     license_file = payload.get("license_file")
@@ -835,7 +835,7 @@ async def maintenance_loop(app):
         except Exception:
             log.exception("Scheduled privacy maintenance failed")
             try:
-                await app.bot.send_message(ADMIN_ID, "ALERT · Scheduled privacy cleanup failed. Check service logs.")
+                await app.bot.send_message(ADMIN_ID, "<b>ALERT · PRIVACY CLEANUP FAILED</b>\nCheck service logs.")
             except TelegramError:
                 pass
 
@@ -845,7 +845,7 @@ async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     log.error("Unhandled bot exception: %s", type(error).__name__, exc_info=(type(error), error, error.__traceback__))
     try:
         await context.bot.send_message(ADMIN_ID,
-            f"BOT ERROR · {type(error).__name__}. Check service logs for details.")
+            f"<b>BOT ERROR</b>  <code>{type(error).__name__}</code>\nCheck service logs for details.")
     except TelegramError:
         log.exception("Could not deliver error alert to administrator")
 
