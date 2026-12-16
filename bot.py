@@ -435,7 +435,7 @@ async def send_home(message, uid, edit=False):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
-        await update.effective_message.reply_text("<b>OPEN THE BOT PRIVATELY</b>\nThis verification flow only works in a private chat.")
+        await send_ui_message(update.effective_chat.id, "<h3>OPEN THE BOT PRIVATELY</h3><p>This verification flow only works in a private chat.</p>")
         return
     uid = update.effective_user.id
     if is_admin(uid):
@@ -524,18 +524,18 @@ async def send_invitation(context, uid):
     except TelegramError as exc:
         log.exception("Could not create invitation for approved account %s", uid)
         try:
-            await context.bot.send_message(ADMIN_ID,
-                f"ALERT · Account {uid} is approved, but invite creation failed. Use Resend invite after fixing channel permissions.")
+            await send_ui_message(ADMIN_ID,
+                f"<h3>INVITATION CREATION FAILED</h3><p>Approved account <code>{uid}</code> could not receive an invite.</p><footer>Fix community invite permissions, then use Resend invitation.</footer>")
         except TelegramError:
             log.exception("Could not alert administrator about invite creation failure")
         audit(ADMIN_ID, uid, "invitation_creation_failed", str(exc)[:500])
         return "creation_failed"
     try:
-        await context.bot.send_message(uid,
-            "<b>ACCESS APPROVED</b>  <code>18+</code>\n\n"
-            "Your private invitation is ready. It expires in 24 hours.\n\n"
-            f"<a href=\"{escape(link, quote=True)}\">Request entry to The Bus Stop</a>\n\n"
-            "<i>Admission is matched to the Telegram account approved by the administrator.</i>")
+        await send_ui_message(uid,
+            "<h2>ACCESS APPROVED</h2>"
+            "<p>Your private invitation is ready. It expires in 24 hours.</p>"
+            f"<p><a href=\"{escape(link, quote=True)}\">Request entry to The Bus Stop</a></p>"
+            "<footer>Admission is matched to the Telegram account approved by the administrator.</footer>")
         db.execute("UPDATE invite_links SET delivery_status='sent',updated_at=? WHERE user_id=?", (now(), uid))
         db.commit()
         audit(ADMIN_ID, uid, "invitation_sent")
@@ -543,8 +543,10 @@ async def send_invitation(context, uid):
     except TelegramError as exc:
         log.exception("Could not deliver invitation to applicant %s", uid)
         try:
-            await context.bot.send_message(ADMIN_ID,
-                f"Invitation delivery to {uid} failed. Relay this controlled join-request link manually:\n{link}")
+            await send_ui_message(ADMIN_ID,
+                f"<h3>INVITATION DELIVERY FAILED</h3><p>Account <code>{uid}</code></p>"
+                f"<p><a href=\"{escape(link, quote=True)}\">Open invitation link</a></p>"
+                "<footer>Relay this controlled link manually. It expires in 24 hours.</footer>")
         except TelegramError:
             log.exception("Could not deliver invitation fallback to administrator")
         db.execute("UPDATE invite_links SET delivery_status='failed',updated_at=? WHERE user_id=?", (now(), uid))
@@ -626,14 +628,14 @@ async def admin_callback(q, context, action, parts):
         audit(uid, applicant, status)
         if status == "approved":
             delivery = await send_invitation(context, applicant)
-            message = f"Applicant {applicant}: APPROVED. Invitation {delivery}."
+            message = f"<p><b>Applicant {applicant}</b> · APPROVED</p><footer>Invitation delivery: {escape(delivery)}.</footer>"
         else:
             try:
-                await context.bot.send_message(applicant, "<b>APPLICATION NOT APPROVED</b>\nContact the administrator if you believe this is an error.")
+                await send_ui_message(applicant, "<h2>APPLICATION NOT APPROVED</h2><p>Contact the administrator if you believe this is an error.</p>")
             except TelegramError as exc:
                 log.warning("Could not notify rejected applicant %s: %s", applicant, exc)
             message = f"Applicant {applicant}: REJECTED."
-        await context.bot.send_message(ADMIN_ID, message, reply_markup=admin_back())
+        await send_ui_message(ADMIN_ID, message, admin_back())
     elif action in ("allow", "revoke"):
         save_session(uid, "admin_" + action)
         await edit_query(q, 
@@ -758,10 +760,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 link = await invitation_for(context, target)
                 db.execute("UPDATE invite_links SET delivery_status='manual',updated_at=? WHERE user_id=?", (now(), target))
                 db.commit()
-                await send_ui_message(update.effective_chat.id, 
-                    f"Account {target} is authorized as a trusted exception. They do not need to start or message the bot. "
-                    f"Send them this controlled join-request link yourself (valid 24 hours):\n{link}",
-                    reply_markup=admin_menu())
+                await send_ui_message(update.effective_chat.id,
+                    f"<h2>TRUSTED ACCOUNT AUTHORIZED</h2><p><code>{target}</code> does not need to start or message the bot.</p>"
+                    f"<p><a href=\"{escape(link, quote=True)}\">Open 24-hour join-request link</a></p>"
+                    "<footer>Share this link with the authorized account.</footer>",
+                    admin_menu())
             else:
                 await delete_review_messages(context, target)
                 invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target,)).fetchone()
@@ -781,7 +784,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 except TelegramError:
                     log.exception("Could not remove revoked user %s", target)
                     detail = " Future join requests will be declined; removal could not be confirmed."
-                await send_ui_message(update.effective_chat.id, f"Access revoked for {target}.{detail}", reply_markup=admin_menu())
+                await send_ui_message(update.effective_chat.id,
+                    f"<h2>ACCESS REVOKED</h2><p>Account <code>{target}</code>.</p><footer>{escape(detail.strip())}</footer>",
+                    admin_menu())
             return
         return
 
@@ -820,7 +825,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     if is_admin(uid):
         return
     if update.effective_chat.type != "private":
-        await send_ui_message(update.effective_chat.id, "Continue verification in a private chat with the bot.")
+        await send_ui_message(update.effective_chat.id, "<h3>PRIVATE CHAT REQUIRED</h3><p>Continue verification in a private chat with this bot.</p>")
         return
     await delete_message_tracked(context, uid, update.message.message_id, "applicant_identity_upload")
     stage, payload = get_session(uid)
@@ -849,13 +854,12 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     username = "@" + user.username if user.username else "(no username)"
     review_ids = []
     try:
-        m = await context.bot.send_message(
-            ADMIN_ID, "<b>NEW APPLICATION</b>  <code>18+</code>\n\n"
-            f"<b>Name</b>  {escape(user.full_name)}\n<b>Username</b>  {escape(username)}\n"
-            f"<b>Telegram ID</b>  <code>{uid}</code>\n"
-            f"<b>Date of birth</b>  <code>{escape(dob)}</code>\n\n"
-            "<i>Manual review only. Document authenticity and liveness are not verified.</i>")
-        review_ids.append(m.message_id)
+        m = await send_ui_message(
+            ADMIN_ID, "<h2>NEW APPLICATION</h2><p><b>Name</b> · " + escape(user.full_name) + "</p>"
+            f"<p><b>Username</b> · {escape(username)}</p><p><b>Telegram ID</b> · <code>{uid}</code></p>"
+            f"<p><b>Date of birth</b> · <code>{escape(dob)}</code></p>"
+            "<footer>Manual review only. Document authenticity and liveness are not verified.</footer>")
+        review_ids.append(m["message_id"])
         for label, asset in (("LICENSE FRONT", license_file), ("SELFIE", file_ref)):
             if asset["kind"] == "document":
                 m = await context.bot.send_document(ADMIN_ID, asset["file_id"], caption=f"{label} · Applicant {uid}")
@@ -867,13 +871,15 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
              InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
         ])
         try:
-            await context.bot.edit_message_caption(chat_id=ADMIN_ID, message_id=review_ids[-1],
-                caption=f"SELFIE · Applicant {uid}", reply_markup=keyboard)
+            await telegram_api("editMessageCaption", {
+                "chat_id": ADMIN_ID, "message_id": review_ids[-1],
+                "caption": f"SELFIE · Applicant {uid}",
+                "reply_markup": rich_reply_markup(keyboard),
+            })
         except TelegramError:
             log.exception("Could not attach decision buttons to applicant %s selfie", uid)
-            m = await context.bot.send_message(ADMIN_ID, f"Decision controls for applicant {uid}:",
-                reply_markup=keyboard)
-            review_ids.append(m.message_id)
+            m = await send_ui_message(ADMIN_ID, f"<p>Decision controls · Applicant <code>{uid}</code></p>", keyboard)
+            review_ids.append(m["message_id"])
         set_user(uid, "pending", review_ids)
         clear_session(uid)
         audit(uid, uid, "application_submitted")
@@ -953,7 +959,7 @@ async def maintenance_loop(app):
         except Exception:
             log.exception("Scheduled privacy maintenance failed")
             try:
-                await app.bot.send_message(ADMIN_ID, "<b>ALERT · PRIVACY CLEANUP FAILED</b>\nCheck service logs.")
+                await send_ui_message(ADMIN_ID, "<h3>PRIVACY CLEANUP FAILED</h3><p>Check service logs.</p>")
             except TelegramError:
                 pass
 
@@ -962,8 +968,8 @@ async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     error = context.error
     log.error("Unhandled bot exception: %s", type(error).__name__, exc_info=(type(error), error, error.__traceback__))
     try:
-        await context.bot.send_message(ADMIN_ID,
-            f"<b>BOT ERROR</b>  <code>{type(error).__name__}</code>\nCheck service logs for details.")
+        await send_ui_message(ADMIN_ID,
+            f"<h3>BOT ERROR</h3><p><code>{type(error).__name__}</code></p><footer>Check service logs for details.</footer>")
     except TelegramError:
         log.exception("Could not deliver error alert to administrator")
 
