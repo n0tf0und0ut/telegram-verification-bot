@@ -89,11 +89,15 @@ def migrate(sqlite_path, database_url):
                 counts["sessions"] = len(rows)
 
             if table_exists(source, "settings"):
-                rows = source.execute("SELECT key,value FROM settings").fetchall()
-                cur.executemany(
-                    "INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO NOTHING",
-                    [tuple(r) for r in rows],
-                )
+                rows = [
+                    tuple(r) for r in source.execute("SELECT key,value FROM settings").fetchall()
+                    if r["key"] not in {"verification_channel_id", "verification_post_id"}
+                ]
+                if rows:
+                    cur.executemany(
+                        "INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO NOTHING",
+                        rows,
+                    )
                 counts["settings"] = len(rows)
 
             if table_exists(source, "deletion_tasks"):
