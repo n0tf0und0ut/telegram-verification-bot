@@ -148,6 +148,20 @@ def cancel_button():
     return InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="user:cancel")]])
 
 
+def consent_text():
+    return (
+        "AGE VERIFICATION · 18+\n\n"
+        "To request access, you must be at least 18.\n\n"
+        "You will submit your date of birth, a photo of the FRONT of your driver's license, "
+        "and a selfie showing your face.\n\n"
+        "Your materials go directly to the administrator for manual review. "
+        "The bot does not authenticate documents or perform liveness checks. "
+        "Telegram bot chats are not end-to-end encrypted. "
+        "The administrator may view or save submitted materials.\n\n"
+        "Continue only if you consent."
+    )
+
+
 def consent_markup():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("I agree — continue", callback_data="user:consent")],
@@ -198,7 +212,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Your application was not approved." if status == "rejected" else "Your access authorization has been revoked.",
             reply_markup=main_menu(uid))
     else:
-        await send_home(update.effective_message, uid)
+        if context.args and context.args[0] == "verify":
+            clear_session(uid)
+            save_session(uid, "consent")
+            await update.message.reply_text(consent_text(), reply_markup=consent_markup())
+        else:
+            await send_home(update.effective_message, uid)
 
 
 async def delete_review_messages(context, uid):
@@ -232,13 +251,7 @@ async def begin_verification(q, uid):
         return
     clear_session(uid)
     save_session(uid, "consent")
-    await q.edit_message_text(
-        "AGE VERIFICATION · 18+\n\nTo request access, you must be at least 18.\n\n"
-        "You will submit your date of birth, a photo of the FRONT of your driver's license, "
-        "and a selfie showing your face.\n\nYour materials go directly to the administrator for manual review. "
-        "The bot does not authenticate documents or perform liveness checks. Telegram bot chats are not end-to-end encrypted. "
-        "The administrator may view or save submitted materials.\n\nContinue only if you consent.",
-        reply_markup=consent_markup())
+    await q.edit_message_text(consent_text(), reply_markup=consent_markup())
 
 
 async def show_pending(q, page=0):
