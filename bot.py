@@ -584,9 +584,11 @@ async def show_pending(q, page=0):
     if nav:
         buttons.append(nav)
     buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
-    body = "\n".join(f"<code>{r['user_id']}</code>  ·  {r['updated_at'][:16]}" for r in rows) or "<i>No applications are waiting.</i>"
-    await edit_query(q, "<b>REVIEW QUEUE</b>\n<i>Awaiting administrator decision</i>\n\n" + body,
-                              reply_markup=InlineKeyboardMarkup(buttons))
+    body = ("<ul>" + "".join(
+        f"<li><code>{r['user_id']}</code> · {r['updated_at'][:16]}</li>" for r in rows
+    ) + "</ul>") if rows else "<p>No applications are waiting.</p>"
+    await edit_query(q, "<h2>REVIEW QUEUE</h2><p>Awaiting administrator decision</p><hr/>" + body,
+                     reply_markup=InlineKeyboardMarkup(buttons))
 
 
 async def admin_callback(q, context, action, parts):
@@ -612,10 +614,10 @@ async def admin_callback(q, context, action, parts):
             [InlineKeyboardButton("Back to pending", callback_data="admin:pending:0")],
         ])
         await edit_query(q, 
-            f"<b>APPLICATION</b>  <code>{applicant}</code>\n"
-            f"<i>Pending · {row['updated_at'][:16]}</i>\n\n"
-            "The date of birth and images were delivered to this private admin chat.\n"
-            "Use the decision controls attached to the submission.",
+            f"<h2>APPLICATION · <code>{applicant}</code></h2>"
+            f"<p>Pending · {row['updated_at'][:16]}</p><hr/>"
+            "<p>The date of birth and images were delivered to this private admin chat.</p>"
+            "<footer>Use the decision controls attached to the submission.</footer>",
             reply_markup=keyboard)
     elif action in ("approve", "reject"):
         applicant = int(parts[2])
@@ -650,9 +652,11 @@ async def admin_callback(q, context, action, parts):
         rows = db.execute("SELECT user_id,source FROM users WHERE status='approved' ORDER BY updated_at DESC LIMIT 30").fetchall()
         buttons = [[InlineKeyboardButton(f"Resend invite · {r['user_id']}", callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
         buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
-        body = "\n".join(f"<code>{r['user_id']}</code>  ·  {escape(r['source'])}" for r in rows) or "<i>No approved accounts.</i>"
-        await edit_query(q, "<b>APPROVED ACCOUNTS</b>\n<i>Resend an invitation when needed.</i>\n\n" + body,
-                                  reply_markup=InlineKeyboardMarkup(buttons))
+        body = ("<ul>" + "".join(
+            f"<li><code>{r['user_id']}</code> · {escape(r['source'])}</li>" for r in rows
+        ) + "</ul>") if rows else "<p>No approved accounts.</p>"
+        await edit_query(q, "<h2>APPROVED ACCOUNTS</h2><p>Resend an invitation when needed.</p><hr/>" + body,
+                         reply_markup=InlineKeyboardMarkup(buttons))
     elif action == "resend":
         target = int(parts[2])
         if get_status(target) != "approved":
@@ -666,12 +670,16 @@ async def admin_callback(q, context, action, parts):
         await edit_query(q, f"<b>PRIVACY CLEANUP</b>\nOutstanding deletion tasks: <code>{remaining}</code>.", reply_markup=admin_back())
     elif action == "audit":
         rows = db.execute("SELECT target_id,event,created_at FROM audit_events ORDER BY id DESC LIMIT 25").fetchall()
-        body = "\n".join(f"{r['created_at'][:16]} · {r['event']} · {r['target_id']}" for r in rows) or "No recorded activity."
-        await edit_query(q, "<b>ACTIVITY LOG</b>\n\n" + body, reply_markup=admin_back())
+        body = ("<ul>" + "".join(
+            f"<li>{r['created_at'][:16]} · {escape(r['event'])} · <code>{r['target_id']}</code></li>" for r in rows
+        ) + "</ul>") if rows else "<p>No recorded activity.</p>"
+        await edit_query(q, "<h2>ACTIVITY LOG</h2><hr/>" + body, reply_markup=admin_back())
     elif action == "stats":
         rows = db.execute("SELECT status,COUNT(*) n FROM users GROUP BY status").fetchall()
-        body = "\n".join(f"{r['status']}: {r['n']}" for r in rows) or "No records."
-        await edit_query(q, "<b>VERIFICATION OVERVIEW</b>\n\n" + body, reply_markup=admin_back())
+        body = ("<ul>" + "".join(
+            f"<li><b>{escape(r['status'].title())}</b> · {r['n']}</li>" for r in rows
+        ) + "</ul>") if rows else "<p>No records.</p>"
+        await edit_query(q, "<h2>VERIFICATION OVERVIEW</h2><hr/>" + body, reply_markup=admin_back())
 
 
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
