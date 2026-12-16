@@ -30,7 +30,8 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 
 API_CLIENT = None
-INVITATION_LOCK = asyncio.Lock()
+INVITATION_LOCK = None
+INVITATION_LOCK_LOOP = None
 
 
 async def telegram_api(method, payload):
@@ -772,6 +773,11 @@ async def invitation_for(context, uid):
 async def send_invitation(context, uid, force=False):
     # The service runs one polling process; this lock makes duplicate callback
     # deliveries serialize around invitation creation and delivery.
+    global INVITATION_LOCK, INVITATION_LOCK_LOOP
+    loop = asyncio.get_running_loop()
+    if INVITATION_LOCK is None or INVITATION_LOCK_LOOP is not loop:
+        INVITATION_LOCK = asyncio.Lock()
+        INVITATION_LOCK_LOOP = loop
     async with INVITATION_LOCK:
         return await _send_invitation_locked(context, uid, force=force)
 
