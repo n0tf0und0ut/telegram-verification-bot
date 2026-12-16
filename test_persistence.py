@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import sqlite3
@@ -813,6 +814,45 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_status(uid), "approved")
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
+
+class InvitationIdempotencyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_duplicate_delivery_is_suppressed_and_explicit_resend_works(self):
+        user_id = 799993005
+        set_user(user_id, "approved", [])
+
+        class FakeBot:
+            def __init__(self):
+                self.created = 0
+
+            async def create_chat_invite_link(self, **kwargs):
+                self.created += 1
+                return SimpleNamespace(invite_link="https://t.me/+idempotency-test")
+
+        fake = FakeBot()
+        context = SimpleNamespace(bot=fake)
+        api = AsyncMock(return_value={"message_id": 3001})
+        with patch("bot.telegram_api", api):
+            first, second = await asyncio.gather(
+                send_invitation(context, user_id),
+                send_invitation(context, user_id),
+            )
+            self.assertEqual((first, second), ("sent", "already_sent"))
+            self.assertEqual(fake.created, 1)
+            self.assertEqual(api.await_count, 1)
+
+            resent = await send_invitation(context, user_id, force=True)
+            self.assertEqual(resent, "sent")
+            self.assertEqual(fake.created, 1)
+            self.assertEqual(api.await_count, 2)
+
+        row = db.execute(
+            "SELECT delivery_status FROM invite_links WHERE user_id=?", (user_id,)
+        ).fetchone()
+        self.assertEqual(row["delivery_status"], "sent")
+        db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
 
 class InvitationRevocationRaceTests(unittest.IsolatedAsyncioTestCase):
     async def test_link_created_during_revocation_is_revoked_not_delivered(self):
