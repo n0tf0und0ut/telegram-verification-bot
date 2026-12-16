@@ -643,7 +643,9 @@ class AdmissionRevocationSerializationTests(unittest.IsolatedAsyncioTestCase):
         return SimpleNamespace(
             chat_join_request=SimpleNamespace(
                 chat=SimpleNamespace(id=CHANNEL_ID),
-                from_user=SimpleNamespace(id=user_id),
+                from_user=SimpleNamespace(
+                    id=user_id, first_name="Test", last_name="Member", username=f"member{user_id}",
+                ),
             )
         )
 
