@@ -14,7 +14,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, main_menu, retry_deletions, save_session, send_invitation, set_user)
+from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, main_menu, retry_deletions, save_session, send_invitation, set_user)
 
 
 def open_secondary_connection():
@@ -51,6 +51,44 @@ class ApplicantInterfaceTests(unittest.TestCase):
     def test_applicant_home_has_direct_entry_button_and_status_control(self):
         labels = [button.text for row in main_menu(700008).inline_keyboard for button in row]
         self.assertEqual(labels[:2], ["Begin verification", "Application status"])
+
+
+    async def test_applicant_prompt_edits_existing_message_in_place(self):
+        class FakeBot:
+            def __init__(self):
+                self.edited = None
+                self.sent = False
+
+            async def edit_message_text(self, **kwargs):
+                self.edited = kwargs
+
+            async def send_message(self, **kwargs):
+                self.sent = True
+                return SimpleNamespace(message_id=999)
+
+        bot = FakeBot()
+        payload = {"prompt_message_id": 123}
+        result = await edit_prompt(
+            SimpleNamespace(bot=bot), 700009, payload, "<b>02 / 03</b>"
+        )
+        self.assertEqual(result, 123)
+        self.assertEqual(bot.edited["message_id"], 123)
+        self.assertFalse(bot.sent)
+
+    async def test_applicant_prompt_recreates_missing_message_and_remembers_id(self):
+        class FakeBot:
+            async def edit_message_text(self, **kwargs):
+                raise TelegramError("message to edit not found")
+
+            async def send_message(self, **kwargs):
+                return SimpleNamespace(message_id=1000)
+
+        payload = {"prompt_message_id": 456}
+        result = await edit_prompt(
+            SimpleNamespace(bot=FakeBot()), 700010, payload, "<b>Continue</b>"
+        )
+        self.assertEqual(result, 1000)
+        self.assertEqual(payload["prompt_message_id"], 1000)
 
 
 class PersistentWorkflowTests(unittest.TestCase):
