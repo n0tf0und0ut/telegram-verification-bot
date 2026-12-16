@@ -36,7 +36,8 @@ class Database:
         return self.connection.execute(sql, params)
 
     def commit(self):
-        self.connection.commit()
+        if self.backend == "sqlite":
+            self.connection.commit()
 
 
 if DATABASE_URL:
@@ -45,7 +46,7 @@ if DATABASE_URL:
     from psycopg.rows import dict_row
 
     db = Database(
-        psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=10),
+        psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=10, autocommit=True),
         "postgres",
     )
     BIGINT = "BIGINT"
