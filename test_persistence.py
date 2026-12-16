@@ -130,6 +130,10 @@ class PostgresMigrationTests(unittest.TestCase):
                     id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id INTEGER NOT NULL, target_id INTEGER NOT NULL,
                     event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL
                 );
+                CREATE TABLE invite_links (
+                    user_id INTEGER PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending'
+                );
             """)
             source.execute(
                 "INSERT INTO users VALUES(?,?,?,?,?,?,?)",
@@ -148,6 +152,10 @@ class PostgresMigrationTests(unittest.TestCase):
                 "INSERT INTO audit_events VALUES(?,?,?,?,?,?)",
                 (17, 10001, user_id, "approved", None, "2026-12-01T00:00:00+00:00"),
             )
+            source.execute(
+                "INSERT INTO invite_links VALUES(?,?,?,?,?)",
+                (user_id, "https://t.me/+migration", "2026-12-02T00:00:00+00:00", "2026-12-01T00:00:00+00:00", "failed"),
+            )
             source.commit()
             source.close()
 
@@ -159,17 +167,20 @@ class PostgresMigrationTests(unittest.TestCase):
                 setting = target.execute("SELECT value FROM settings WHERE key=%s", ("verification_channel_id",)).fetchone()
                 task = target.execute("SELECT reason FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456)).fetchone()
                 event = target.execute("SELECT event,target_id FROM audit_events WHERE id=%s", (17,)).fetchone()
+                invite = target.execute("SELECT delivery_status FROM invite_links WHERE user_id=%s", (user_id,)).fetchone()
                 self.assertEqual((user["status"], user["dob"]), ("approved", None))
                 self.assertEqual(session["stage"], "selfie")
                 self.assertEqual(setting["value"], "-100123")
                 self.assertEqual(task["reason"], "migration-test")
                 self.assertEqual((event["event"], event["target_id"]), ("approved", user_id))
+                self.assertEqual(invite["delivery_status"], "failed")
             finally:
                 target.execute("DELETE FROM users WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM sessions WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM settings WHERE key=%s", ("verification_channel_id",))
                 target.execute("DELETE FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456))
                 target.execute("DELETE FROM audit_events WHERE id=%s", (17,))
+                target.execute("DELETE FROM invite_links WHERE user_id=%s", (user_id,))
                 target.commit()
                 target.close()
 
