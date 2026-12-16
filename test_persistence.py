@@ -450,5 +450,89 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_status(user_id), "expired")
 
 
+
+class ButtonEndToEndTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pending_applicant_can_withdraw_and_start_fresh(self):
+        user_id = 799991237
+        set_user(user_id, "pending", [88101, 88102])
+        save_session(user_id, "selfie", {"dob": "01/01/2000", "license_file": {"kind": "photo", "file_id": "private"}})
+
+        class FakeBot:
+            def __init__(self):
+                self.deleted = []
+
+            async def delete_message(self, **kwargs):
+                self.deleted.append((kwargs["chat_id"], kwargs["message_id"]))
+                return True
+
+        fake_bot = FakeBot()
+        query = SimpleNamespace(
+            data="user:delete",
+            from_user=SimpleNamespace(id=user_id),
+            message=SimpleNamespace(message_id=77001, chat=SimpleNamespace(id=user_id)),
+            answer=AsyncMock(),
+        )
+        with patch("bot.telegram_api", AsyncMock(return_value=True)):
+            await callback_router(SimpleNamespace(callback_query=query), SimpleNamespace(bot=fake_bot))
+
+        self.assertEqual(get_status(user_id), "new")
+        self.assertEqual(get_session(user_id), (None, {}))
+        self.assertEqual(fake_bot.deleted, [(10001, 88101), (10001, 88102)])
+        row = db.execute("SELECT review_message_ids FROM users WHERE user_id=?", (user_id,)).fetchone()
+        self.assertEqual(json.loads(row["review_message_ids"] or "[]"), [])
+        self.assertEqual(query.answer.await_count, 1)
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+    async def test_withdrawal_succeeds_even_when_telegram_deletion_needs_retry(self):
+        user_id = 799991238
+        set_user(user_id, "pending", [88201])
+
+        class FailingBot:
+            async def delete_message(self, **kwargs):
+                raise TelegramError("temporary Telegram deletion failure")
+
+        query = SimpleNamespace(
+            data="user:delete",
+            from_user=SimpleNamespace(id=user_id),
+            message=SimpleNamespace(message_id=77002, chat=SimpleNamespace(id=user_id)),
+            answer=AsyncMock(),
+        )
+        with patch("bot.telegram_api", AsyncMock(return_value=True)):
+            await callback_router(SimpleNamespace(callback_query=query), SimpleNamespace(bot=FailingBot()))
+
+        self.assertEqual(get_status(user_id), "new")
+        self.assertEqual(
+            db.execute(
+                "SELECT COUNT(*) n FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                (10001, 88201),
+            ).fetchone()["n"],
+            1,
+        )
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (10001, 88201))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+    def test_every_declared_inline_button_action_has_a_callback_branch(self):
+        source = Path(__file__).with_name("bot.py").read_text(encoding="utf-8")
+        declared = set(__import__("re").findall(
+            r"""callback_data\s*=\s*f?['"](?:user|admin):([a-z_]+)""", source
+        ))
+        handled = set(__import__("re").findall(
+            r"""(?:if|elif) action == ['"]([a-z_]+)['"]""", source
+        ))
+        self.assertTrue(declared, "No inline callback buttons were discovered")
+        self.assertEqual(declared - handled, set(), f"Buttons without handlers: {sorted(declared - handled)}")
+
+    def test_withdraw_button_is_only_shown_for_a_pending_application(self):
+        set_user(799991239, "new", [])
+        new_labels = [button.text for row in main_menu(799991239).inline_keyboard for button in row]
+        self.assertNotIn("Withdraw request", new_labels)
+        set_user(799991239, "pending", [88301])
+        pending_labels = [button.text for row in main_menu(799991239).inline_keyboard for button in row]
+        self.assertIn("Withdraw request", pending_labels)
+        db.execute("DELETE FROM users WHERE user_id=?", (799991239,))
+        db.commit()
+
 if __name__ == "__main__":
     unittest.main()
