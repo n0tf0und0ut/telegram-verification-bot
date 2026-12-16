@@ -354,15 +354,15 @@ async def send_invitation(context, uid):
         return "creation_failed"
     try:
         await context.bot.send_message(uid,
-            "VERIFICATION APPROVED\\n\\nRequest entry to The Bus Stop using this private invitation within 24 hours:\\n"
-            + link + "\\n\\nAdmission is checked against your Telegram account.")
+            "VERIFICATION APPROVED\n\nRequest entry to The Bus Stop using this private invitation within 24 hours:\n"
+            + link + "\n\nAdmission is checked against your Telegram account.")
         audit(ADMIN_ID, uid, "invitation_sent")
         return "sent"
     except TelegramError as exc:
         log.exception("Could not deliver invitation to applicant %s", uid)
         try:
             await context.bot.send_message(ADMIN_ID,
-                f"Invitation delivery to {uid} failed. Relay this controlled join-request link manually:\\n{link}")
+                f"Invitation delivery to {uid} failed. Relay this controlled join-request link manually:\n{link}")
         except TelegramError:
             log.exception("Could not deliver invitation fallback to administrator")
         audit(ADMIN_ID, uid, "invitation_delivery_failed", str(exc)[:500])
@@ -457,8 +457,8 @@ async def admin_callback(q, context, action, parts):
         rows = db.execute("SELECT user_id,source FROM users WHERE status='approved' ORDER BY updated_at DESC LIMIT 30").fetchall()
         buttons = [[InlineKeyboardButton(f"Resend invite · {r['user_id']}", callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
         buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
-        body = "\\n".join(f"• {r['user_id']} · {r['source']}" for r in rows) or "No approved accounts."
-        await q.edit_message_text("APPROVED ACCOUNTS\\n\\n" + body, reply_markup=InlineKeyboardMarkup(buttons))
+        body = "\n".join(f"• {r['user_id']} · {r['source']}" for r in rows) or "No approved accounts."
+        await q.edit_message_text("APPROVED ACCOUNTS\n\n" + body, reply_markup=InlineKeyboardMarkup(buttons))
     elif action == "resend":
         target = int(parts[2])
         if get_status(target) != "approved":
@@ -472,8 +472,8 @@ async def admin_callback(q, context, action, parts):
         await q.edit_message_text(f"Cleanup retry finished. Outstanding deletion tasks: {remaining}.", reply_markup=admin_back())
     elif action == "audit":
         rows = db.execute("SELECT target_id,event,created_at FROM audit_events ORDER BY id DESC LIMIT 25").fetchall()
-        body = "\\n".join(f"{r['created_at'][:16]} · {r['event']} · {r['target_id']}" for r in rows) or "No recorded activity."
-        await q.edit_message_text("RECENT ADMINISTRATIVE ACTIVITY\\n\\n" + body, reply_markup=admin_back())
+        body = "\n".join(f"{r['created_at'][:16]} · {r['event']} · {r['target_id']}" for r in rows) or "No recorded activity."
+        await q.edit_message_text("RECENT ADMINISTRATIVE ACTIVITY\n\n" + body, reply_markup=admin_back())
     elif action == "stats":
         rows = db.execute("SELECT status,COUNT(*) n FROM users GROUP BY status").fetchall()
         body = "\n".join(f"{r['status']}: {r['n']}" for r in rows) or "No records."
@@ -568,7 +568,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 link = await invitation_for(context, target)
                 await update.message.reply_text(
                     f"Account {target} is authorized as a trusted exception. They do not need to start or message the bot. "
-                    f"Send them this controlled join-request link yourself (valid 24 hours):\\n{link}",
+                    f"Send them this controlled join-request link yourself (valid 24 hours):\n{link}",
                     reply_markup=admin_menu())
             else:
                 await delete_review_messages(context, target)
@@ -629,7 +629,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         payload["license_file"] = file_ref
         save_session(uid, "selfie", payload)
         await update.effective_chat.send_message(
-            "STEP 3 OF 3 · SELFIE\\n\\nSend a clear, recent selfie with your face fully visible. "
+            "STEP 3 OF 3 · SELFIE\n\nSend a clear, recent selfie with your face fully visible. "
             "You may send it as a photo or as an image file to preserve original quality.",
             reply_markup=cancel_button())
         return
@@ -646,9 +646,9 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     review_ids = []
     try:
         m = await context.bot.send_message(
-            ADMIN_ID, "NEW 18+ VERIFICATION\\n\\n"
-            f"Name: {user.full_name}\\nUsername: {username}\\nTelegram ID: {uid}\\n"
-            f"Date of birth entered: {dob}\\n\\n"
+            ADMIN_ID, "NEW 18+ VERIFICATION\n\n"
+            f"Name: {user.full_name}\nUsername: {username}\nTelegram ID: {uid}\n"
+            f"Date of birth entered: {dob}\n\n"
             "Compare the DOB with the license and selfie. Manual review only; authenticity is not verified.")
         review_ids.append(m.message_id)
         for label, asset in (("LICENSE FRONT", license_file), ("SELFIE", file_ref)):
@@ -673,7 +673,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         clear_session(uid)
         audit(uid, uid, "application_submitted")
         await update.effective_chat.send_message(
-            "APPLICATION SUBMITTED\\n\\nYour materials were sent privately for manual review. "
+            "APPLICATION SUBMITTED\n\nYour materials were sent privately for manual review. "
             "You will receive a message when a decision is made.", reply_markup=main_menu(uid))
     except TelegramError:
         log.exception("Could not submit review for applicant %s", uid)
