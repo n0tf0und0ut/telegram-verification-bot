@@ -632,7 +632,7 @@ async def retry_community_removals(context, limit=50):
 
             if succeeded and action == "unban" and current_status in ("unbanning", "revoked"):
                 db.execute(
-                    "UPDATE users SET status='new',dob=NULL,updated_at=?,source='unbanned' WHERE user_id=? AND status IN ('unbanning','revoked')",
+                    "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',keep_review=0,updated_at=?,source='unbanned' WHERE user_id=? AND status IN ('unbanning','revoked')",
                     (now(), uid),
                 )
                 db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
@@ -1990,7 +1990,7 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
                     invite_revoked = False
                     log.warning("Unbanned account %s still has an invitation awaiting revocation", target_id)
             db.execute(
-                "UPDATE users SET status='new',dob=NULL,updated_at=?,source='unbanned' WHERE user_id=? AND status='unbanning'",
+                "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',keep_review=0,updated_at=?,source='unbanned' WHERE user_id=? AND status='unbanning'",
                 (now(), target_id),
             )
             if invite_revoked:
