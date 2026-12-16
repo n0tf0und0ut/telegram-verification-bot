@@ -10,7 +10,7 @@ os.environ.setdefault("ADMIN_ID", "10001")
 os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import clear_session, get_session, get_status, save_session, set_user
+from bot import (audit, clear_session, db, enqueue_deletion, expire_sessions, get_session, get_status, save_session, set_user)
 
 
 class PersistentWorkflowTests(unittest.TestCase):
@@ -47,6 +47,35 @@ class PersistentWorkflowTests(unittest.TestCase):
         conn.close()
         self.assertEqual(row, ("approved", "trusted_exception"))
         self.assertEqual(get_status(user_id), "approved")
+
+    def test_abandoned_sessions_expire_after_retention_window(self):
+        user_id = 700004
+        save_session(user_id, "selfie", {"dob": "2000-01-02", "license_file_id": "secret"})
+        db.execute("UPDATE sessions SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?", (user_id,))
+        db.commit()
+        self.assertEqual(expire_sessions(hours=24), 1)
+        self.assertEqual(get_session(user_id), (None, {}))
+
+    def test_failed_deletion_is_durable_until_retried(self):
+        chat_id, message_id = 10001, 987654
+        enqueue_deletion(chat_id, message_id, "test-sensitive-message")
+        conn = sqlite3.connect(os.environ["DB_PATH"])
+        row = conn.execute(
+            "SELECT chat_id,message_id,reason FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone()
+        conn.close()
+        self.assertEqual(row, (chat_id, message_id, "test-sensitive-message"))
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        db.commit()
+
+    def test_audit_events_are_persisted(self):
+        audit(10001, 700005, "trusted_authorized")
+        row = db.execute(
+            "SELECT actor_id,target_id,event FROM audit_events WHERE target_id=? ORDER BY id DESC LIMIT 1",
+            (700005,),
+        ).fetchone()
+        self.assertEqual(tuple(row), (10001, 700005, "trusted_authorized"))
 
 
 if __name__ == "__main__":
