@@ -342,11 +342,11 @@ def main_menu(uid):
     buttons = []
     if status in ("new", "expired"):
         buttons.append([InlineKeyboardButton(
-            "Continue verification" if stage else "Begin verification",
+            "Continue" if stage else "Start verification",
             callback_data="user:resume" if stage else "user:start")])
-    buttons.append([InlineKeyboardButton("Application status", callback_data="user:status")])
+    buttons.append([InlineKeyboardButton("Check status", callback_data="user:status")])
     if status in ("new", "pending"):
-        buttons.append([InlineKeyboardButton("Withdraw / delete my application", callback_data="user:delete")])
+        buttons.append([InlineKeyboardButton("Delete application", callback_data="user:delete")])
     return InlineKeyboardMarkup(buttons)
 
 
