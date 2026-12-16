@@ -157,6 +157,24 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(media[0]["caption"], "NEW APPLICATION")
         self.assertEqual(api.await_args_list[1].args[0], "editMessageReplyMarkup")
 
+    async def test_review_album_falls_back_when_inline_controls_cannot_attach(self):
+        api = AsyncMock(side_effect=[
+            [{"message_id": 8301}, {"message_id": 8302}],
+            TelegramError("cannot edit media-group keyboard"),
+        ])
+        fallback = AsyncMock(return_value={"message_id": 8303})
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Approve", callback_data="admin:approve:3")]])
+        with patch("bot.telegram_api", api), patch("bot.send_ui_message", fallback):
+            ids = await send_review_album(
+                10001,
+                ({"kind": "photo", "file_id": "license"}, {"kind": "photo", "file_id": "selfie"}),
+                "NEW APPLICATION", [], keyboard,
+            )
+        self.assertEqual(ids, [8301, 8302, 8303])
+        fallback.assert_awaited_once()
+        self.assertEqual(fallback.await_args.args[0], 10001)
+        self.assertEqual(fallback.await_args.kwargs["reply_markup"], keyboard)
+
     async def test_mixed_review_uploads_are_normalized_to_document_album(self):
         class Download:
             content = b"image-bytes"
