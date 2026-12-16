@@ -36,7 +36,7 @@ def secondary_execute(connection, sql, params=()):
 class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
     def test_consent_screen_has_clear_hierarchy_and_minimal_disclosure(self):
         text = consent_text()
-        self.assertIn("<h2>AGE VERIFICATION</h2>", text)
+        self.assertIn("<h2>THE BUS STOP</h2>", text)
         self.assertIn("<b>18+</b>", text)
         self.assertIn("date of birth", text)
         self.assertIn("driver's license", text)
@@ -52,7 +52,7 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
 
     def test_applicant_home_has_direct_entry_button_and_status_control(self):
         labels = [button.text for row in main_menu(700008).inline_keyboard for button in row]
-        self.assertEqual(labels[:2], ["Start verification", "Check status"])
+        self.assertEqual(labels[:2], ["Request access", "Check request"])
 
 
     async def test_applicant_prompt_edits_existing_rich_message_in_place(self):
@@ -84,14 +84,15 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.await_args_list[0].args[0], "editMessageText")
         self.assertEqual(api.await_args_list[1].args[0], "sendRichMessage")
 
-    def test_rich_keyboard_uses_semantic_button_styles(self):
+    def test_rich_keyboard_uses_neutral_unstyled_buttons(self):
         markup = InlineKeyboardMarkup([
             [InlineKeyboardButton("Continue", callback_data="user:consent")],
             [InlineKeyboardButton("Cancel", callback_data="user:cancel")],
         ])
         rows = rich_reply_markup(markup)["inline_keyboard"]
-        self.assertEqual(rows[0][0]["style"], "primary")
-        self.assertEqual(rows[1][0]["style"], "danger")
+        self.assertEqual(rows, [[{"text": "Continue", "callback_data": "user:consent"}],
+                                [{"text": "Cancel", "callback_data": "user:cancel"}]])
+        self.assertTrue(all("style" not in button for row in rows for button in row))
 
 
     def test_rich_content_preserves_line_breaks(self):
