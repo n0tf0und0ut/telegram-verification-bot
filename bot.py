@@ -1351,9 +1351,14 @@ async def select_member(q, context, action, target, page=0):
                          reply_markup=admin_menu())
     elif action == "unban":
         changed = await unban_account(context, target, actor_id=q.from_user.id)
-        message = ("Telegram ban removed. The person can start verification again as a new applicant." if changed is True else
-                   "Unban is queued for retry. Verification becomes available after Telegram confirms the unban." if changed == "queued" else
-                   "This account is not currently banned.")
+        if changed is True:
+            message = "Telegram ban removed. The person can start verification again as a new applicant."
+        elif changed == "queued" and get_status(target) == "new":
+            message = "Telegram ban removed. Verification is available; cleanup of the old invitation remains queued."
+        elif changed == "queued":
+            message = "Unban is queued for retry. Verification remains unavailable until Telegram confirms the unban."
+        else:
+            message = "This account is not currently banned."
         await edit_query(q, f"<h2>UNBAN RESULT</h2><p><b>{label}</b></p><p>{message}</p>", reply_markup=admin_menu())
     elif action in ("revoke", "ban"):
         is_ban = action == "ban"
@@ -1578,7 +1583,7 @@ async def admin_callback(q, context, action, parts):
         }
         body = ("<hr/>" + "".join(
             f"<p><b>{escape(labels.get(r['event'], r['event'].replace('_', ' ').title()))}</b>"
-            f"<br/>{escape(member_label(r['target_id']))}"
+            f"<br/>{member_label(r['target_id'])}"
             f"<br/><i>{escape(r['created_at'][:16].replace('T', ' '))} UTC</i></p>"
             for r in rows
         )) if rows else "<p>No activity recorded on this page.</p>"
