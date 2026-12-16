@@ -123,7 +123,7 @@ DATABASE_URL='postgresql://...' \
 python migrate_sqlite_to_postgres.py
 ```
 
-The migration preserves account statuses, active sessions, outstanding deletion tasks, invite records, and audit records. It intentionally clears legacy DOB values stored in the permanent users table and discards obsolete verification-channel settings. After migration, turn external database access off again. If no SQLite export exists, the old records cannot be migrated by this script.
+The migration preserves account statuses, active sessions, outstanding message-deletion tasks, revoked-account community-removal tasks, invite records, and audit records. It intentionally clears legacy DOB values stored in the permanent users table and discards obsolete verification-channel settings. After migration, turn external database access off again. If no SQLite export exists, the old records cannot be migrated by this script.
 
 ## Interface implementation
 
