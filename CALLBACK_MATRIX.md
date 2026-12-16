@@ -33,6 +33,13 @@ Every administrator callback requires the Telegram sender ID to equal `ADMIN_ID`
 | `admin:revoke` | Configured administrator. | Opens the numeric-ID input flow; entering a positive ID creates a separate confirmation screen and does not change access. |
 | `admin:revoke_confirm:{id}` | Configured administrator; a matching `admin_revoke_confirm` session exists for the same target ID. | Clears the one-time confirmation state, then revokes authorization and queues community removal. Mismatched, stale, or replayed confirmations do nothing. |
 | `admin:revoke_cancel` | Configured administrator. | Clears the pending confirmation and returns to the dashboard without changing access. |
+| `admin:ban` | Configured administrator. | Opens numeric-ID input; entry creates a target-specific confirmation screen. |
+| `admin:ban_confirm:{id}` | Configured administrator; matching `admin_ban_confirm` session exists. | Persists terminal `banned` status and applies or queues the Telegram ban. |
+| `admin:ban_cancel` | Configured administrator. | Clears pending ban confirmation without changing access. |
+| `admin:unban` | Configured administrator. | Opens numeric-ID input; removes a Telegram ban but leaves authorization revoked. |
+| `admin:status` | Configured administrator. | Opens numeric-ID input and displays account status and available actions. |
+| `admin:revoke_target:{id}` / `admin:ban_target:{id}` | Configured administrator. | Opens a confirmation screen; does not immediately change access. |
+| `admin:unban_target:{id}` | Configured administrator; target is `banned`. | Removes Telegram ban and changes account status to `revoked`, not `approved`. |
 | `admin:approved:0` | Configured administrator. | Lists approved accounts. |
 | `admin:resend:{id}` | Target remains approved. | Explicitly retries delivery of its current unexpired invitation. |
 | `admin:cleanup` | Configured administrator. | Retries queued Telegram message deletions and reports the remaining queue. |
@@ -44,7 +51,8 @@ Every administrator callback requires the Telegram sender ID to equal `ADMIN_ID`
 - Unknown actions receive a visible unavailable-action response.
 - Malformed payloads are caught at the callback boundary, logged by exception type, and receive a visible failure response. They do not authorize an operation.
 - State-sensitive callbacks validate the current persisted stage/status before changing it.
-- Access revocation requires a second explicit confirmation tied to the target ID and the administrator's pending confirmation session; cancellation and stale/replayed confirmation callbacks cannot revoke access.
+- Access revocation and permanent bans require a second explicit confirmation tied to the target ID and the administrator's pending confirmation session; cancellation and stale/replayed callbacks cannot change access.
+- A `banned` account is terminal in applicant entry: stale prompts, deep links, uploads, and callbacks cannot downgrade it to another state.
 - Approval, rejection, upload reservation, withdrawal, expiration, and revocation use compare-and-set transitions. A stale or repeated state-changing callback cannot win a second transition.
 - Duplicate invitation delivery is serialized within the single polling process. An already-sent invitation is not delivered again by an ordinary approval callback; the explicit resend action is the intentional exception.
 - Telegram delivery and cleanup are external side effects. Database state is claimed first where the operation changes authorization. Failed deletion operations remain in the durable deletion queue.

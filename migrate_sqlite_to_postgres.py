@@ -140,13 +140,14 @@ def migrate(sqlite_path, database_url):
                 rows = source.execute("SELECT * FROM community_removal_tasks").fetchall()
                 for row in rows:
                     cur.execute(
-                        """INSERT INTO community_removal_tasks(user_id,attempts,last_error,created_at,next_attempt_at)
-                           VALUES(%s,%s,%s,%s,%s) ON CONFLICT(user_id) DO NOTHING""",
+                        """INSERT INTO community_removal_tasks(user_id,attempts,last_error,created_at,next_attempt_at,action)
+                           VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(user_id) DO NOTHING""",
                         (row["user_id"],
                          row["attempts"] if "attempts" in cols else 0,
                          row["last_error"] if "last_error" in cols else None,
                          row["created_at"],
-                         row["next_attempt_at"] if "next_attempt_at" in cols else ""),
+                         row["next_attempt_at"] if "next_attempt_at" in cols else "",
+                         row["action"] if "action" in cols else "remove"),
                     )
                 counts["community_removal_tasks"] = len(rows)
 
