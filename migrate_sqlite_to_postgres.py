@@ -129,7 +129,7 @@ def migrate(sqlite_path, database_url):
 
             for table in ("deletion_tasks", "audit_events"):
                 cur.execute(
-                    f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
+                    f"SELECT setval(pg_get_serial_sequence('{table}', 'id')::regclass, "
                     f"GREATEST(COALESCE((SELECT MAX(id) FROM {table}), 1), 1), "
                     f"(SELECT COUNT(*) > 0 FROM {table}))"
                 )
