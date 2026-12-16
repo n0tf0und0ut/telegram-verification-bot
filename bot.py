@@ -68,6 +68,14 @@ async def delete_review_messages(context, uid):
             log.warning("Could not delete admin review message %s for applicant %s", mid, uid)
 
 
+async def try_delete_applicant_message(message, uid):
+    try:
+        await message.delete()
+    except Exception:
+        # Best effort only: Telegram may reject deletion or the message may be too old.
+        log.warning("Could not delete applicant message %s for user %s", message.message_id, uid)
+
+
 def consent_markup(uid):
     return InlineKeyboardMarkup([[
         InlineKeyboardButton("I agree — continue", callback_data=f"consent:yes:{uid}"),
@@ -109,8 +117,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "what you submit. The bot attempts to delete review messages after a decision, but "
         "Telegram may retain copies outside the bot's control. Use /delete_me to withdraw a "
         "pending application and request deletion of review messages.\n\n"
-        "Continue only if you consent to sharing these materials with the channel administrator. "
-        "You can use /cancel before submission.",
+        "The bot also attempts to delete your submitted messages from this chat after processing, "
+        "but Telegram may refuse. Continue only if you consent to sharing these materials with the "
+        "channel administrator. You can use /cancel before submission.",
         reply_markup=consent_markup(uid))
 
 
@@ -174,6 +183,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Use /start to begin verification or /cancel to stop.")
         return
     raw = update.message.text.strip()
+    await try_delete_applicant_message(update.message, update.effective_user.id)
     try:
         dob, age = parse_dob_and_age(raw, datetime.now(timezone.utc).date())
     except ValueError:
@@ -197,6 +207,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     stage = context.user_data.get("stage")
     if stage == "license":
         context.user_data["license_file_id"] = update.message.photo[-1].file_id
+        await try_delete_applicant_message(update.message, uid)
         context.user_data["stage"] = "selfie"
         await update.message.reply_text(
             "STEP 3 OF 3 · SELFIE\n\nSend a clear, recent selfie with your face fully visible. "
@@ -206,6 +217,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if stage != "selfie":
         await update.message.reply_text("Use /start to begin verification or /cancel to stop.")
         return
+    selfie_file_id = update.message.photo[-1].file_id
+    await try_delete_applicant_message(update.message, uid)
     dob = context.user_data.get("dob")
     license_id = context.user_data.get("license_file_id")
     if not dob or not license_id:
@@ -231,7 +244,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton("Reject", callback_data=f"reject:{uid}")
         ]])
         m = await context.bot.send_photo(
-            ADMIN_ID, update.message.photo[-1].file_id,
+            ADMIN_ID, selfie_file_id,
             caption=f"SELFIE · Applicant {uid}", reply_markup=keyboard)
         review_ids.append(m.message_id)
         set_user(uid, "pending", review_ids)
