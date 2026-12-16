@@ -1,96 +1,84 @@
-# Telegram 18+ Verification and Private-Channel Admission Bot
+# The Bus Stop · 18+ Verification Bot
 
-The bot verifies applicants in private chat and controls admission to a separate private community channel. A separate Telegram **verification channel** acts as the public-facing lobby; it is not the community itself and does not receive identity documents.
+A private Telegram admission bot. Routine applicant and administrator workflows are button-driven. The only required command is Telegram's initial `/start` entry point; after that, users navigate using inline buttons. Applicants still enter their date of birth as text and upload the two required images.
 
-## Intended channel layout
+## Applicant experience
 
-- **Verification channel:** Applicants find the instructions and links here. Pin the onboarding post from `VERIFICATION_CHANNEL_POST.md`.
-- **Private bot chat:** Applicants submit their date of birth, license-front photo, and selfie directly to the bot.
-- **Private community channel:** The Bus Stop. The bot admits only Telegram accounts whose database status is `approved`.
+1. Open the bot and tap **Start verification**.
+2. Read the age/privacy notice and tap **I agree — continue**.
+3. Enter date of birth in `YYYY-MM-DD` format.
+4. Upload the front of the driver's license.
+5. Upload a clear selfie.
+6. The bot sends the application to the administrator and displays **Application submitted**.
+7. The applicant can use **Application status** or **Withdraw / delete my application** from the persistent menu.
+8. On approval, the bot creates a 24-hour community join-request link and sends it directly to the applicant.
 
-The bot does not need to be a member of the verification channel. The verification channel should not contain applicant documents or the private community's direct unrestricted invite link.
+The applicant's DOB and uploaded Telegram file IDs are temporarily stored in the SQLite session table so the flow survives process restarts. The session is deleted after submission, cancellation, or withdrawal. New DOB values are not copied into the users table. Telegram may retain messages or media outside the bot's control.
 
-## Applicant flow
+## Private verification channel automation
 
-1. Applicant opens the verification channel and taps the bot's `Start verification` link.
-2. The bot asks for consent, date of birth, the front of a driver's license, and a selfie in private chat.
-3. The bot forwards the submission to the administrator for manual review.
-4. On approval, the bot automatically creates a 24-hour community join-request link and sends it privately to the applicant.
-5. The applicant requests entry through that link. The bot checks the requesting Telegram user ID against the approved database record and approves only that account.
-6. A forwarded link does not authorize another Telegram account. Unknown, pending, rejected, and revoked accounts are declined.
+When the configured administrator adds the bot as an administrator to the separate private verification channel, Telegram notifies the bot. It automatically creates or refreshes the onboarding post, pins it, and places a reusable community join-request link in that post. The link is account-checked: only users already marked approved can enter. This gives trusted exceptions a route that does not require them to start or message the bot. The administrator dashboard also exposes a button to generate/retrieve the private verification-channel invite link.
 
-The invite is a **join-request link**, not a one-click admission link. Telegram does not bind the URL itself to a Telegram user. The bot enforces account binding when it receives the join request. Do not replace this with a normal unrestricted invite link.
+The bot must have permission in the verification channel to post messages, pin messages, and create invite links. It detects the channel automatically from the membership update; no channel ID needs to be copied into environment variables. Applicants can also start verification directly from the bot's deep link.
 
-## Administrator controls
+## Administrator experience
 
-- `/pending` — list pending applications.
-- `/stats` — show status counts.
-- `/allow TELEGRAM_USER_ID` — authorize an account without requiring it to use the bot. The person can then use the reusable entry-request link.
-- `/entry_link` — create a reusable community join-request link. Pin this in the verification channel for already-authorized people, or share it directly. The bot still checks every join request against the approved account list.
-- `/revoke TELEGRAM_USER_ID` — revoke authorization and attempt to remove the account from the community. Future join requests are declined.
-- `/purge TELEGRAM_USER_ID` — attempt to delete retained administrator review messages.
+Open the bot's private chat as the configured administrator and tap `/start` once to open the dashboard.
 
-### Letting someone in without the bot
+- **Pending applications** lists outstanding applications. Select one to inspect its status and decide. The submitted DOB and images are delivered to the administrator's private chat; the image message includes **Approve** and **Reject** buttons.
+- **Authorize trusted user** marks a Telegram numeric ID as approved without requiring that person to start or submit documents. This is a trust exception, not age verification.
+- **Revoke access** changes the account status to revoked, attempts to remove a current member, and causes future join requests to be declined.
+- **Approved users** lists recently approved accounts and whether they were approved by application or trusted exception.
+- **Statistics** shows status counts.
 
-1. Obtain their numeric Telegram user ID.
-2. Run `/allow TELEGRAM_USER_ID` in the administrator's private chat with the bot.
-3. Send them the reusable join-request link created by `/entry_link`, or make it available in the verification channel.
-4. When they request to join, the bot sees their approved status and admits them. They do not need to start or message the bot.
+All administrative callback actions verify the configured administrator Telegram ID. Text input is requested only when a numeric Telegram ID is necessary; all navigation and decisions use buttons. The administrator can use Telegram's own review messages' Approve/Reject buttons or the dashboard.
 
-This is an explicit administrator trust exception. It is not age verification.
+## Admission security
 
-## Verification-channel pinned post
+The community remains private. The bot creates join-request invitations, not unrestricted direct-entry links. Every join request is checked against the requesting Telegram account's database status. Only `approved` is admitted. Unknown, new, pending, rejected, and revoked accounts are declined. Forwarding an invitation does not transfer approval to another Telegram account.
 
-Use the copy in [VERIFICATION_CHANNEL_POST.md](VERIFICATION_CHANNEL_POST.md). Replace `YOUR_BOT_USERNAME` with the bot's actual username. Generate the reusable community entry-request link with `/entry_link` and place it in the pinned post only if you want approved/allowlisted users to have a self-service route. Do not publish a normal invite link.
+A trusted exception does not need to start or message the bot. The administrator only needs their numeric Telegram ID; they can then use an existing controlled join-request route. Telegram does not allow a bot to initiate a private message to a user who has never started it, so the bot cannot privately deliver an invitation to a never-contacted trusted user. They must obtain the controlled invitation through a channel or an administrator-provided route.
 
-## Privacy and security
+## Privacy and limitations
 
-- Date of birth and images are sent to the configured administrator's private Telegram chat.
-- Telegram bot chats are not end-to-end encrypted. The administrator can view or save submissions; Telegram may retain copies outside the bot's control.
-- The bot does not download image files to disk.
-- New DOB values are not stored in SQLite. On startup, DOB values left by earlier versions are cleared.
-- The bot attempts to delete applicant-submitted DOB/photo messages after processing. Administrator review messages are deleted after a decision by default. Telegram may refuse deletion, and separately saved copies cannot be recalled.
-- SQLite stores Telegram user ID, status, timestamps, and review message IDs. Configure persistent storage for `DB_PATH`; SQLite on ephemeral storage can lose approvals after a restart or redeploy.
-- The bot performs manual review only. It does not authenticate identity documents or perform liveness checks.
-- One application per Telegram account does not mean one application per person.
+- Bot chats are not end-to-end encrypted.
+- The administrator receives the entered DOB, license-front image, and selfie for manual review.
+- The bot does not authenticate document security features, verify the issuer, or perform liveness detection.
+- Applicant-sent messages are deleted where Telegram permits. Review messages are deleted after a decision by default; deletion failures are logged.
+- SQLite stores Telegram IDs, status, timestamps, source, review message IDs, and in-progress session data. Session data contains DOB and Telegram file IDs only until submission/cancellation. Use persistent storage for `DB_PATH`.
+- Deleting bot-held records cannot recall Telegram copies, screenshots, downloads, or administrator-saved copies.
+- One Telegram account per application does not prove one application per person.
 
-Only collect identity documents if you have an appropriate legal basis, privacy notice, access controls, and retention process.
+Collect identity documents only with an appropriate legal basis, clear notice, access controls, and retention policy.
 
-## Telegram permissions
+## Required Telegram permissions
 
-Make the bot an administrator in the **private community channel** with:
-- Invite users / manage invite links.
+In the private community, the bot needs administrator permissions to:
+- Manage invite links / invite users.
 - Approve join requests.
-- Ban users (needed to remove a revoked member).
+- Ban users (required for removal on revocation).
 
-The bot does not need admin permissions in the verification channel unless you want it to publish or manage posts there.
+In the private verification channel, the bot also needs administrator permissions to post messages, pin messages, and create invite links. Keep both channels private. Polling requests all Telegram update types, including join requests.
 
-Keep the community private. The bot must receive `chat_join_request` updates; polling is configured to request all update types.
+## Environment
 
-## Environment variables
+- `BOT_TOKEN`: BotFather token.
+- `ADMIN_ID`: numeric Telegram user ID of the administrator.
+- `CHANNEL_ID`: numeric ID of the private community.
+- `DB_PATH`: optional SQLite path, default `verification.sqlite3`.
 
-- `BOT_TOKEN`: BotFather token; keep it secret.
-- `ADMIN_ID`: numeric Telegram user ID of the reviewing administrator.
-- `CHANNEL_ID`: numeric ID of the private community channel, commonly beginning with `-100`.
-- `DB_PATH`: optional SQLite path; defaults to `verification.sqlite3`.
+Python 3.11+:
 
-## Run locally
+```sh
+pip install -r requirements.txt
+python bot.py
+```
 
-Python 3.11+.
+For Render, deploy as a Background Worker with build command `pip install -r requirements.txt`, start command `python bot.py`, and a persistent disk mounted at the configured `DB_PATH`.
 
-    pip install -r requirements.txt
-    python bot.py
+## Tests
 
-## Render
-
-Create a Background Worker:
-- Build command: `pip install -r requirements.txt`
-- Start command: `python bot.py`
-- Configure the environment variables above.
-- Attach a persistent disk and set `DB_PATH` to a path on that disk (for example, `/var/data/verification.sqlite3`).
-
-## Commands
-
-Applicants: `/start`, `/cancel`, `/delete_me`, `/access`.
-
-Administrator: `/pending`, `/stats`, `/allow TELEGRAM_USER_ID`, `/revoke TELEGRAM_USER_ID`, `/entry_link`, `/purge TELEGRAM_USER_ID`.
+```sh
+python -m unittest discover -v
+python -m py_compile bot.py age_check.py admission.py
+```
