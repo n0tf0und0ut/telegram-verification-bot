@@ -367,19 +367,15 @@ async def edit_prompt(context, uid, payload, text, reply_markup=None):
     message_id = payload.get("prompt_message_id")
     if message_id:
         try:
-            await context.bot.edit_message_text(
-                chat_id=uid, message_id=message_id, text=text, reply_markup=reply_markup
-            )
+            await edit_ui_message(uid, message_id, text, reply_markup)
             return message_id
-        except BadRequest as exc:
+        except TelegramError as exc:
             if "message is not modified" in str(exc).lower():
                 return message_id
             log.info("Applicant prompt %s could not be edited; sending a replacement.", message_id)
-        except TelegramError:
-            log.exception("Could not edit applicant prompt %s", message_id)
-    message = await context.bot.send_message(chat_id=uid, text=text, reply_markup=reply_markup)
-    payload["prompt_message_id"] = message.message_id
-    return message.message_id
+    message = await send_ui_message(uid, text, reply_markup)
+    payload["prompt_message_id"] = message["message_id"]
+    return message["message_id"]
 
 
 def consent_text():
@@ -427,9 +423,10 @@ async def send_home(message, uid, edit=False):
             "are submitted privately in this chat."
         )
     if edit:
-        await message.edit_message_text(text, reply_markup=main_menu(uid))
+        target = message.message if hasattr(message, "message") else message
+        await edit_ui_message(target.chat_id, target.message_id, text, main_menu(uid))
     else:
-        await message.reply_text(text, reply_markup=main_menu(uid))
+        await send_ui_message(message.chat_id, text, main_menu(uid))
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -442,7 +439,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     status = get_status(uid)
     if status == "pending":
-        await update.message.reply_text(
+        await send_ui_message(update.effective_chat.id, 
             "<b>APPLICATION IN REVIEW</b>\n<i>Your submission is with the administrator.</i>",
             reply_markup=main_menu(uid))
     elif status == "approved":
@@ -455,19 +452,19 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if delivery == "manual" else
             "<b>ACCESS APPROVED</b>\nInvitation delivery is being resolved."
         )
-        await update.message.reply_text(message, reply_markup=main_menu(uid))
+        await send_ui_message(update.effective_chat.id, message, reply_markup=main_menu(uid))
     elif status in ("rejected", "revoked", "expired"):
         message = {
             "rejected": "<b>APPLICATION NOT APPROVED</b>\nYou may contact the administrator if you believe this is an error.",
             "revoked": "<b>ACCESS REVOKED</b>\nThis account is no longer authorized.",
             "expired": "<b>APPLICATION EXPIRED</b>\nYou can submit a new application."
         }[status]
-        await update.message.reply_text(message, reply_markup=main_menu(uid))
+        await send_ui_message(update.effective_chat.id, message, reply_markup=main_menu(uid))
     else:
         if context.args and context.args[0] == "verify":
             clear_session(uid)
-            prompt = await update.message.reply_text(consent_text(), reply_markup=consent_markup())
-            save_session(uid, "consent", {"prompt_message_id": prompt.message_id})
+            prompt = await send_ui_message(uid, consent_text(), consent_markup())
+            save_session(uid, "consent", {"prompt_message_id": prompt["message_id"]})
         else:
             await send_home(update.effective_message, uid)
 
@@ -554,11 +551,11 @@ async def send_invitation(context, uid):
 
 async def begin_verification(q, uid):
     if get_status(uid) in ("pending", "approved", "rejected", "revoked"):
-        await q.edit_message_text("<b>DECISION ALREADY RECORDED</b>\nThis account cannot start another application.", reply_markup=main_menu(uid))
+        await edit_query(q, "<b>DECISION ALREADY RECORDED</b>\nThis account cannot start another application.", reply_markup=main_menu(uid))
         return
     clear_session(uid)
     save_session(uid, "consent", {"prompt_message_id": q.message.message_id})
-    await q.edit_message_text(consent_text(), reply_markup=consent_markup())
+    await edit_query(q, consent_text(), consent_markup())
 
 
 async def show_pending(q, page=0):
@@ -578,7 +575,7 @@ async def show_pending(q, page=0):
         buttons.append(nav)
     buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
     body = "\n".join(f"<code>{r['user_id']}</code>  ·  {r['updated_at'][:16]}" for r in rows) or "<i>No applications are waiting.</i>"
-    await q.edit_message_text("<b>REVIEW QUEUE</b>\n<i>Awaiting administrator decision</i>\n\n" + body,
+    await edit_query(q, "<b>REVIEW QUEUE</b>\n<i>Awaiting administrator decision</i>\n\n" + body,
                               reply_markup=InlineKeyboardMarkup(buttons))
 
 
@@ -597,14 +594,14 @@ async def admin_callback(q, context, action, parts):
         applicant = int(parts[2])
         row = get_user(applicant)
         if not row or row["status"] != "pending":
-            await q.edit_message_text("<b>APPLICATION UPDATED</b>\nThis application is no longer pending.", reply_markup=admin_back())
+            await edit_query(q, "<b>APPLICATION UPDATED</b>\nThis application is no longer pending.", reply_markup=admin_back())
             return
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{applicant}"),
              InlineKeyboardButton("Reject", callback_data=f"admin:reject:{applicant}")],
             [InlineKeyboardButton("Back to pending", callback_data="admin:pending:0")],
         ])
-        await q.edit_message_text(
+        await edit_query(q, 
             f"<b>APPLICATION</b>  <code>{applicant}</code>\n"
             f"<i>Pending · {row['updated_at'][:16]}</i>\n\n"
             "The date of birth and images were delivered to this private admin chat.\n"
@@ -614,7 +611,7 @@ async def admin_callback(q, context, action, parts):
         applicant = int(parts[2])
         row = get_user(applicant)
         if not row or row["status"] != "pending":
-            await q.edit_message_text("<b>DECISION ALREADY RECORDED</b>\nNo further action is available.", reply_markup=admin_back())
+            await edit_query(q, "<b>DECISION ALREADY RECORDED</b>\nNo further action is available.", reply_markup=admin_back())
             return
         status = "approved" if action == "approve" else "rejected"
         keep = bool(row["keep_review"])
@@ -635,7 +632,7 @@ async def admin_callback(q, context, action, parts):
         await context.bot.send_message(ADMIN_ID, message, reply_markup=admin_back())
     elif action in ("allow", "revoke"):
         save_session(uid, "admin_" + action)
-        await q.edit_message_text(
+        await edit_query(q, 
             ("<b>AUTHORIZE ACCOUNT</b>\nEnter the numeric Telegram user ID." if action == "allow"
              else "<b>REVOKE ACCESS</b>\nEnter the numeric Telegram user ID."),
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
@@ -644,27 +641,27 @@ async def admin_callback(q, context, action, parts):
         buttons = [[InlineKeyboardButton(f"Resend invite · {r['user_id']}", callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
         buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
         body = "\n".join(f"<code>{r['user_id']}</code>  ·  {escape(r['source'])}" for r in rows) or "<i>No approved accounts.</i>"
-        await q.edit_message_text("<b>APPROVED ACCOUNTS</b>\n<i>Resend an invitation when needed.</i>\n\n" + body,
+        await edit_query(q, "<b>APPROVED ACCOUNTS</b>\n<i>Resend an invitation when needed.</i>\n\n" + body,
                                   reply_markup=InlineKeyboardMarkup(buttons))
     elif action == "resend":
         target = int(parts[2])
         if get_status(target) != "approved":
-            await q.edit_message_text("<b>ACCOUNT NOT APPROVED</b>\nNo active authorization was found.", reply_markup=admin_back())
+            await edit_query(q, "<b>ACCOUNT NOT APPROVED</b>\nNo active authorization was found.", reply_markup=admin_back())
             return
         result = await send_invitation(context, target)
-        await q.edit_message_text(f"<b>INVITATION DELIVERY</b>\nAccount <code>{target}</code> · <code>{result.upper()}</code>.", reply_markup=admin_back())
+        await edit_query(q, f"<b>INVITATION DELIVERY</b>\nAccount <code>{target}</code> · <code>{result.upper()}</code>.", reply_markup=admin_back())
     elif action == "cleanup":
         await retry_deletions(context)
         remaining = db.execute("SELECT COUNT(*) n FROM deletion_tasks").fetchone()["n"]
-        await q.edit_message_text(f"<b>PRIVACY CLEANUP</b>\nOutstanding deletion tasks: <code>{remaining}</code>.", reply_markup=admin_back())
+        await edit_query(q, f"<b>PRIVACY CLEANUP</b>\nOutstanding deletion tasks: <code>{remaining}</code>.", reply_markup=admin_back())
     elif action == "audit":
         rows = db.execute("SELECT target_id,event,created_at FROM audit_events ORDER BY id DESC LIMIT 25").fetchall()
         body = "\n".join(f"{r['created_at'][:16]} · {r['event']} · {r['target_id']}" for r in rows) or "No recorded activity."
-        await q.edit_message_text("<b>ACTIVITY LOG</b>\n\n" + body, reply_markup=admin_back())
+        await edit_query(q, "<b>ACTIVITY LOG</b>\n\n" + body, reply_markup=admin_back())
     elif action == "stats":
         rows = db.execute("SELECT status,COUNT(*) n FROM users GROUP BY status").fetchall()
         body = "\n".join(f"{r['status']}: {r['n']}" for r in rows) or "No records."
-        await q.edit_message_text("<b>VERIFICATION OVERVIEW</b>\n\n" + body, reply_markup=admin_back())
+        await edit_query(q, "<b>VERIFICATION OVERVIEW</b>\n\n" + body, reply_markup=admin_back())
 
 
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -685,30 +682,30 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "resume":
         stage, _ = get_session(uid)
         if stage == "consent":
-            await q.edit_message_text(consent_text(), reply_markup=consent_markup())
+            await edit_query(q, consent_text(), reply_markup=consent_markup())
         elif stage == "dob":
-            await q.edit_message_text("<b>01 / 03</b>  ·  <b>DATE OF BIRTH</b>\n\nEnter your date of birth as <code>YYYY-MM-DD</code>.", reply_markup=cancel_button())
+            await edit_query(q, "<b>01 / 03</b>  ·  <b>DATE OF BIRTH</b>\n\nEnter your date of birth as <code>YYYY-MM-DD</code>.", reply_markup=cancel_button())
         elif stage == "license":
-            await q.edit_message_text("<b>02 / 03</b>  ·  <b>DRIVER'S LICENSE</b>\n\nSend a clear image of the <b>front</b> of your license.", reply_markup=cancel_button())
+            await edit_query(q, "<b>02 / 03</b>  ·  <b>DRIVER'S LICENSE</b>\n\nSend a clear image of the <b>front</b> of your license.", reply_markup=cancel_button())
         elif stage == "selfie":
-            await q.edit_message_text("<b>03 / 03</b>  ·  <b>SELFIE</b>\n\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
+            await edit_query(q, "<b>03 / 03</b>  ·  <b>SELFIE</b>\n\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
         else:
-            await q.edit_message_text("<b>NO ACTIVE SESSION</b>\nStart a new verification from the main screen.", reply_markup=main_menu(uid))
+            await edit_query(q, "<b>NO ACTIVE SESSION</b>\nStart a new verification from the main screen.", reply_markup=main_menu(uid))
     elif action == "consent":
         stage, payload = get_session(uid)
         if stage != "consent":
-            await q.edit_message_text("<b>SESSION EXPIRED</b>\nStart again from the main screen.", reply_markup=main_menu(uid))
+            await edit_query(q, "<b>SESSION EXPIRED</b>\nStart again from the main screen.", reply_markup=main_menu(uid))
             return
         payload["prompt_message_id"] = q.message.message_id
         save_session(uid, "dob", payload)
-        await q.edit_message_text(
+        await edit_query(q, 
             "<b>01 / 03</b>  ·  <b>DATE OF BIRTH</b>\n\n"
             "Enter your date of birth as <code>YYYY-MM-DD</code>.\n"
             "<i>Example: 2000-04-23</i>",
             reply_markup=cancel_button())
     elif action == "cancel":
         clear_session(uid)
-        await q.edit_message_text("<b>VERIFICATION CANCELLED</b>\nNo application was submitted.", reply_markup=main_menu(uid))
+        await edit_query(q, "<b>VERIFICATION CANCELLED</b>\nNo application was submitted.", reply_markup=main_menu(uid))
     elif action == "status":
         status = get_status(uid)
         messages = {
@@ -719,18 +716,18 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "revoked": "<b>ACCESS REVOKED</b>\nThis account is no longer authorized.",
             "expired": "<b>EXPIRED</b>\nYou can submit a new application.",
         }
-        await q.edit_message_text("<b>APPLICATION STATUS</b>\n\n" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
+        await edit_query(q, "<b>APPLICATION STATUS</b>\n\n" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
     elif action == "delete":
         row = get_user(uid)
         if row and row["status"] in ("approved", "rejected", "revoked"):
-            await q.edit_message_text("<b>RECORD RETAINED</b>\nThe decision record remains to enforce admission. No pending application data remains.", reply_markup=main_menu(uid))
+            await edit_query(q, "<b>RECORD RETAINED</b>\nThe decision record remains to enforce admission. No pending application data remains.", reply_markup=main_menu(uid))
             return
         await delete_review_messages(context, uid)
         clear_session(uid)
         if row:
             remaining = json.loads(get_user(uid)["review_message_ids"] or "[]")
             set_user(uid, "new", remaining)
-        await q.edit_message_text(
+        await edit_query(q, 
             "<b>APPLICATION DATA CLEARED</b>\nFailed Telegram deletions are queued for automatic retry. "
             "Telegram copies, screenshots, downloads, or administrator-saved copies may remain outside the bot's control.",
             reply_markup=main_menu(uid))
@@ -738,7 +735,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
-        await update.message.reply_text("<b>PRIVATE CHAT REQUIRED</b>\nContinue in a private chat with this bot.")
+        await send_ui_message(update.effective_chat.id, "<b>PRIVATE CHAT REQUIRED</b>\nContinue in a private chat with this bot.")
         return
     uid = update.effective_user.id
     raw = (update.message.text or "").strip()
@@ -746,7 +743,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stage, _ = get_session(uid)
         if stage in ("admin_allow", "admin_revoke"):
             if not raw.isdigit():
-                await update.message.reply_text("<b>INVALID ID</b>\nEnter a numeric Telegram user ID, or cancel.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
+                await send_ui_message(update.effective_chat.id, "<b>INVALID ID</b>\nEnter a numeric Telegram user ID, or cancel.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
                 return
             target = int(raw)
             clear_session(uid)
@@ -757,7 +754,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 link = await invitation_for(context, target)
                 db.execute("UPDATE invite_links SET delivery_status='manual',updated_at=? WHERE user_id=?", (now(), target))
                 db.commit()
-                await update.message.reply_text(
+                await send_ui_message(update.effective_chat.id, 
                     f"Account {target} is authorized as a trusted exception. They do not need to start or message the bot. "
                     f"Send them this controlled join-request link yourself (valid 24 hours):\n{link}",
                     reply_markup=admin_menu())
@@ -780,13 +777,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 except TelegramError:
                     log.exception("Could not remove revoked user %s", target)
                     detail = " Future join requests will be declined; removal could not be confirmed."
-                await update.message.reply_text(f"Access revoked for {target}.{detail}", reply_markup=admin_menu())
+                await send_ui_message(update.effective_chat.id, f"Access revoked for {target}.{detail}", reply_markup=admin_menu())
             return
         return
 
     stage, payload = get_session(uid)
     if stage != "dob":
-        await update.message.reply_text("<i>Use the buttons below to continue.</i>", reply_markup=main_menu(uid))
+        await send_ui_message(update.effective_chat.id, "<i>Use the buttons below to continue.</i>", reply_markup=main_menu(uid))
         return
     try:
         dob, age = parse_dob_and_age(raw, datetime.now(timezone.utc).date())
@@ -819,12 +816,12 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     if is_admin(uid):
         return
     if update.effective_chat.type != "private":
-        await update.message.reply_text("Continue verification in a private chat with the bot.")
+        await send_ui_message(update.effective_chat.id, "Continue verification in a private chat with the bot.")
         return
     await delete_message_tracked(context, uid, update.message.message_id, "applicant_identity_upload")
     stage, payload = get_session(uid)
     if stage not in ("license", "selfie"):
-        await update.message.reply_text("<i>Use the buttons below to begin verification.</i>", reply_markup=main_menu(uid))
+        await send_ui_message(update.effective_chat.id, "<i>Use the buttons below to begin verification.</i>", reply_markup=main_menu(uid))
         return
     if stage == "license":
         payload["license_file"] = file_ref
@@ -842,7 +839,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     dob = payload.get("dob")
     if not license_file or not dob:
         clear_session(uid)
-        await update.effective_chat.send_message("<b>SESSION INCOMPLETE</b>\nStart again from the main screen.", reply_markup=main_menu(uid))
+        await send_ui_message(uid, "<b>SESSION INCOMPLETE</b>\nStart again from the main screen.", reply_markup=main_menu(uid))
         return
     user = update.effective_user
     username = "@" + user.username if user.username else "(no username)"
@@ -899,7 +896,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
     if update.effective_chat.type != "private":
-        await update.message.reply_text("Continue verification in a private chat with the bot.")
+        await send_ui_message(update.effective_chat.id, "Continue verification in a private chat with the bot.")
         return
     if doc.mime_type not in {"image/jpeg", "image/png", "image/webp"} or (doc.file_size and doc.file_size > 10 * 1024 * 1024):
         uid = update.effective_user.id
