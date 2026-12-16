@@ -253,7 +253,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "APPLICATION SUBMITTED\n\nYour information has been sent to the channel administrator "
             "for manual review. Your status is pending. You will receive a message when a decision "
-            "is made.\n\nUse /delete_me to withdraw your pending application and request deletion.")
+            "is made. Review is manual; the bot does not authenticate documents or perform liveness checks.\n\n"
+            "Use /delete_me to withdraw your pending application and request deletion.")
     except Exception:
         log.exception("Admin notification failed for applicant %s", uid)
         for mid in review_ids:
