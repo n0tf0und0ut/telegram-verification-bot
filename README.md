@@ -89,7 +89,15 @@ Production startup fails if `DATABASE_URL` is missing, preventing a silent fallb
 
 ### Existing SQLite data
 
-Switching from SQLite to Postgres does not magically copy the old database. If the current deployment has application records that must be preserved, export its SQLite database before replacing that deployment and run the migration utility against the export and the new `DATABASE_URL`. Do not assume the old container file will survive the deploy.
+Switching from SQLite to Postgres does not magically copy the old database. If a SQLite export is available, enable external access for the Postgres addon temporarily, then run the migration from a machine that has both the SQLite file and the Postgres connection string:
+
+```sh
+SQLITE_SOURCE=/path/to/verification.sqlite3 \
+DATABASE_URL='postgresql://...' \
+python migrate_sqlite_to_postgres.py
+```
+
+The migration preserves account statuses, active sessions, settings, outstanding deletion tasks, invite records, and audit records. It intentionally clears legacy DOB values stored in the permanent users table. After migration, turn external database access off again. If no SQLite export exists, the old records cannot be migrated by this script.
 
 ## Tests
 
