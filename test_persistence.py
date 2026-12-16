@@ -1239,15 +1239,25 @@ class RevocationSafetyTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.commit()
 
-    async def test_revocation_losing_state_race_does_not_start_cleanup(self):
+    async def test_revocation_claims_denial_and_queues_removal_atomically(self):
         user_id = 799993002
         set_user(user_id, "approved", [99102])
-        context = SimpleNamespace(bot=SimpleNamespace())
-        with patch("bot.transition_user", return_value=False) as transition, patch("bot.delete_review_messages", AsyncMock()) as deletion:
-            result = await revoke_account(context, user_id)
-        self.assertEqual(result["status"], "changed")
-        deletion.assert_not_awaited()
-        self.assertEqual(get_status(user_id), "approved")
+
+        class FailingBot:
+            async def ban_chat_member(self, chat_id, target):
+                raise TelegramError("temporary failure")
+
+        with patch("bot.delete_review_messages", AsyncMock()) as deletion:
+            result = await revoke_account(SimpleNamespace(bot=FailingBot()), user_id)
+        self.assertEqual(result["status"], "revoked")
+        self.assertFalse(result["removed"])
+        deletion.assert_awaited_once()
+        self.assertEqual(get_status(user_id), "revoked")
+        task = db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (user_id,)
+        ).fetchone()
+        self.assertIsNotNone(task)
+        db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (user_id,))
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.commit()
 
@@ -1302,6 +1312,11 @@ class DurableCommunityRemovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(task)
         self.assertEqual(task["attempts"], 1)
         self.assertEqual(task["last_error"], "TelegramError")
+        db.execute(
+            "UPDATE community_removal_tasks SET next_attempt_at=? WHERE user_id=?",
+            (now(), user_id),
+        )
+        db.commit()
 
         class RecoveringBot:
             def __init__(self):
