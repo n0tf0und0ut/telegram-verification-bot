@@ -73,5 +73,5 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python -m unittest test_z_name_based_admin_and_start -v
-      - run: python -m py_compile bot.py test_z_name_based_admin_and_start.py
+      - run: python -m unittest test_z_name_based_admin_and_start test_admin_regressions -v
+      - run: python -m py_compile bot.py test_z_name_based_admin_and_start.py test_admin_regressions.py
