@@ -1939,66 +1939,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user or not getattr(update, "effective_message", None):
         return
     uid = update.effective_user.id
-    raw = (update.message.text or "").strip()
+    record_profile(update.effective_user)
     if is_admin(uid):
-        stage, _ = get_session(uid)
-        if stage in ("admin_allow", "admin_revoke", "admin_ban", "admin_unban", "admin_status"):
-            if not raw.isdigit() or int(raw) <= 0:
-                await send_ui_message(update.effective_chat.id, "<h3>INVALID ID</h3><p>Enter a positive numeric Telegram user ID, or cancel.</p>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
-                return
-            target = int(raw)
-            if target == ADMIN_ID and stage != "admin_status":
-                clear_session(uid)
-                await send_ui_message(update.effective_chat.id, "<h3>INVALID TARGET</h3><p>You cannot moderate your own administrator account.</p>", reply_markup=admin_menu())
-                return
-            if stage in ("admin_revoke", "admin_ban"):
-                is_ban = stage == "admin_ban"
-                confirm_stage = "admin_ban_confirm" if is_ban else "admin_revoke_confirm"
-                confirm_action = "ban_confirm" if is_ban else "revoke_confirm"
-                cancel_action = "ban_cancel" if is_ban else "revoke_cancel"
-                save_session(uid, confirm_stage, {"target_id": target})
-                label = "PERMANENT BAN" if is_ban else "ACCESS REVOCATION"
-                consequence = "This permanently blocks the account until an administrator explicitly unbans it." if is_ban else "This revokes authorization, invalidates its invitation where possible, and attempts community removal."
-                await send_ui_message(update.effective_chat.id,
-                    f"<h2>CONFIRM {label}</h2><p>Target account: <code>{target}</code></p><p>Current status: <b>{escape(get_status(target).upper())}</b></p><footer>{consequence}</footer>",
-                    InlineKeyboardMarkup([[InlineKeyboardButton("Confirm", callback_data=f"admin:{confirm_action}:{target}")],
-                                          [InlineKeyboardButton("Cancel", callback_data=f"admin:{cancel_action}")]]))
-                return
-            clear_session(uid)
-            if stage == "admin_status":
-                status = get_status(target)
-                controls = []
-                if target != ADMIN_ID and status != "banned":
-                    controls.extend([[InlineKeyboardButton("Revoke access", callback_data=f"admin:revoke_target:{target}")],
-                                     [InlineKeyboardButton("Ban member", callback_data=f"admin:ban_target:{target}")]])
-                elif status == "banned":
-                    controls.append([InlineKeyboardButton("Unban member", callback_data=f"admin:unban_target:{target}")])
-                controls.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
-                await send_ui_message(update.effective_chat.id,
-                    f"<h2>MEMBER STATUS</h2><p>Account <code>{target}</code></p><p>Current status: <b>{escape(status.upper())}</b></p>",
-                    InlineKeyboardMarkup(controls))
-            elif stage == "admin_allow":
-                async with account_action_lock():
-                    if get_status(target) == "banned":
-                        await send_ui_message(update.effective_chat.id, "<h2>ACCOUNT IS BANNED</h2><p>Unban it first. Unbanning does not authorize it; use Authorize account afterwards.</p>", admin_menu())
-                        return
-                    await delete_review_messages(context, target)
-                    set_user(target, "approved", [], source="trusted_exception")
-                    db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target,))
-                    db.commit()
-                    audit(uid, target, "trusted_authorized")
-                    link = await invitation_for(context, target)
-                    db.execute("UPDATE invite_links SET delivery_status='manual',updated_at=? WHERE user_id=?", (now(), target))
-                    db.commit()
-                await send_ui_message(update.effective_chat.id,
-                    f"<h2>TRUSTED ACCOUNT AUTHORIZED</h2><p><code>{target}</code> does not need to start or message the bot.</p><p><a href=\"{escape(link, quote=True)}\">Open 24-hour join-request link</a></p><footer>Share this link with the authorized account.</footer>",
-                    admin_menu())
-            elif stage == "admin_unban":
-                changed = await unban_account(context, target, actor_id=uid)
-                await send_ui_message(update.effective_chat.id,
-                    f"<h2>UNBAN RESULT</h2><p>Account <code>{target}</code></p><p>{'Telegram ban removed; account remains unauthorized.' if changed is True else 'Unban/cleanup is queued for retry; account remains unauthorized and no ban retry can reverse the action.' if changed == 'queued' else 'Account is not currently banned.'}</p>",
-                    admin_menu())
-            return
+        # Administrator actions are button-driven; typed identifiers are never accepted.
+        clear_session(uid)
+        await send_ui_message(
+            update.effective_chat.id,
+            "<p>Use the dashboard buttons to select a person by name.</p>",
+            admin_menu(),
+        )
         return
     stage, payload = get_session(uid)
     if stage == "dob":
@@ -2073,10 +2022,11 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     username = "@" + user.username if user.username else "(no username)"
     review_ids = []
     try:
+        record_profile(user)
         review_html = (
             "<b>NEW APPLICATION</b>\n"
             + escape(user.full_name) + "\n"
-            + escape(username) + " · <code>" + str(uid) + "</code>\n"
+            + escape(username) + "\n"
             + "DOB · <code>" + escape(dob) + "</code>\n"
             + "<i>Manual review only · authenticity and liveness are not verified.</i>"
         )
@@ -2210,6 +2160,7 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
     request = update.chat_join_request
     if request.chat.id != CHANNEL_ID:
         return
+    record_profile(request.from_user)
     uid = request.from_user.id
     async with account_action_lock():
         # Read authorization while holding the same lock used by revocation.
@@ -2232,6 +2183,7 @@ def main():
         Defaults(parse_mode=ParseMode.HTML)
     ).build()
     private_chat = filters.ChatType.PRIVATE
+    app.add_handler(MessageHandler(private_chat & filters.ALL, track_incoming_message), group=-1)
     app.add_handler(CommandHandler("start", start, filters=private_chat))
     app.add_handler(CallbackQueryHandler(callback_router, pattern=r"^(user|admin):"))
     app.add_handler(ChatJoinRequestHandler(handle_join_request))
