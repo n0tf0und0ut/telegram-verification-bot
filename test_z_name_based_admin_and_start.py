@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock, patch
 from bot import (
     ADMIN_ID, db, record_profile, track_chat_message, set_setting,
     get_setting, save_session, get_session, set_user, member_label,
-    show_member_selector, reset_private_chat, start,
+    show_member_selector, reset_private_chat, start, ban_account,
+    unban_account, get_status, select_member,
 )
 
 
@@ -35,6 +36,60 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(button.callback_data == f"admin:select:revoke:{target}:0" for button in buttons))
         self.assertNotIn(str(target), " ".join(button.text for button in buttons))
         self.assertEqual(member_label(target), "Ada Lovelace · @ada_l")
+
+
+    async def test_owner_is_never_listed_as_a_ban_target_and_backend_rejects_owner_ban(self):
+        record_profile(SimpleNamespace(id=ADMIN_ID, first_name="Owner", last_name="Account", username="owner"))
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=910),
+            answer=AsyncMock(),
+        )
+        with patch("bot.edit_query", new=AsyncMock()) as edit:
+            await show_member_selector(query, SimpleNamespace(), "ban", 0)
+        markup = edit.await_args.kwargs["reply_markup"]
+        labels = [button.text for row in markup.inline_keyboard for button in row]
+        self.assertFalse(any("Owner Account" in label for label in labels))
+        with self.assertRaisesRegex(ValueError, "owner account cannot be banned"):
+            await ban_account(SimpleNamespace(), ADMIN_ID, actor_id=ADMIN_ID)
+
+    async def test_unban_selector_only_lists_banned_accounts_and_has_empty_state(self):
+        banned, approved = 880005, 880006
+        record_profile(SimpleNamespace(id=banned, first_name="Banned", last_name="Person", username="banned"))
+        record_profile(SimpleNamespace(id=approved, first_name="Approved", last_name="Person", username="approved"))
+        set_user(banned, "banned")
+        set_user(approved, "approved")
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=911),
+            answer=AsyncMock(),
+        )
+        with patch("bot.edit_query", new=AsyncMock()) as edit:
+            await show_member_selector(query, SimpleNamespace(), "unban", 0)
+        markup = edit.await_args.kwargs["reply_markup"]
+        labels = [button.text for row in markup.inline_keyboard for button in row]
+        self.assertTrue(any("Banned Person" in label for label in labels))
+        self.assertFalse(any("Approved Person" in label for label in labels))
+
+        db.execute("UPDATE users SET status='approved' WHERE user_id=?", (banned,))
+        db.commit()
+        with patch("bot.edit_query", new=AsyncMock()) as edit:
+            await show_member_selector(query, SimpleNamespace(), "unban", 0)
+        self.assertIn("no currently banned accounts", edit.await_args.args[1].lower())
+
+    async def test_successful_unban_resets_account_to_new_verification_state(self):
+        target = 880007
+        record_profile(SimpleNamespace(id=target, first_name="Reentry", last_name="User", username="reentry"))
+        set_user(target, "banned")
+        save_session(target, "admin_ban_confirm", {"target_id": target})
+        context = SimpleNamespace(bot=SimpleNamespace(unban_chat_member=AsyncMock(return_value=True)))
+        result = await unban_account(context, target, actor_id=ADMIN_ID)
+        self.assertIs(result, True)
+        self.assertEqual(get_status(target), "new")
+        self.assertIsNone(get_session(target)[0])
+        self.assertIsNone(db.execute(
+            "SELECT 1 FROM community_removal_tasks WHERE user_id=?", (target,)
+        ).fetchone())
 
     async def test_start_reset_deletes_command_and_every_tracked_private_message(self):
         uid = 880002
