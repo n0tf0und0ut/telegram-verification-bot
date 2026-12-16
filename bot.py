@@ -71,8 +71,12 @@ def rich_reply_markup(markup):
     return {"inline_keyboard": rows}
 
 
+def rich_content(html):
+    return html.replace("\\r\\n", "\\n").replace("\\n", "<br/>")
+
+
 async def send_ui_message(chat_id, html, reply_markup=None):
-    payload = {"chat_id": chat_id, "rich_message": {"html": html}}
+    payload = {"chat_id": chat_id, "rich_message": {"html": rich_content(html)}}
     markup = rich_reply_markup(reply_markup)
     if markup is not None:
         payload["reply_markup"] = markup
@@ -83,7 +87,7 @@ async def edit_ui_message(chat_id, message_id, html, reply_markup=None):
     payload = {
         "chat_id": chat_id,
         "message_id": message_id,
-        "rich_message": {"html": html},
+        "rich_message": {"html": rich_content(html)},
     }
     markup = rich_reply_markup(reply_markup)
     if markup is not None:
