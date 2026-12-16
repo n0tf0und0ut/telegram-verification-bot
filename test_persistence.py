@@ -95,7 +95,7 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
 
 
     def test_rich_content_preserves_line_breaks(self):
-        self.assertEqual(rich_content("First line\\nSecond line"), "First line<br/>Second line")
+        self.assertEqual(rich_content("First line\nSecond line"), "First line<br/>Second line")
 
     async def test_send_ui_message_calls_rich_message_api(self):
         api = AsyncMock(return_value={"message_id": 2000})
