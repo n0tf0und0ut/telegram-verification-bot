@@ -373,6 +373,10 @@ class PostgresMigrationTests(unittest.TestCase):
                     user_id INTEGER PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending'
                 );
+                CREATE TABLE community_removal_tasks (
+                    user_id INTEGER PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT, created_at TEXT NOT NULL, next_attempt_at TEXT NOT NULL DEFAULT ''
+                );
             """)
             source.execute(
                 "INSERT INTO users VALUES(?,?,?,?,?,?,?)",
@@ -395,6 +399,10 @@ class PostgresMigrationTests(unittest.TestCase):
                 "INSERT INTO invite_links VALUES(?,?,?,?,?)",
                 (user_id, "https://t.me/+migration", "2026-12-02T00:00:00+00:00", "2026-12-01T00:00:00+00:00", "failed"),
             )
+            source.execute(
+                "INSERT INTO community_removal_tasks VALUES(?,?,?,?,?)",
+                (user_id, 2, "TelegramError", "2026-12-01T00:00:00+00:00", "2026-12-01T00:10:00+00:00"),
+            )
             source.commit()
             source.close()
 
@@ -407,12 +415,14 @@ class PostgresMigrationTests(unittest.TestCase):
                 task = target.execute("SELECT reason FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456)).fetchone()
                 event = target.execute("SELECT event,target_id FROM audit_events WHERE id=%s", (17,)).fetchone()
                 invite = target.execute("SELECT delivery_status FROM invite_links WHERE user_id=%s", (user_id,)).fetchone()
+                removal = target.execute("SELECT attempts,last_error FROM community_removal_tasks WHERE user_id=%s", (user_id,)).fetchone()
                 self.assertEqual((user["status"], user["dob"]), ("approved", None))
                 self.assertEqual(session["stage"], "selfie")
                 self.assertIsNone(setting)
                 self.assertEqual(task["reason"], "migration-test")
                 self.assertEqual((event["event"], event["target_id"]), ("approved", user_id))
                 self.assertEqual(invite["delivery_status"], "failed")
+                self.assertEqual((removal["attempts"], removal["last_error"]), (2, "TelegramError"))
             finally:
                 target.execute("DELETE FROM users WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM sessions WHERE user_id=%s", (user_id,))
@@ -420,6 +430,7 @@ class PostgresMigrationTests(unittest.TestCase):
                 target.execute("DELETE FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456))
                 target.execute("DELETE FROM audit_events WHERE id=%s", (17,))
                 target.execute("DELETE FROM invite_links WHERE user_id=%s", (user_id,))
+                target.execute("DELETE FROM community_removal_tasks WHERE user_id=%s", (user_id,))
                 target.commit()
                 target.close()
 
