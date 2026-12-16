@@ -1285,9 +1285,7 @@ async def show_member_selector(q, context, action, page=0):
         status = (row["status"] or "new").replace("_", " ").title()
         name = " ".join(part for part in (row["first_name"], row["last_name"]) if part).strip()
         username = f"@{row['username']}" if row["username"] else ""
-        label = name or username or "Unnamed account"
-        if username and name:
-            label += f" · {username}"
+        label = name or "Unnamed account"
         if action == "unban" and row["status"] != "banned":
             continue
         if row["user_id"] == ADMIN_ID:
@@ -1311,7 +1309,7 @@ async def show_member_selector(q, context, action, page=0):
         "allow":"AUTHORIZE ACCOUNT", "revoke":"REVOKE ACCESS", "ban":"BAN MEMBER",
         "unban":"UNBAN MEMBER", "status":"MEMBER STATUS",
     }.get(action, "SELECT MEMBER")
-    body = ("<p>Select a person by name.</p>" if len(buttons) > 1 else
+    body = ("<p>Select a person by name.</p>" if rows else
             "<p>No banned members to unban.</p>" if action == "unban" else
             "<p>No eligible people are available yet. A person must first start a private chat with the bot, apply, or submit a join request.</p>")
     await edit_query(q, f"<h2>{heading}</h2>{body}", reply_markup=InlineKeyboardMarkup(buttons))
@@ -1348,8 +1346,8 @@ async def select_member(q, context, action, target, page=0):
                          reply_markup=admin_menu())
     elif action == "unban":
         changed = await unban_account(context, target, actor_id=q.from_user.id)
-        message = ("Telegram ban removed; authorization remains revoked." if changed is True else
-                   "Unban is queued for retry; authorization remains revoked." if changed == "queued" else
+        message = ("Telegram ban removed. The person can start verification again as a new applicant." if changed is True else
+                   "Unban is queued for retry. Verification becomes available after Telegram confirms the unban." if changed == "queued" else
                    "This account is not currently banned.")
         await edit_query(q, f"<h2>UNBAN RESULT</h2><p><b>{label}</b></p><p>{message}</p>", reply_markup=admin_menu())
     elif action in ("revoke", "ban"):
@@ -1948,7 +1946,7 @@ async def ban_account(context, target_id, actor_id=ADMIN_ID):
 
 
 async def unban_account(context, target_id, actor_id=ADMIN_ID):
-    """Persist revoked state and an unban outbox task before Telegram side effects."""
+    """Persist a non-admissible unbanning state and durable unban task before side effects."""
     if actor_id != ADMIN_ID:
         raise PermissionError("Only the configured administrator may unban members.")
     if target_id <= 0 or target_id == ADMIN_ID:
