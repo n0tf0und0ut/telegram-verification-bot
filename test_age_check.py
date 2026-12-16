@@ -1,7 +1,7 @@
 import unittest
 from datetime import date
 
-from age_check import parse_dob_and_age
+from age_check import parse_dob_and_age, session_dob_is_eligible
 
 
 class AgeCheckTests(unittest.TestCase):
@@ -35,3 +35,19 @@ class AgeCheckTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SavedSessionEligibilityTests(unittest.TestCase):
+    def test_current_format_and_exactly_21_are_accepted(self):
+        self.assertTrue(session_dob_is_eligible("12/16/2005", date(2026, 12, 16)))
+
+    def test_under_21_saved_session_is_rejected(self):
+        self.assertFalse(session_dob_is_eligible("12/17/2005", date(2026, 12, 16)))
+
+    def test_legacy_iso_session_is_rejected_and_must_restart(self):
+        self.assertFalse(session_dob_is_eligible("2000-01-01", date(2026, 12, 16)))
+
+    def test_missing_or_malformed_saved_dob_is_rejected(self):
+        for value in (None, "", "not-a-date", "02/29/2001"):
+            with self.subTest(value=value):
+                self.assertFalse(session_dob_is_eligible(value, date(2026, 12, 16)))
