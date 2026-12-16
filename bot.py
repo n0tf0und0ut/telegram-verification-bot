@@ -444,24 +444,24 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status = get_status(uid)
     if status == "pending":
         await send_ui_message(update.effective_chat.id, 
-            "<b>APPLICATION IN REVIEW</b>\n<i>Your submission is with the administrator.</i>",
+            "<h2>APPLICATION IN REVIEW</h2><p>Your submission is with the administrator.</p>",
             reply_markup=main_menu(uid))
     elif status == "approved":
         invite = db.execute("SELECT delivery_status FROM invite_links WHERE user_id=?", (uid,)).fetchone()
         delivery = invite["delivery_status"] if invite else "pending"
         message = (
-            "<b>ACCESS APPROVED</b>\nYour private invitation has been sent."
+            "<h2>ACCESS APPROVED</h2><p>Your private invitation has been sent.</p>"
             if delivery == "sent" else
-            "<b>ACCESS APPROVED</b>\nThe administrator will share your invitation."
+            "<h2>ACCESS APPROVED</h2><p>The administrator will share your invitation.</p>"
             if delivery == "manual" else
-            "<b>ACCESS APPROVED</b>\nInvitation delivery is being resolved."
+            "<h2>ACCESS APPROVED</h2><p>Invitation delivery is being resolved.</p>"
         )
         await send_ui_message(update.effective_chat.id, message, reply_markup=main_menu(uid))
     elif status in ("rejected", "revoked", "expired"):
         message = {
-            "rejected": "<b>APPLICATION NOT APPROVED</b>\nYou may contact the administrator if you believe this is an error.",
-            "revoked": "<b>ACCESS REVOKED</b>\nThis account is no longer authorized.",
-            "expired": "<b>APPLICATION EXPIRED</b>\nYou can submit a new application."
+            "rejected": "<h2>APPLICATION NOT APPROVED</h2><p>You may contact the administrator if you believe this is an error.</p>",
+            "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
+            "expired": "<h2>APPLICATION EXPIRED</h2><p>You can submit a new application.</p>"
         }[status]
         await send_ui_message(update.effective_chat.id, message, reply_markup=main_menu(uid))
     else:
@@ -692,9 +692,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif stage == "dob":
             await edit_query(q, "<b>01 / 03</b>  ·  <b>DATE OF BIRTH</b>\n\nEnter your date of birth as <code>YYYY-MM-DD</code>.", reply_markup=cancel_button())
         elif stage == "license":
-            await edit_query(q, "<b>02 / 03</b>  ·  <b>DRIVER'S LICENSE</b>\n\nSend a clear image of the <b>front</b> of your license.", reply_markup=cancel_button())
+            await edit_query(q, "<h2>02 / 03</h2><h3>DRIVER'S LICENSE</h3><p>Send a clear image of the <b>front</b> of your license.</p>", reply_markup=cancel_button())
         elif stage == "selfie":
-            await edit_query(q, "<b>03 / 03</b>  ·  <b>SELFIE</b>\n\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
+            await edit_query(q, "<h2>03 / 03</h2><h3>SELFIE</h3><p>Send a clear, recent selfie with your face fully visible.</p>", reply_markup=cancel_button())
         else:
             await edit_query(q, "<b>NO ACTIVE SESSION</b>\nStart a new verification from the main screen.", reply_markup=main_menu(uid))
     elif action == "consent":
@@ -705,13 +705,13 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         payload["prompt_message_id"] = q.message.message_id
         save_session(uid, "dob", payload)
         await edit_query(q, 
-            "<b>01 / 03</b>  ·  <b>DATE OF BIRTH</b>\n\n"
-            "Enter your date of birth as <code>YYYY-MM-DD</code>.\n"
-            "<i>Example: 2000-04-23</i>",
+            "<h2>01 / 03</h2><h3>DATE OF BIRTH</h3><p>"
+            "Enter your date of birth as <code>YYYY-MM-DD</code>.</p>"
+            "<footer>Example: 2000-04-23</footer>",
             reply_markup=cancel_button())
     elif action == "cancel":
         clear_session(uid)
-        await edit_query(q, "<b>VERIFICATION CANCELLED</b>\nNo application was submitted.", reply_markup=main_menu(uid))
+        await edit_query(q, "<h2>VERIFICATION CANCELLED</h2><p>No application was submitted.</p>", reply_markup=main_menu(uid))
     elif action == "status":
         status = get_status(uid)
         messages = {
@@ -719,10 +719,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "pending": "<b>IN REVIEW</b>\nYour application is awaiting an administrator decision.",
             "approved": "<b>APPROVED</b>\nCheck your invitation message.",
             "rejected": "<b>NOT APPROVED</b>\nContact the administrator if you believe this is an error.",
-            "revoked": "<b>ACCESS REVOKED</b>\nThis account is no longer authorized.",
+            "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
             "expired": "<b>EXPIRED</b>\nYou can submit a new application.",
         }
-        await edit_query(q, "<b>APPLICATION STATUS</b>\n\n" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
+        await edit_query(q, "<h2>APPLICATION STATUS</h2><hr/>" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
     elif action == "delete":
         row = get_user(uid)
         if row and row["status"] in ("approved", "rejected", "revoked"):
@@ -734,7 +734,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             remaining = json.loads(get_user(uid)["review_message_ids"] or "[]")
             set_user(uid, "new", remaining)
         await edit_query(q, 
-            "<b>APPLICATION DATA CLEARED</b>\nFailed Telegram deletions are queued for automatic retry. "
+            "<h2>APPLICATION DATA CLEARED</h2><p>Failed Telegram deletions are queued for automatic retry. "
             "Telegram copies, screenshots, downloads, or administrator-saved copies may remain outside the bot's control.",
             reply_markup=main_menu(uid))
 
@@ -799,7 +799,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await delete_message_tracked(context, uid, update.message.message_id, "applicant_dob_invalid")
         await edit_prompt(context, uid, payload,
-                          "<b>DATE NOT RECOGNIZED</b>\nEnter a real date in the format <code>YYYY-MM-DD</code>.",
+                          "<h3>DATE NOT RECOGNIZED</h3><p>Enter a real date in the format <code>YYYY-MM-DD</code>.</p>",
                           cancel_button())
         return
     await delete_message_tracked(context, uid, update.message.message_id, "applicant_dob")
@@ -807,7 +807,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         clear_session(uid)
         set_user(uid, "rejected")
         await edit_prompt(context, uid, payload,
-                          "<b>AGE REQUIREMENT NOT MET</b>\nAccess is limited to people aged 18 or over.",
+                          "<h2>AGE REQUIREMENT NOT MET</h2><p>Access is limited to people aged 18 or over.</p>",
                           main_menu(uid))
         return
     payload["dob"] = raw
@@ -838,7 +838,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
             context, uid, payload,
             "<b>03 / 03</b>  ·  <b>SELFIE</b>\n\n"
             "Send a clear, recent selfie with your face fully visible. "
-            "<i>Send as a photo or image file to preserve original quality.</i>",
+            "<footer>Send as a photo or image file to preserve original quality.</footer>",
             cancel_button())
         save_session(uid, "selfie", payload)
         return
@@ -885,8 +885,8 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         audit(uid, uid, "application_submitted")
         await edit_prompt(
             context, uid, payload,
-            "<b>APPLICATION RECEIVED</b>\n"
-            "<i>Your materials are with the administrator.</i>\n\n"
+            "<h2>APPLICATION RECEIVED</h2>"
+            "<p>Your materials are with the administrator.</p>"
             "You will receive a message when a decision is made.",
             main_menu(uid))
     except TelegramError:
@@ -895,7 +895,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
             await delete_message_tracked(context, ADMIN_ID, mid, f"failed_submission:{uid}")
         await edit_prompt(
             context, uid, payload,
-            "<b>SUBMISSION NOT SENT</b>\nYour application was not recorded. Please try again later.",
+            "<h2>SUBMISSION NOT SENT</h2><p>Your application was not recorded. Please try again later.</p>",
             main_menu(uid))
 
 
