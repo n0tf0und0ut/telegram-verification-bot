@@ -87,7 +87,7 @@ async def try_delete_applicant_message(message, uid):
 
 def consent_markup(uid):
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("I agree — continue", callback_data=f"consent:yes:{uid}"),
+        InlineKeyboardButton("Continue", callback_data=f"consent:yes:{uid}"),
         InlineKeyboardButton("Cancel", callback_data=f"consent:no:{uid}")
     ]])
 
@@ -111,24 +111,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["stage"] = "consent"
     await update.message.reply_text(
         "AGE VERIFICATION · 18+\n\n"
-        "To request access, you must be at least 18.\n\n"
-        "WHAT YOU WILL SUBMIT\n"
+        "Access to this channel is restricted to adults.\n\n"
+        "You’ll need to submit:\n\n"
         "1. Your date of birth.\n"
-        "2. A photo of the front of your driver's license.\n"
-        "3. A selfie showing your face.\n\n"
-        "HOW REVIEW WORKS\n"
-        "Your date of birth and images will be sent to the channel administrator's private "
-        "Telegram chat for manual review. The administrator will compare your date of birth "
-        "with your ID and check that the selfie matches the ID photo. This bot does not "
-        "authenticate documents or perform liveness checks.\n\n"
-        "PRIVACY\n"
-        "Telegram bot chats are not end-to-end encrypted. The administrator can view or save "
-        "what you submit. The bot attempts to delete review messages after a decision, but "
-        "Telegram may retain copies outside the bot's control. Use /delete_me to withdraw a "
-        "pending application and request deletion of review messages.\n\n"
-        "The bot also attempts to delete your submitted messages from this chat after processing, "
-        "but Telegram may refuse. Continue only if you consent to sharing these materials with the "
-        "channel administrator. You can use /cancel before submission.",
+        "2. A photo of your driver’s license.\n"
+        "3. A selfie.\n\n"
+        "Your submission will be sent to the channel administrator for manual review.\n\n"
+        "Privacy: Your information may be viewed or saved by the administrator. "
+        "Telegram bot chats are not end-to-end encrypted.\n\n"
+        "Continue only if you consent to submitting these materials.",
         reply_markup=consent_markup(uid))
 
 
