@@ -1211,6 +1211,9 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         clear_session(uid)
         await send_ui_message(uid, "<h2>SESSION INCOMPLETE</h2><p>Start again from the main screen.</p>", reply_markup=main_menu(uid))
         return
+    # Ensure first-time applicants have a row before the compare-and-set.
+    if not get_user(uid):
+        set_user(uid, "new")
     # Reserve submission before the external album send. A repeated final upload
     # cannot create a second review record while Telegram is processing.
     if not transition_user(uid, get_status(uid), "submitting"):
