@@ -4,6 +4,7 @@ import logging
 from html import escape
 import os
 import sqlite3
+import httpx
 from datetime import date, datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -25,6 +26,82 @@ DB_PATH = os.environ.get("DB_PATH", "verification.sqlite3")
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
+
+API_CLIENT = None
+
+
+async def telegram_api(method, payload):
+    """Call Bot API methods added after the pinned PTB model, including Rich Messages."""
+    global API_CLIENT
+    if API_CLIENT is None:
+        API_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(20.0))
+    try:
+        response = await API_CLIENT.post(
+            f"https://api.telegram.org/bot{TOKEN}/{method}", json=payload
+        )
+        data = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise TelegramError(f"Telegram API request failed: {type(exc).__name__}") from exc
+    if not data.get("ok"):
+        raise TelegramError(data.get("description", f"Telegram API {method} failed"))
+    return data.get("result")
+
+
+def rich_reply_markup(markup):
+    if markup is None:
+        return None
+    rows = []
+    for row in markup.inline_keyboard:
+        converted = []
+        for button in row:
+            item = {"text": button.text}
+            if button.callback_data is not None:
+                item["callback_data"] = button.callback_data
+                if button.callback_data == "admin:approve" or button.callback_data.startswith("admin:approve:"):
+                    item["style"] = "success"
+                elif (button.callback_data.startswith("admin:reject:")
+                      or button.callback_data in {"user:cancel", "user:delete", "admin:revoke"}):
+                    item["style"] = "danger"
+                elif button.callback_data in {"user:consent", "user:start", "user:resume"}:
+                    item["style"] = "primary"
+            elif button.url is not None:
+                item["url"] = button.url
+            converted.append(item)
+        rows.append(converted)
+    return {"inline_keyboard": rows}
+
+
+async def send_ui_message(chat_id, html, reply_markup=None):
+    payload = {"chat_id": chat_id, "rich_message": {"html": html}}
+    markup = rich_reply_markup(reply_markup)
+    if markup is not None:
+        payload["reply_markup"] = markup
+    return await telegram_api("sendRichMessage", payload)
+
+
+async def edit_ui_message(chat_id, message_id, html, reply_markup=None):
+    payload = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "rich_message": {"html": html},
+    }
+    markup = rich_reply_markup(reply_markup)
+    if markup is not None:
+        payload["reply_markup"] = markup
+    return await telegram_api("editMessageText", payload)
+
+
+async def edit_query(query, html, reply_markup=None):
+    return await edit_ui_message(
+        query.message.chat_id, query.message.message_id, html, reply_markup
+    )
+
+
+async def close_api_client(app):
+    global API_CLIENT
+    if API_CLIENT is not None:
+        await API_CLIENT.aclose()
+        API_CLIENT = None
 
 
 class Database:
