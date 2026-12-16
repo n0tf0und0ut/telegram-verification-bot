@@ -17,48 +17,99 @@ from admission import join_request_decision
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
 CHANNEL_ID = int(os.environ["CHANNEL_ID"])
+DATABASE_URL = os.environ.get("DATABASE_URL")
 DB_PATH = os.environ.get("DB_PATH", "verification.sqlite3")
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
-db = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
-db.row_factory = sqlite3.Row
-db.execute("PRAGMA journal_mode=WAL")
-db.execute("PRAGMA foreign_keys=ON")
-db.execute("PRAGMA secure_delete=ON")
-db.executescript("""
-CREATE TABLE IF NOT EXISTS users (
- user_id INTEGER PRIMARY KEY, status TEXT NOT NULL DEFAULT 'new',
- dob TEXT, updated_at TEXT NOT NULL, review_message_ids TEXT,
- keep_review INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'application'
-);
-CREATE TABLE IF NOT EXISTS sessions (
- user_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
- updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS deletion_tasks (
- id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
- reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
- created_at TEXT NOT NULL, UNIQUE(chat_id,message_id)
-);
-CREATE TABLE IF NOT EXISTS invite_links (
- user_id INTEGER PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL, updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS audit_events (
- id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id INTEGER NOT NULL, target_id INTEGER NOT NULL,
- event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL
-);
-""")
-cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
-for name, declaration in (
-    ("review_message_ids", "TEXT"),
-    ("keep_review", "INTEGER NOT NULL DEFAULT 0"),
-    ("source", "TEXT NOT NULL DEFAULT 'application'"),
-):
-    if name not in cols:
-        db.execute(f"ALTER TABLE users ADD COLUMN {name} {declaration}")
-# DOB is deliberately never retained. Old values from previous releases are cleared.
+
+
+class Database:
+    """Small DB-API adapter: shared SQL with SQLite for tests and Postgres in production."""
+    def __init__(self, connection, backend):
+        self.connection = connection
+        self.backend = backend
+
+    def execute(self, sql, params=()):
+        if self.backend == "postgres":
+            sql = sql.replace("?", "%s")
+        return self.connection.execute(sql, params)
+
+    def commit(self):
+        self.connection.commit()
+
+
+if DATABASE_URL:
+    import psycopg
+    from psycopg.rows import dict_row
+
+    db = Database(
+        psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=10),
+        "postgres",
+    )
+    BIGINT = "BIGINT"
+    ID_PRIMARY_KEY = "BIGSERIAL PRIMARY KEY"
+else:
+    if os.environ.get("ALLOW_SQLITE", "").lower() != "true":
+        raise RuntimeError(
+            "DATABASE_URL is required. Add EthioDeploy's managed Postgres addon; "
+            "SQLite is permitted only for local tests with ALLOW_SQLITE=true."
+        )
+    connection = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute("PRAGMA secure_delete=ON")
+    db = Database(connection, "sqlite")
+    BIGINT = "INTEGER"
+    ID_PRIMARY_KEY = "INTEGER PRIMARY KEY AUTOINCREMENT"
+
+
+schema = [
+    f"""CREATE TABLE IF NOT EXISTS users (
+        user_id {BIGINT} PRIMARY KEY, status TEXT NOT NULL DEFAULT 'new',
+        dob TEXT, updated_at TEXT NOT NULL, review_message_ids TEXT,
+        keep_review INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'application'
+    )""",
+    f"""CREATE TABLE IF NOT EXISTS sessions (
+        user_id {BIGINT} PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{{}}',
+        updated_at TEXT NOT NULL
+    )""",
+    "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    f"""CREATE TABLE IF NOT EXISTS deletion_tasks (
+        id {ID_PRIMARY_KEY}, chat_id {BIGINT} NOT NULL, message_id {BIGINT} NOT NULL,
+        reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+        created_at TEXT NOT NULL, UNIQUE(chat_id,message_id)
+    )""",
+    f"""CREATE TABLE IF NOT EXISTS invite_links (
+        user_id {BIGINT} PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )""",
+    f"""CREATE TABLE IF NOT EXISTS audit_events (
+        id {ID_PRIMARY_KEY}, actor_id {BIGINT} NOT NULL, target_id {BIGINT} NOT NULL,
+        event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL
+    )""",
+]
+for statement in schema:
+    db.execute(statement)
+db.commit()
+
+# Upgrade databases created by earlier bot versions.
+if db.backend == "postgres":
+    db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS review_message_ids TEXT")
+    db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS keep_review INTEGER NOT NULL DEFAULT 0")
+    db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'application'")
+else:
+    cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
+    for name, declaration in (
+        ("review_message_ids", "TEXT"),
+        ("keep_review", "INTEGER NOT NULL DEFAULT 0"),
+        ("source", "TEXT NOT NULL DEFAULT 'application'"),
+    ):
+        if name not in cols:
+            db.execute(f"ALTER TABLE users ADD COLUMN {name} {declaration}")
+
+# DOB is deliberately never retained in the permanent user record.
 db.execute("UPDATE users SET dob=NULL")
 db.commit()
 
@@ -100,8 +151,8 @@ def audit(actor_id, target_id, event, detail=None):
 
 
 def enqueue_deletion(chat_id, message_id, reason):
-    db.execute("""INSERT OR IGNORE INTO deletion_tasks(chat_id,message_id,reason,created_at)
-                  VALUES(?,?,?,?)""", (chat_id, message_id, reason, now()))
+    db.execute("""INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at)
+                  VALUES(?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING""", (chat_id, message_id, reason, now()))
     db.commit()
 
 
@@ -149,7 +200,8 @@ def expire_sessions(hours=24):
     db.execute("DELETE FROM invite_links WHERE expires_at < ?", (now(),))
     db.execute("DELETE FROM audit_events WHERE created_at < ?", ((datetime.now(timezone.utc) - timedelta(days=365)).isoformat(),))
     db.commit()
-    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    if db.backend == "sqlite":
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return cur.rowcount
 
 
