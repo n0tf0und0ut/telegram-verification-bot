@@ -348,16 +348,16 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stage, _ = get_session(uid)
         if stage == "consent":
             await q.edit_message_text(
-                "AGE VERIFICATION · 18+\\n\\nYou will submit your date of birth, the front of your driver's license, "
+                "AGE VERIFICATION · 18+\n\nYou will submit your date of birth, the front of your driver's license, "
                 "and a selfie. Your materials go directly to the administrator for manual review. "
                 "Telegram bot chats are not end-to-end encrypted. Continue only if you consent.",
                 reply_markup=consent_markup())
         elif stage == "dob":
-            await q.edit_message_text("STEP 1 OF 3 · DATE OF BIRTH\\n\\nEnter your date of birth as YYYY-MM-DD.", reply_markup=cancel_button())
+            await q.edit_message_text("STEP 1 OF 3 · DATE OF BIRTH\n\nEnter your date of birth as YYYY-MM-DD.", reply_markup=cancel_button())
         elif stage == "license":
-            await q.edit_message_text("STEP 2 OF 3 · DRIVER'S LICENSE\\n\\nSend a clear photo of the FRONT of your driver's license.", reply_markup=cancel_button())
+            await q.edit_message_text("STEP 2 OF 3 · DRIVER'S LICENSE\n\nSend a clear photo of the FRONT of your driver's license.", reply_markup=cancel_button())
         elif stage == "selfie":
-            await q.edit_message_text("STEP 3 OF 3 · SELFIE\\n\\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
+            await q.edit_message_text("STEP 3 OF 3 · SELFIE\n\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
         else:
             await q.edit_message_text("No verification session is in progress.", reply_markup=main_menu(uid))
     elif action == "consent":
@@ -574,7 +574,7 @@ async def handle_bot_membership(update: Update, context: ContextTypes.DEFAULT_TY
         await context.bot.send_message(
             ADMIN_ID,
             "VERIFICATION CHANNEL CONNECTED\n\nI published and pinned the onboarding post automatically. "
-            "Use the dashboard's Verification channel invite button when you need to share access to the private lobby.")
+            "Share the private verification-channel invitation yourself with intended applicants.")
     except TelegramError:
         log.exception("Could not configure verification channel %s", change.chat.id)
         await context.bot.send_message(
