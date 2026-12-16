@@ -799,6 +799,8 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def startup_maintenance(app):
+    db.execute("DELETE FROM settings WHERE key IN ('verification_channel_id','verification_post_id')")
+    db.commit()
     expired = expire_sessions(24)
     pending_expired = await expire_pending_applications(app)
     if expired or pending_expired:
