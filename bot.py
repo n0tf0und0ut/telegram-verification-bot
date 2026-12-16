@@ -158,7 +158,10 @@ async def send_ui_message(chat_id, html, reply_markup=None):
     markup = rich_reply_markup(reply_markup)
     if markup is not None:
         payload["reply_markup"] = markup
-    return await telegram_api("sendMessage", payload)
+    result = await telegram_api("sendMessage", payload)
+    if isinstance(result, dict) and result.get("message_id"):
+        track_chat_message(chat_id, result["message_id"])
+    return result
 
 
 async def edit_ui_message(chat_id, message_id, html, reply_markup=None):
@@ -238,6 +241,8 @@ async def send_review_album(chat_id, assets, caption, caption_entities, reply_ma
     if not messages or len(messages) != len(assets):
         raise TelegramError("Telegram returned an incomplete review album.")
     message_ids = [message["message_id"] for message in messages]
+    for message_id in message_ids:
+        track_chat_message(chat_id, message_id)
     try:
         await telegram_api("editMessageReplyMarkup", {
             "chat_id": chat_id, "message_id": messages[0]["message_id"],
@@ -345,6 +350,14 @@ schema = [
         updated_at TEXT NOT NULL
     )""",
     "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    f"""CREATE TABLE IF NOT EXISTS user_profiles (
+        user_id {BIGINT} PRIMARY KEY, first_name TEXT NOT NULL DEFAULT '',
+        last_name TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+    )""",
+    f"""CREATE TABLE IF NOT EXISTS chat_messages (
+        chat_id {BIGINT} NOT NULL, message_id {BIGINT} NOT NULL,
+        created_at TEXT NOT NULL, PRIMARY KEY(chat_id,message_id)
+    )""",
     f"""CREATE TABLE IF NOT EXISTS deletion_tasks (
         id {ID_PRIMARY_KEY}, chat_id {BIGINT} NOT NULL, message_id {BIGINT} NOT NULL,
         reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
@@ -413,6 +426,71 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def record_profile(user):
+    """Remember only public Telegram identity fields needed for name-based selection."""
+    if not user:
+        return
+    db.execute(
+        """INSERT INTO user_profiles(user_id,first_name,last_name,username,updated_at)
+           VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
+           first_name=excluded.first_name,last_name=excluded.last_name,
+           username=excluded.username,updated_at=excluded.updated_at""",
+        (user.id, user.first_name or "", user.last_name or "", user.username or "", now()),
+    )
+    db.commit()
+
+
+def member_label(uid):
+    row = db.execute("SELECT first_name,last_name,username FROM user_profiles WHERE user_id=?", (uid,)).fetchone()
+    if not row:
+        return "Unidentified account"
+    name = " ".join(part for part in (row["first_name"], row["last_name"]) if part).strip()
+    username = f"@{row['username']}" if row["username"] else ""
+    label = escape(name or username or "Unnamed Telegram account")
+    return label + (f" · {escape(username)}" if name and username else "")
+
+
+def track_chat_message(chat_id, message_id):
+    if not chat_id or not message_id:
+        return
+    db.execute("INSERT INTO chat_messages(chat_id,message_id,created_at) VALUES(?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING",
+               (chat_id, message_id, now()))
+    db.commit()
+
+
+async def track_incoming_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message, user, chat = update.effective_message, update.effective_user, update.effective_chat
+    if not message or not user or not chat or chat.type != "private":
+        return
+    record_profile(user)
+    track_chat_message(chat.id, message.message_id)
+
+
+async def reset_private_chat(context, uid, command_message_id=None):
+    """Delete every known message in this private chat and invalidate old UI references."""
+    known = {int(row["message_id"]) for row in db.execute(
+        "SELECT message_id FROM chat_messages WHERE chat_id=?", (uid,)).fetchall()}
+    settings = db.execute("SELECT key,value FROM settings WHERE key LIKE ?", (f"ui_message:{uid}:%",)).fetchall()
+    for row in settings:
+        try:
+            known.add(int(row["value"]))
+        except (TypeError, ValueError):
+            pass
+    _, payload = get_session(uid)
+    try:
+        prompt_id = int(payload.get("prompt_message_id", 0))
+        if prompt_id:
+            known.add(prompt_id)
+    except (TypeError, ValueError):
+        pass
+    if command_message_id:
+        known.add(int(command_message_id))
+    for message_id in sorted(known, reverse=True):
+        await delete_message_tracked(context, uid, message_id, "start_chat_reset")
+    db.execute("DELETE FROM settings WHERE key LIKE ?", (f"ui_message:{uid}:%",))
+    db.commit()
+
+
 def get_user(uid):
     return db.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
 
@@ -474,6 +552,7 @@ async def delete_message_tracked(context, chat_id, message_id, reason):
     try:
         await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
         db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
         db.commit()
         return True
     except TelegramError as exc:
@@ -830,7 +909,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_ui_message(update.effective_chat.id, "<h3>OPEN THE BOT PRIVATELY</h3><p>This verification flow only works in a private chat.</p>")
         return
     uid = update.effective_user.id
+    record_profile(update.effective_user)
+    await reset_private_chat(context, uid, update.effective_message.message_id)
     if is_admin(uid):
+        clear_session(uid)
         await send_home(update.effective_message, uid)
         return
     status = get_status(uid)
