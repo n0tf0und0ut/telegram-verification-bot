@@ -118,11 +118,21 @@ async def delete_message_tracked(context, chat_id, message_id, reason):
 
 
 async def retry_deletions(context, limit=100):
-    rows = db.execute("SELECT id,chat_id,message_id FROM deletion_tasks ORDER BY id LIMIT ?", (limit,)).fetchall()
+    rows = db.execute("SELECT id,chat_id,message_id,reason FROM deletion_tasks ORDER BY id LIMIT ?", (limit,)).fetchall()
     for row in rows:
         try:
             await context.bot.delete_message(chat_id=row["chat_id"], message_id=row["message_id"])
             db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+            if row["reason"].startswith("review:"):
+                try:
+                    applicant = int(row["reason"].split(":", 1)[1])
+                    user_row = get_user(applicant)
+                    if user_row:
+                        refs = json.loads(user_row["review_message_ids"] or "[]")
+                        refs = [mid for mid in refs if mid != row["message_id"]]
+                        db.execute("UPDATE users SET review_message_ids=? WHERE user_id=?", (json.dumps(refs), applicant))
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    log.exception("Could not reconcile deleted review message %s", row["message_id"])
         except TelegramError as exc:
             db.execute("UPDATE deletion_tasks SET attempts=attempts+1,last_error=? WHERE id=?", (str(exc)[:500], row["id"]))
     db.commit()
@@ -738,8 +748,9 @@ async def handle_bot_membership(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def refresh_lobby_on_startup(app):
     expired = expire_sessions(24)
-    if expired:
-        log.info("Expired %s abandoned verification sessions.", expired)
+    pending_expired = await expire_pending_applications(app)
+    if expired or pending_expired:
+        log.info("Expired %s abandoned sessions and %s stale applications.", expired, pending_expired)
     await retry_deletions(app)
     app.create_task(maintenance_loop(app))
     channel_id = get_setting("verification_channel_id")
@@ -751,12 +762,27 @@ async def refresh_lobby_on_startup(app):
         log.exception("Could not refresh verification lobby post at startup")
 
 
+async def expire_pending_applications(context, days=30):
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    rows = db.execute("SELECT user_id FROM users WHERE status='pending' AND updated_at < ?", (cutoff,)).fetchall()
+    for row in rows:
+        uid = row["user_id"]
+        await delete_review_messages(context, uid)
+        remaining = json.loads(get_user(uid)["review_message_ids"] or "[]")
+        set_user(uid, "expired", remaining)
+        audit(ADMIN_ID, uid, "application_expired")
+    return len(rows)
+
+
 async def maintenance_loop(app):
     while True:
         await asyncio.sleep(900)
         try:
             expired = expire_sessions(24)
+            pending_expired = await expire_pending_applications(app)
             await retry_deletions(app)
+            if pending_expired:
+                log.info("Expired %s stale pending applications.", pending_expired)
             if expired:
                 log.info("Expired %s abandoned verification sessions.", expired)
         except Exception:
