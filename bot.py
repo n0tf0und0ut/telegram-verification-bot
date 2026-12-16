@@ -108,28 +108,55 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Your application was not approved. Contact the channel administrator.")
         return
     context.user_data.clear()
-    context.user_data["stage"] = "consent"
     await update.message.reply_text(
-        "AGE VERIFICATION · 18+\n\n"
-        "To request access, you must be at least 18.\n\n"
-        "WHAT YOU WILL SUBMIT\n"
-        "1. Your date of birth.\n"
-        "2. A photo of the front of your driver's license.\n"
-        "3. A selfie showing your face.\n\n"
-        "HOW REVIEW WORKS\n"
+        "18+ CHANNEL VERIFICATION\\n\\n"
+        "You must be at least 18 years old to request access. "
+        "Press the button below to review the requirements and begin.",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("Start Verification", callback_data=f"begin:{uid}")
+        ]])
+    )
+
+
+async def begin_verification(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if str(q.from_user.id) != q.data.split(":", 1)[1]:
+        await q.answer("This button is not for your account.", show_alert=True)
+        return
+    uid = q.from_user.id
+    status = get_status(uid)
+    if status != "new":
+        await q.answer()
+        await q.edit_message_text(
+            "Your verification is already " + ("approved." if status == "approved" else
+            "awaiting review." if status == "pending" else "not approved.")
+        )
+        return
+    await q.answer()
+    context.user_data.clear()
+    context.user_data["stage"] = "consent"
+    await q.edit_message_text(
+        "AGE VERIFICATION · 18+\\n\\n"
+        "To request access, you must be at least 18.\\n\\n"
+        "WHAT YOU WILL SUBMIT\\n"
+        "1. Your date of birth.\\n"
+        "2. A photo of the front of your driver's license.\\n"
+        "3. A selfie showing your face.\\n\\n"
+        "HOW REVIEW WORKS\\n"
         "Your date of birth and images will be sent to the channel administrator's private "
         "Telegram chat for manual review. The administrator will compare your date of birth "
         "with your ID and check that the selfie matches the ID photo. This bot does not "
-        "authenticate documents or perform liveness checks.\n\n"
-        "PRIVACY\n"
+        "authenticate documents or perform liveness checks.\\n\\n"
+        "PRIVACY\\n"
         "Telegram bot chats are not end-to-end encrypted. The administrator can view or save "
         "what you submit. The bot attempts to delete review messages after a decision, but "
         "Telegram may retain copies outside the bot's control. Use /delete_me to withdraw a "
-        "pending application and request deletion of review messages.\n\n"
+        "pending application and request deletion of review messages.\\n\\n"
         "The bot also attempts to delete your submitted messages from this chat after processing, "
         "but Telegram may refuse. Continue only if you consent to sharing these materials with the "
         "channel administrator. You can use /cancel before submission.",
-        reply_markup=consent_markup(uid))
+        reply_markup=consent_markup(uid)
+    )
 
 
 async def consent_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -365,6 +392,7 @@ def main():
     app.add_handler(CommandHandler("pending", pending))
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(CommandHandler("purge", purge))
+    app.add_handler(CallbackQueryHandler(begin_verification, pattern=r"^begin:\\d+$"))
     app.add_handler(CallbackQueryHandler(consent_action, pattern=r"^consent:"))
     app.add_handler(CallbackQueryHandler(admin_actions, pattern=r"^(approve|reject|retain):"))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
