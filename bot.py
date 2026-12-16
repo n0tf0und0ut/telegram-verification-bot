@@ -1544,7 +1544,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Never answer channel/group posts; this bot's workflow is private-chat only.
     if not update.effective_chat or update.effective_chat.type != "private":
         return
-    if not update.effective_user or not update.effective_message:
+    if not update.effective_user or not getattr(update, "effective_message", None):
         return
     uid = update.effective_user.id
     raw = (update.message.text or "").strip()
