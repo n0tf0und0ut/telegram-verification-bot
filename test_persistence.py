@@ -16,7 +16,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, main_menu, rich_reply_markup, retry_deletions, save_session, send_invitation, set_user)
+from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user)
 
 
 def open_secondary_connection():
@@ -92,6 +92,22 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         rows = rich_reply_markup(markup)["inline_keyboard"]
         self.assertEqual(rows[0][0]["style"], "primary")
         self.assertEqual(rows[1][0]["style"], "danger")
+
+
+    def test_rich_content_preserves_line_breaks(self):
+        self.assertEqual(rich_content("First line\\nSecond line"), "First line<br/>Second line")
+
+    async def test_send_ui_message_calls_rich_message_api(self):
+        api = AsyncMock(return_value={"message_id": 2000})
+        with patch("bot.telegram_api", api):
+            result = await send_ui_message(700011, "<h2>Welcome</h2>", consent_markup())
+        self.assertEqual(result["message_id"], 2000)
+        self.assertEqual(api.await_args.args[0], "sendRichMessage")
+        payload = api.await_args.args[1]
+        self.assertEqual(payload["rich_message"]["html"], "<h2>Welcome</h2>")
+        buttons = payload["reply_markup"]["inline_keyboard"]
+        self.assertEqual(buttons[0][0]["style"], "primary")
+        self.assertEqual(buttons[1][0]["style"], "danger")
 
 
 class PersistentWorkflowTests(unittest.TestCase):
