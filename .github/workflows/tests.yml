@@ -8,6 +8,7 @@ on:
 jobs:
   sqlite-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       ALLOW_SQLITE: "true"
     steps:
@@ -16,11 +17,17 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python -m unittest discover -v
+      - name: Run full test suite with hang diagnostics
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: >-
+          timeout --signal=TERM --kill-after=30s 12m
+          python -c 'import faulthandler, unittest; faulthandler.dump_traceback_later(300, repeat=True); suite=unittest.defaultTestLoader.discover("."); result=unittest.TextTestRunner(verbosity=2).run(suite); raise SystemExit(not result.wasSuccessful())'
       - run: python -m py_compile bot.py age_check.py admission.py
 
   postgres-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: public.ecr.aws/docker/library/postgres:16
@@ -43,7 +50,12 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python -m unittest discover -v
+      - name: Run full test suite with hang diagnostics
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: >-
+          timeout --signal=TERM --kill-after=30s 12m
+          python -c 'import faulthandler, unittest; faulthandler.dump_traceback_later(300, repeat=True); suite=unittest.defaultTestLoader.discover("."); result=unittest.TextTestRunner(verbosity=2).run(suite); raise SystemExit(not result.wasSuccessful())'
       - run: python -m py_compile bot.py age_check.py admission.py
 
   name-ui-tests:
