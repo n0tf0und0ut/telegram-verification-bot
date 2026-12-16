@@ -261,7 +261,7 @@ def main_menu(uid):
     buttons = []
     if status in ("new", "expired"):
         buttons.append([InlineKeyboardButton(
-            "Continue verification" if stage else "Start verification",
+            "Continue verification" if stage else "Begin verification",
             callback_data="user:resume" if stage else "user:start")])
     buttons.append([InlineKeyboardButton("Application status", callback_data="user:status")])
     if status in ("new", "pending"):
@@ -434,8 +434,10 @@ async def send_invitation(context, uid):
         return "creation_failed"
     try:
         await context.bot.send_message(uid,
-            "VERIFICATION APPROVED\n\nRequest entry to The Bus Stop using this private invitation within 24 hours:\n"
-            + link + "\n\nAdmission is checked against your Telegram account.")
+            "<b>ACCESS APPROVED</b>  <code>18+</code>\n\n"
+            "Your private invitation is ready. It expires in 24 hours.\n\n"
+            f"<a href=\"{escape(link, quote=True)}\">Request entry to The Bus Stop</a>\n\n"
+            "<i>Admission is matched to the Telegram account approved by the administrator.</i>")
         db.execute("UPDATE invite_links SET delivery_status='sent',updated_at=? WHERE user_id=?", (now(), uid))
         db.commit()
         audit(ADMIN_ID, uid, "invitation_sent")
@@ -478,8 +480,9 @@ async def show_pending(q, page=0):
     if nav:
         buttons.append(nav)
     buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
-    body = "\n".join(f"• {r['user_id']} · {r['updated_at'][:16]}" for r in rows) or "No pending applications."
-    await q.edit_message_text("PENDING APPLICATIONS\n\n" + body, reply_markup=InlineKeyboardMarkup(buttons))
+    body = "\n".join(f"<code>{r['user_id']}</code>  ·  {r['updated_at'][:16]}" for r in rows) or "<i>No applications are waiting.</i>"
+    await q.edit_message_text("<b>REVIEW QUEUE</b>\n<i>Awaiting administrator decision</i>\n\n" + body,
+                              reply_markup=InlineKeyboardMarkup(buttons))
 
 
 async def admin_callback(q, context, action, parts):
@@ -505,8 +508,10 @@ async def admin_callback(q, context, action, parts):
             [InlineKeyboardButton("Back to pending", callback_data="admin:pending:0")],
         ])
         await q.edit_message_text(
-            f"APPLICATION · {applicant}\n\nStatus: pending\nSubmitted: {row['updated_at']}\n\n"
-            "The date of birth and images were sent to your private review chat. Use the decision buttons below.",
+            f"<b>APPLICATION</b>  <code>{applicant}</code>\n"
+            f"<i>Pending · {row['updated_at'][:16]}</i>\n\n"
+            "The date of birth and images were delivered to this private admin chat.\n"
+            "Use the decision controls attached to the submission.",
             reply_markup=keyboard)
     elif action in ("approve", "reject"):
         applicant = int(parts[2])
@@ -541,8 +546,9 @@ async def admin_callback(q, context, action, parts):
         rows = db.execute("SELECT user_id,source FROM users WHERE status='approved' ORDER BY updated_at DESC LIMIT 30").fetchall()
         buttons = [[InlineKeyboardButton(f"Resend invite · {r['user_id']}", callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
         buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
-        body = "\n".join(f"• {r['user_id']} · {r['source']}" for r in rows) or "No approved accounts."
-        await q.edit_message_text("APPROVED ACCOUNTS\n\n" + body, reply_markup=InlineKeyboardMarkup(buttons))
+        body = "\n".join(f"<code>{r['user_id']}</code>  ·  {escape(r['source'])}" for r in rows) or "<i>No approved accounts.</i>"
+        await q.edit_message_text("<b>APPROVED ACCOUNTS</b>\n<i>Resend an invitation when needed.</i>\n\n" + body,
+                                  reply_markup=InlineKeyboardMarkup(buttons))
     elif action == "resend":
         target = int(parts[2])
         if get_status(target) != "approved":
@@ -557,11 +563,11 @@ async def admin_callback(q, context, action, parts):
     elif action == "audit":
         rows = db.execute("SELECT target_id,event,created_at FROM audit_events ORDER BY id DESC LIMIT 25").fetchall()
         body = "\n".join(f"{r['created_at'][:16]} · {r['event']} · {r['target_id']}" for r in rows) or "No recorded activity."
-        await q.edit_message_text("RECENT ADMINISTRATIVE ACTIVITY\n\n" + body, reply_markup=admin_back())
+        await q.edit_message_text("<b>ACTIVITY LOG</b>\n\n" + body, reply_markup=admin_back())
     elif action == "stats":
         rows = db.execute("SELECT status,COUNT(*) n FROM users GROUP BY status").fetchall()
         body = "\n".join(f"{r['status']}: {r['n']}" for r in rows) or "No records."
-        await q.edit_message_text("VERIFICATION STATISTICS\n\n" + body, reply_markup=admin_back())
+        await q.edit_message_text("<b>VERIFICATION OVERVIEW</b>\n\n" + body, reply_markup=admin_back())
 
 
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -582,17 +588,13 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "resume":
         stage, _ = get_session(uid)
         if stage == "consent":
-            await q.edit_message_text(
-                "AGE VERIFICATION · 18+\n\nYou will submit your date of birth, the front of your driver's license, "
-                "and a selfie. Your materials go directly to the administrator for manual review. "
-                "Telegram bot chats are not end-to-end encrypted. Continue only if you consent.",
-                reply_markup=consent_markup())
+            await q.edit_message_text(consent_text(), reply_markup=consent_markup())
         elif stage == "dob":
-            await q.edit_message_text("STEP 1 OF 3 · DATE OF BIRTH\n\nEnter your date of birth as YYYY-MM-DD.", reply_markup=cancel_button())
+            await q.edit_message_text("<b>01 / 03</b>  ·  <b>DATE OF BIRTH</b>\n\nEnter your date of birth as <code>YYYY-MM-DD</code>.", reply_markup=cancel_button())
         elif stage == "license":
-            await q.edit_message_text("STEP 2 OF 3 · DRIVER'S LICENSE\n\nSend a clear photo of the FRONT of your driver's license.", reply_markup=cancel_button())
+            await q.edit_message_text("<b>02 / 03</b>  ·  <b>DRIVER'S LICENSE</b>\n\nSend a clear image of the <b>front</b> of your license.", reply_markup=cancel_button())
         elif stage == "selfie":
-            await q.edit_message_text("STEP 3 OF 3 · SELFIE\n\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
+            await q.edit_message_text("<b>03 / 03</b>  ·  <b>SELFIE</b>\n\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
         else:
             await q.edit_message_text("No verification session is in progress.", reply_markup=main_menu(uid))
     elif action == "consent":
@@ -602,22 +604,24 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         save_session(uid, "dob", payload)
         await q.edit_message_text(
-            "STEP 1 OF 3 · DATE OF BIRTH\n\nEnter your date of birth as YYYY-MM-DD (example: 2000-04-23).",
+            "<b>01 / 03</b>  ·  <b>DATE OF BIRTH</b>\n\n"
+            "Enter your date of birth as <code>YYYY-MM-DD</code>.\n"
+            "<i>Example: 2000-04-23</i>",
             reply_markup=cancel_button())
     elif action == "cancel":
         clear_session(uid)
-        await q.edit_message_text("Verification cancelled. No application was submitted.", reply_markup=main_menu(uid))
+        await q.edit_message_text("<b>VERIFICATION CANCELLED</b>\nNo application was submitted.", reply_markup=main_menu(uid))
     elif action == "status":
         status = get_status(uid)
         messages = {
-            "new": "No application has been submitted.",
-            "pending": "Your application is awaiting administrator review.",
-            "approved": "Your application is approved. Check the invitation message or contact the administrator if it did not arrive.",
-            "rejected": "Your application was not approved.",
-            "revoked": "Your access authorization has been revoked.",
-            "expired": "Your previous application expired. You can submit a new one.",
+            "new": "<i>No application has been submitted.</i>",
+            "pending": "<b>IN REVIEW</b>\nYour application is awaiting an administrator decision.",
+            "approved": "<b>APPROVED</b>\nCheck your invitation message.",
+            "rejected": "<b>NOT APPROVED</b>\nContact the administrator if you believe this is an error.",
+            "revoked": "<b>ACCESS REVOKED</b>\nThis account is no longer authorized.",
+            "expired": "<b>EXPIRED</b>\nYou can submit a new application.",
         }
-        await q.edit_message_text("APPLICATION STATUS\n\n" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
+        await q.edit_message_text("<b>APPLICATION STATUS</b>\n\n" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
     elif action == "delete":
         row = get_user(uid)
         if row and row["status"] in ("approved", "rejected", "revoked"):
