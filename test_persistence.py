@@ -87,10 +87,12 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
             {"message_id": 1000},
         ])
         payload = {"prompt_message_id": 456}
+        context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(return_value=True)))
         with patch("bot.telegram_api", api):
             result = await edit_prompt(
-                SimpleNamespace(), 700010, payload, "<h2>Continue</h2>"
+                context, 700010, payload, "<h2>Continue</h2>"
             )
+        context.bot.delete_message.assert_awaited_once_with(chat_id=700010, message_id=456)
         self.assertEqual(result, 1000)
         self.assertEqual(payload["prompt_message_id"], 1000)
         self.assertEqual(api.await_args_list[0].args[0], "editMessageText")
