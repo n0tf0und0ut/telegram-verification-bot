@@ -486,19 +486,38 @@ async def retry_community_removals(context, limit=50):
             ).fetchone()
             if not current:
                 continue
+            invite_revoked = True
+            invite = db.execute(
+                "SELECT invite_link FROM invite_links WHERE user_id=?", (uid,)
+            ).fetchone()
+            if invite:
+                try:
+                    await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
+                    db.execute("DELETE FROM invite_links WHERE user_id=?", (uid,))
+                except TelegramError as exc:
+                    invite_revoked = False
+                    log.warning("Outstanding invite for revoked account %s still needs revocation: %s",
+                                uid, type(exc).__name__)
+            removal_succeeded = False
+            removal_error = None
             try:
                 await context.bot.ban_chat_member(CHANNEL_ID, uid)
                 await context.bot.unban_chat_member(CHANNEL_ID, uid, only_if_banned=True)
-                db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+                removal_succeeded = True
             except TelegramError as exc:
+                removal_error = exc
+            if removal_succeeded and invite_revoked:
+                db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+            else:
                 attempts = current["attempts"] + 1
                 delay = min(3600, 60 * (2 ** min(attempts - 1, 6)))
                 retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
                 db.execute(
                     "UPDATE community_removal_tasks SET attempts=?,last_error=?,next_attempt_at=? WHERE user_id=?",
-                    (attempts, type(exc).__name__, retry_at, uid),
+                    (attempts, type(removal_error).__name__ if removal_error else "InviteRevocationPending",
+                     retry_at, uid),
                 )
-                log.error("Community removal for account %s failed; retry %s/%s scheduled.",
+                log.error("Revoked-account cleanup for %s remains queued; retry %s/%s scheduled.",
                           uid, attempts, MAX_DELETION_ATTEMPTS)
     db.commit()
 
@@ -1394,7 +1413,14 @@ async def _revoke_account_locked(context, target_id, actor_id):
     try:
         await context.bot.ban_chat_member(CHANNEL_ID, target_id)
         await context.bot.unban_chat_member(CHANNEL_ID, target_id, only_if_banned=True)
-        db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
+        if invite_revoked:
+            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
+        else:
+            retry_at = (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()
+            db.execute(
+                "UPDATE community_removal_tasks SET attempts=1,last_error='InviteRevocationPending',next_attempt_at=? WHERE user_id=?",
+                (retry_at, target_id),
+            )
         db.commit()
         removed = True
     except TelegramError as exc:
