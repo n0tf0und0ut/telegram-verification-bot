@@ -21,7 +21,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, acquire_worker_lock, edit_ui_message)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message)
 
 
 def open_secondary_connection():
@@ -994,7 +994,8 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
         actions = [
             "admin:home", "admin:pending:0", f"admin:applicant:{target}",
             f"admin:approve:{target}", f"admin:reject:{target}", "admin:allow",
-            "admin:revoke", "admin:approved:0", f"admin:resend:{target}",
+            "admin:revoke", "admin:lookup", f"admin:member:{target}",
+            f"admin:ban_confirm:{target}", "admin:approved:0", f"admin:resend:{target}",
             "admin:cleanup", "admin:audit", "admin:stats",
         ]
         from contextlib import ExitStack
@@ -1028,6 +1029,58 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_status(uid), "pending")
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
+
+
+    async def test_permanent_ban_persists_and_retry_does_not_unban(self):
+        target = 799993001
+        class FakeBot:
+            def __init__(self):
+                self.bans = 0
+                self.unbans = 0
+            async def ban_chat_member(self, chat_id, user_id):
+                self.bans += 1
+            async def unban_chat_member(self, chat_id, user_id, only_if_banned=False):
+                self.unbans += 1
+        fake = FakeBot()
+        result = await ban_account(SimpleNamespace(bot=fake), target)
+        self.assertEqual(result["status"], "banned")
+        self.assertEqual(get_status(target), "banned")
+        self.assertEqual((fake.bans, fake.unbans), (1, 0))
+        self.assertEqual(__import__("admission").join_request_decision(get_status(target)), "decline")
+        db.execute("INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) VALUES(?,0,?,?,'ban')",
+                   (target, now(), now()))
+        db.commit()
+        await retry_community_removals(SimpleNamespace(bot=fake))
+        self.assertEqual((fake.bans, fake.unbans), (2, 0))
+        db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target,))
+        db.execute("DELETE FROM users WHERE user_id=?", (target,))
+        db.commit()
+
+    async def test_unban_does_not_restore_admission(self):
+        target = 799993002
+        set_user(target, "banned")
+        class FakeBot:
+            async def unban_chat_member(self, chat_id, user_id, only_if_banned=False):
+                self.unbanned = (chat_id, user_id, only_if_banned)
+        fake = FakeBot()
+        result = await unban_account(SimpleNamespace(bot=fake), target)
+        self.assertTrue(result["unbanned"])
+        self.assertEqual(get_status(target), "revoked")
+        self.assertEqual(__import__("admission").join_request_decision(get_status(target)), "decline")
+        self.assertEqual(fake.unbanned, (CHANNEL_ID, target, True))
+        row = db.execute("SELECT event,detail FROM audit_events WHERE target_id=? ORDER BY id DESC LIMIT 1", (target,)).fetchone()
+        self.assertEqual(row["event"], "member_unbanned")
+        self.assertIn("authorization remains revoked", row["detail"])
+        db.execute("DELETE FROM users WHERE user_id=?", (target,))
+        db.commit()
+
+    async def test_ban_controls_are_admin_only(self):
+        target = 799993003
+        with self.assertRaises(PermissionError):
+            await ban_account(SimpleNamespace(bot=SimpleNamespace()), target, actor_id=target)
+        with self.assertRaises(PermissionError):
+            await unban_account(SimpleNamespace(bot=SimpleNamespace()), target, actor_id=target)
+        self.assertEqual(get_status(target), "new")
 
     def test_compare_and_set_rejects_duplicate_or_stale_transitions(self):
         uid = 799992201
