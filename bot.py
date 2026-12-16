@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -20,7 +21,7 @@ DB_PATH = os.environ.get("DB_PATH", "verification.sqlite3")
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.execute("PRAGMA journal_mode=WAL")
 db.execute("PRAGMA foreign_keys=ON")
@@ -35,6 +36,18 @@ CREATE TABLE IF NOT EXISTS sessions (
  updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS deletion_tasks (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+ reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+ created_at TEXT NOT NULL, UNIQUE(chat_id,message_id)
+);
+CREATE TABLE IF NOT EXISTS invite_links (
+ user_id INTEGER PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id INTEGER NOT NULL, target_id INTEGER NOT NULL,
+ event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL
+);
 """)
 cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
 for name, declaration in (
@@ -77,6 +90,48 @@ def set_user(uid, status, review_ids=None, source=None):
       keep_review=excluded.keep_review,source=excluded.source
     """, (uid, status, now(), ids, keep, src))
     db.commit()
+
+
+def audit(actor_id, target_id, event, detail=None):
+    db.execute("INSERT INTO audit_events(actor_id,target_id,event,detail,created_at) VALUES(?,?,?,?,?)",
+               (actor_id, target_id, event, detail, now()))
+    db.commit()
+
+
+def enqueue_deletion(chat_id, message_id, reason):
+    db.execute("""INSERT OR IGNORE INTO deletion_tasks(chat_id,message_id,reason,created_at)
+                  VALUES(?,?,?,?)""", (chat_id, message_id, reason, now()))
+    db.commit()
+
+
+async def delete_message_tracked(context, chat_id, message_id, reason):
+    try:
+        await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        db.commit()
+        return True
+    except TelegramError as exc:
+        enqueue_deletion(chat_id, message_id, reason)
+        log.warning("Deletion queued for retry (%s/%s): %s", chat_id, message_id, exc)
+        return False
+
+
+async def retry_deletions(context, limit=100):
+    rows = db.execute("SELECT id,chat_id,message_id FROM deletion_tasks ORDER BY id LIMIT ?", (limit,)).fetchall()
+    for row in rows:
+        try:
+            await context.bot.delete_message(chat_id=row["chat_id"], message_id=row["message_id"])
+            db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+        except TelegramError as exc:
+            db.execute("UPDATE deletion_tasks SET attempts=attempts+1,last_error=? WHERE id=?", (str(exc)[:500], row["id"]))
+    db.commit()
+
+
+def expire_sessions(hours=24):
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    cur = db.execute("DELETE FROM sessions WHERE updated_at < ?", (cutoff,))
+    db.commit()
+    return cur.rowcount
 
 
 def is_admin(uid):
@@ -141,6 +196,7 @@ def admin_menu():
          InlineKeyboardButton("Revoke access", callback_data="admin:revoke")],
         [InlineKeyboardButton("Approved users", callback_data="admin:approved:0"),
          InlineKeyboardButton("Statistics", callback_data="admin:stats")],
+        [InlineKeyboardButton("Retry document cleanup", callback_data="admin:cleanup")],
     ])
 
 
@@ -223,18 +279,18 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def delete_review_messages(context, uid):
     row = get_user(uid)
     if not row:
-        return
+        return []
     try:
         ids = json.loads(row["review_message_ids"] or "[]")
     except (TypeError, json.JSONDecodeError):
         ids = []
     failed = []
     for mid in ids:
-        try:
-            await context.bot.delete_message(ADMIN_ID, mid)
-        except TelegramError:
+        if not await delete_message_tracked(context, ADMIN_ID, mid, f"review:{uid}"):
             failed.append(mid)
-            log.warning("Could not delete admin review message %s for applicant %s", mid, uid)
+    db.execute("UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=?",
+               (json.dumps(failed), now(), uid))
+    db.commit()
     return failed
 
 
@@ -243,6 +299,42 @@ async def make_request_link(context, expires_hours=24):
     if expires_hours:
         args["expire_date"] = datetime.now(timezone.utc) + timedelta(hours=expires_hours)
     return await context.bot.create_chat_invite_link(**args)
+
+
+async def invitation_for(context, uid):
+    row = db.execute("SELECT invite_link,expires_at FROM invite_links WHERE user_id=?", (uid,)).fetchone()
+    if row:
+        try:
+            if datetime.fromisoformat(row["expires_at"]) > datetime.now(timezone.utc):
+                return row["invite_link"]
+        except ValueError:
+            pass
+    link = await make_request_link(context)
+    expiry = datetime.now(timezone.utc) + timedelta(hours=24)
+    db.execute("""INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at)
+        VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET invite_link=excluded.invite_link,
+        expires_at=excluded.expires_at,updated_at=excluded.updated_at""",
+        (uid, link.invite_link, expiry.isoformat(), now()))
+    db.commit()
+    return link.invite_link
+
+
+async def send_invitation(context, uid):
+    if get_status(uid) != "approved":
+        raise ValueError("Only approved accounts can receive invitations.")
+    link = await invitation_for(context, uid)
+    try:
+        await context.bot.send_message(uid,
+            "VERIFICATION APPROVED\\n\\nRequest entry to The Bus Stop using this private invitation within 24 hours:\\n"
+            + link + "\\n\\nAdmission is checked against your Telegram account.")
+        audit(ADMIN_ID, uid, "invitation_sent")
+        return "sent"
+    except TelegramError as exc:
+        log.exception("Could not deliver invitation to applicant %s", uid)
+        await context.bot.send_message(ADMIN_ID,
+            f"Invitation delivery to {uid} failed. Relay this controlled join-request link manually:\\n{link}")
+        audit(ADMIN_ID, uid, "invitation_delivery_failed", str(exc)[:500])
+        return "failed"
 
 
 async def begin_verification(q, uid):
@@ -310,22 +402,19 @@ async def admin_callback(q, context, action, parts):
         keep = bool(row["keep_review"])
         if not keep:
             await delete_review_messages(context, applicant)
-        set_user(applicant, status, [] if not keep else None)
-        await context.bot.send_message(
-            ADMIN_ID, f"Applicant {applicant}: {status.upper()}.",
-            reply_markup=admin_back())
-        try:
-            if status == "approved":
-                link = await make_request_link(context)
-                await context.bot.send_message(
-                    applicant,
-                    "VERIFICATION APPROVED\n\nYour application is approved. Request entry to The Bus Stop using this invitation within 24 hours:\n"
-                    + link.invite_link + "\n\nAdmission is checked against your Telegram account.")
-            else:
+        remaining = json.loads(get_user(applicant)["review_message_ids"] or "[]")
+        set_user(applicant, status, remaining)
+        audit(uid, applicant, status)
+        if status == "approved":
+            delivery = await send_invitation(context, applicant)
+            message = f"Applicant {applicant}: APPROVED. Invitation {delivery}."
+        else:
+            try:
                 await context.bot.send_message(applicant, "Your verification was not approved. Contact the administrator if you believe this is an error.")
-        except TelegramError:
-            log.exception("Could not notify applicant %s after %s", applicant, status)
-            await context.bot.send_message(ADMIN_ID, f"Applicant {applicant} was marked {status}, but I could not deliver their notification/invitation. They may have blocked the bot or Telegram rejected delivery. The approval status is saved; resolve delivery separately.")
+            except TelegramError as exc:
+                log.warning("Could not notify rejected applicant %s: %s", applicant, exc)
+            message = f"Applicant {applicant}: REJECTED."
+        await context.bot.send_message(ADMIN_ID, message, reply_markup=admin_back())
     elif action in ("allow", "revoke"):
         save_session(uid, "admin_" + action)
         await q.edit_message_text(
