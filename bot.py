@@ -253,8 +253,27 @@ async def send_review_album(chat_id, assets, caption, caption_entities, reply_ma
     return message_ids
 
 
+def acquire_worker_lock():
+    """Enforce one production polling process per bot token using a session advisory lock."""
+    if db.backend != "postgres":
+        return
+    acquired = db.execute(
+        "SELECT pg_try_advisory_lock(?) AS acquired", (731942680114,)
+    ).fetchone()
+    if not acquired or not acquired["acquired"]:
+        raise RuntimeError(
+            "Another production worker already owns this bot's PostgreSQL advisory lock."
+        )
+
+
+def release_worker_lock():
+    if db.backend == "postgres":
+        db.execute("SELECT pg_advisory_unlock(?)", (731942680114,))
+
+
 async def close_api_client(app):
     global API_CLIENT
+    release_worker_lock()
     if API_CLIENT is not None:
         await API_CLIENT.aclose()
         API_CLIENT = None
@@ -1684,6 +1703,7 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 def main():
+    acquire_worker_lock()
     app = Application.builder().token(TOKEN).defaults(
         Defaults(parse_mode=ParseMode.HTML)
     ).build()
