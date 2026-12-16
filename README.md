@@ -29,7 +29,7 @@ Images may be sent as photos or as image documents. Accepted document formats ar
 - DOB and Telegram file identifiers are held in the in-progress database session only. Abandoned sessions expire after **24 hours**; submitted, cancelled, and withdrawn sessions are cleared immediately.
 - Pending applications expire after **30 days**. The bot attempts to delete administrator review messages when an application expires.
 - Review messages are deleted after an approve/reject decision by default. Applicant-submitted DOB and image messages are deleted where Telegram permits.
-- Failed Telegram deletions are written to a durable retry queue. The bot retries every 15 minutes and on startup. The administrator can also trigger cleanup from the dashboard.
+- Failed Telegram deletions are written to a durable retry queue. Due tasks are retried on startup and every 15 minutes with exponential backoff, up to 12 automatic attempts. Exhausted tasks remain visible for an administrator-triggered retry from the dashboard.
 - Audit events are retained for up to **365 days**. Expired invitation records are purged. Approved/revoked account status records remain so admission enforcement continues to work.
 - Database row deletion cannot erase provider backups, Telegram copies, screenshots, downloads, or administrator-saved copies. EthioDeploy Postgres has scheduled backups; backup retention is controlled by the provider.
 - Do not collect identity documents without an appropriate legal basis, clear notice, restricted administrator access, and a documented retention policy.
@@ -148,6 +148,8 @@ The applicant and administrator interface keeps one tracked home/control-panel m
 | `ALLOW_SQLITE` | Local/tests | Must be exactly `true` to enable SQLite. |
 | `DB_PATH` | Local/tests | Optional SQLite database file path; defaults to `verification.sqlite3`. |
 | `SQLITE_SOURCE` | Migration only | Path to the source SQLite database for the migration script. |
+
+The complete inline callback payload and authorization matrix is documented in [CALLBACK_MATRIX.md](CALLBACK_MATRIX.md).
 
 ## Tests
 
