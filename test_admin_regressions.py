@@ -52,7 +52,7 @@ class OwnerAndUnbanRegressionTests(unittest.IsolatedAsyncioTestCase):
         empty = SimpleNamespace(fetchall=lambda: [])
         banned_row = {
             "user_id": 881001, "first_name": "Banned Person",
-            "last_name": "", "username": "banned_person", "status": "banned",
+            "last_name": "", "username": "", "status": "banned",
         }
         with patch("bot.db.execute", side_effect=[empty, SimpleNamespace(fetchall=lambda: [banned_row])]) as execute, \
              patch("bot.edit_query", new=AsyncMock()) as edit:
@@ -63,6 +63,9 @@ class OwnerAndUnbanRegressionTests(unittest.IsolatedAsyncioTestCase):
         buttons = [button for row in markup.inline_keyboard for button in row]
         targets = [button.callback_data for button in buttons if button.callback_data and button.callback_data.startswith("admin:select:")]
         self.assertEqual(targets, ["admin:select:unban:881001:0"])
+        selector_labels = " ".join(button.text for button in buttons)
+        self.assertIn("Profile A", selector_labels)
+        self.assertNotIn("881001", selector_labels)
 
     async def test_unban_selector_is_empty_when_no_accounts_are_banned(self):
         query = SimpleNamespace(
