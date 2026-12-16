@@ -119,12 +119,25 @@ def migrate(sqlite_path, database_url):
                 counts["invite_links"] = len(rows)
 
             if table_exists(source, "audit_events"):
-                rows = source.execute("SELECT actor_id,target_id,event,detail,created_at FROM audit_events").fetchall()
-                cur.executemany(
-                    """INSERT INTO audit_events(actor_id,target_id,event,detail,created_at)
-                       VALUES(%s,%s,%s,%s,%s)""",
-                    [tuple(r) for r in rows],
-                )
+                cols = {r["name"] for r in source.execute("PRAGMA table_info(audit_events)")}
+                rows = source.execute("SELECT * FROM audit_events").fetchall()
+                for row in rows:
+                    fields = (
+                        row["actor_id"], row["target_id"], row["event"],
+                        row["detail"] if "detail" in cols else None,
+                        row["created_at"],
+                    )
+                    if "id" in cols:
+                        cur.execute(
+                            """INSERT INTO audit_events(id,actor_id,target_id,event,detail,created_at)
+                               VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(id) DO NOTHING""",
+                            (row["id"], *fields),
+                        )
+                    else:
+                        cur.execute(
+                            """INSERT INTO audit_events(actor_id,target_id,event,detail,created_at)
+                               VALUES(%s,%s,%s,%s,%s)""", fields,
+                        )
                 counts["audit_events"] = len(rows)
 
             for table in ("deletion_tasks", "audit_events"):
