@@ -1,44 +1,50 @@
-# The Bus Stop · 18+ Verification Bot
+# The Bus Stop · Private Age Verification
 
-A private Telegram admission bot. Applicants and administrators use inline buttons for navigation and decisions. Applicants enter their date of birth as text and submit two images.
+A button-led Telegram admission bot for a private 18+ community. Applicants enter through a direct bot link; there is no verification channel, lobby post, or separate onboarding chat.
 
-## Applicant flow
+## Applicant experience
 
-1. Open the bot and tap **Start verification** (or use the **START VERIFICATION** button in the private verification channel).
-2. Read the age and privacy notice and tap **I agree — continue**.
+Share this link wherever applicants should begin:
+
+`https://t.me/<BOT_USERNAME>?start=verify`
+
+The deep link opens the bot directly at the consent screen.
+
+1. Review the age requirement and what must be submitted.
+2. Tap **Continue**.
 3. Enter date of birth in `YYYY-MM-DD` format.
 4. Upload the front of the driver's license.
 5. Upload a selfie.
-6. The administrator receives the submission privately and reviews it manually.
-7. The applicant can check status or withdraw a pending application using the buttons.
-8. On approval, the bot sends a 24-hour, join-request invitation. The community checks the requesting Telegram account against the approved-user database.
+6. Receive a private status update after manual review.
+7. If approved, receive a 24-hour join-request invitation.
 
-Applicants can send images as **files/documents** rather than Telegram photos. Accepted document formats are JPEG, PNG, and WEBP, up to 10 MB. Document uploads are forwarded as documents so Telegram does not recompress them.
+The applicant flow uses one edited message with inline buttons wherever possible. The bot formats messages with Telegram HTML for clear headings, emphasis, labels, and progress markers. Applicants can resume an in-progress session from the main menu.
 
-## Privacy, retention, and deletion
+Images may be sent as photos or as image documents. Accepted document formats are JPEG, PNG, and WEBP, up to 10 MB. Documents are forwarded as documents so Telegram does not recompress them.
 
-- The bot does not authenticate license security features, verify the issuing authority, or perform facial liveness checks. Review is manual.
+## Privacy and retention
+
+- Review is manual. The bot does not authenticate license security features, verify the issuing authority, or perform facial liveness checks.
 - Telegram bot chats are not end-to-end encrypted. The administrator receives the entered DOB, license image, and selfie.
-- DOB and Telegram file identifiers are held in the in-progress database session only. Abandoned sessions expire after **24 hours**; submitted/cancelled/withdrawn sessions are cleared immediately.
-- Pending applications expire after **30 days**. The bot attempts to delete the administrator's review messages when an application expires.
+- DOB and Telegram file identifiers are held in the in-progress database session only. Abandoned sessions expire after **24 hours**; submitted, cancelled, and withdrawn sessions are cleared immediately.
+- Pending applications expire after **30 days**. The bot attempts to delete administrator review messages when an application expires.
 - Review messages are deleted after an approve/reject decision by default. Applicant-submitted DOB and image messages are deleted where Telegram permits.
-- Failed Telegram message deletions are written to a durable retry queue. The bot retries every 15 minutes and on startup. The administrator can also tap **Retry document cleanup** in the dashboard.
-- Audit events retain administrative actions for up to **365 days**. Expired invitation records are purged. Approved/revoked account status records remain so admission enforcement continues to work.
+- Failed Telegram deletions are written to a durable retry queue. The bot retries every 15 minutes and on startup. The administrator can also trigger cleanup from the dashboard.
+- Audit events are retained for up to **365 days**. Expired invitation records are purged. Approved/revoked account status records remain so admission enforcement continues to work.
 - Database row deletion cannot erase provider backups, Telegram copies, screenshots, downloads, or administrator-saved copies. EthioDeploy Postgres has scheduled backups; backup retention is controlled by the provider.
 - Do not collect identity documents without an appropriate legal basis, clear notice, restricted administrator access, and a documented retention policy.
 
 ## Administrator controls
 
-Open the bot's private chat and use Telegram's initial `/start` command once to open the dashboard. Subsequent navigation uses buttons.
+Open the bot's private chat and send `/start` once to open the control panel. All subsequent navigation and decisions use inline buttons.
 
-- **Pending applications**: view outstanding applications and their submission time.
-- **Approve / Reject**: decide from the dashboard or the buttons attached to the review media.
-- **Approved users**: view recently approved accounts and **Resend invite** when delivery needs recovery.
-- **Authorize trusted user**: enter a Telegram numeric ID to authorize an exception without requiring that person to contact the bot. The bot generates a controlled join-request link and shows it to the administrator to share manually. This is an authorization exception, not age verification.
-- **Revoke access**: change the account status to revoked, revoke its outstanding invitation where possible, and attempt to remove the user from the community. Future join requests are declined.
-- **Retry document cleanup**: retry outstanding Telegram deletions and show the remaining queue count.
-- **Recent activity**: review recent approval, rejection, invitation, trusted-user, revocation, and expiry events.
-- **Statistics**: view account counts by status.
+- **Review queue**: view pending applications and submission times.
+- **Approve / Reject**: decide from the dashboard or the controls attached to the submitted review media.
+- **Approved accounts**: view recently approved accounts and resend invitations.
+- **Authorize account**: authorize a trusted exception by Telegram numeric ID without requiring that person to start or message the bot. The bot generates a controlled join-request link for the administrator to share. This is an authorization exception, not age verification.
+- **Revoke access**: revoke an outstanding invitation where possible, attempt to remove the user from the community, and decline future join requests.
+- **Retry privacy cleanup**: retry outstanding Telegram deletions and show the remaining queue count.
+- **Activity log / Statistics**: review recent administrative actions and account counts.
 
 Only the configured `ADMIN_ID` can use administrative callbacks. The bot cannot privately message a person who has never started it; trusted-user invitations therefore have to be shared by the administrator.
 
@@ -50,9 +56,7 @@ The community must remain private. The bot creates join-request invitations, nev
 
 **Private community:** the bot needs administrator permissions to manage invite links, approve join requests, and ban users (for removal on revocation).
 
-**Private verification channel:** the bot needs permission to post messages and pin messages. It does not need permission to create invite links there. The bot detects this channel when the configured administrator adds it as an administrator.
-
-Keep both channels private. Polling requests all Telegram update types, including join requests.
+There is no verification channel. Applicants start in the bot directly.
 
 ## Production deployment: EthioDeploy
 
@@ -70,7 +74,7 @@ Required service configuration:
    - `CHANNEL_ID`: numeric ID of the private community.
    - `DATABASE_URL`: injected automatically by the Postgres addon; do not paste it into source control or chat.
 
-EthioDeploy stops the old worker before starting the new worker, which avoids overlapping long-polling processes. The Postgres addon survives app redeployments and has provider-managed backups.
+EthioDeploy stops the old worker before starting the new one, which avoids overlapping long-polling processes. The Postgres addon survives app redeployments and has provider-managed backups.
 
 ### Local development
 
@@ -97,13 +101,13 @@ DATABASE_URL='postgresql://...' \
 python migrate_sqlite_to_postgres.py
 ```
 
-The migration preserves account statuses, active sessions, settings, outstanding deletion tasks, invite records, and audit records. It intentionally clears legacy DOB values stored in the permanent users table. After migration, turn external database access off again. If no SQLite export exists, the old records cannot be migrated by this script.
+The migration preserves account statuses, active sessions, outstanding deletion tasks, invite records, and audit records. It intentionally clears legacy DOB values stored in the permanent users table and discards obsolete verification-channel settings. After migration, turn external database access off again. If no SQLite export exists, the old records cannot be migrated by this script.
 
 ## Tests
 
 ```sh
 ALLOW_SQLITE=true python -m unittest discover -v
 python -m py_compile bot.py age_check.py admission.py
-``
+```
 
 CI runs the suite against both SQLite and PostgreSQL.
