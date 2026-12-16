@@ -561,7 +561,7 @@ async def send_invitation(context, uid):
 
 async def begin_verification(q, uid):
     if get_status(uid) in ("pending", "approved", "rejected", "revoked"):
-        await edit_query(q, "<b>DECISION ALREADY RECORDED</b>\nThis account cannot start another application.", reply_markup=main_menu(uid))
+        await edit_query(q, "<h2>DECISION ALREADY RECORDED</h2><p>This account cannot start another application.</p>", reply_markup=main_menu(uid))
         return
     clear_session(uid)
     save_session(uid, "consent", {"prompt_message_id": q.message.message_id})
@@ -753,7 +753,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
-        await send_ui_message(update.effective_chat.id, "<b>PRIVATE CHAT REQUIRED</b>\nContinue in a private chat with this bot.")
+        await send_ui_message(update.effective_chat.id, "<h3>PRIVATE CHAT REQUIRED</h3><p>Continue in a private chat with this bot.</p>")
         return
     uid = update.effective_user.id
     raw = (update.message.text or "").strip()
@@ -761,7 +761,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stage, _ = get_session(uid)
         if stage in ("admin_allow", "admin_revoke"):
             if not raw.isdigit():
-                await send_ui_message(update.effective_chat.id, "<b>INVALID ID</b>\nEnter a numeric Telegram user ID, or cancel.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
+                await send_ui_message(update.effective_chat.id, "<h3>INVALID ID</h3><p>Enter a numeric Telegram user ID, or cancel.</p>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
                 return
             target = int(raw)
             clear_session(uid)
@@ -804,7 +804,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     stage, payload = get_session(uid)
     if stage != "dob":
-        await send_ui_message(update.effective_chat.id, "<i>Use the buttons below to continue.</i>", reply_markup=main_menu(uid))
+        await send_ui_message(update.effective_chat.id, "<p>Use the buttons below to continue.</p>", reply_markup=main_menu(uid))
         return
     try:
         dob, age = parse_dob_and_age(raw, datetime.now(timezone.utc).date())
@@ -825,9 +825,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     payload["dob"] = raw
     await edit_prompt(
         context, uid, payload,
-        "<b>02 / 03</b>  ·  <b>DRIVER'S LICENSE</b>\n\n"
+        "<h2>02 / 03</h2><h3>DRIVER'S LICENSE</h3><p>"
         "Send a clear image of the <b>front</b> of your license. "
-        "The date of birth and ID photo must be readable.",
+        "The date of birth and ID photo must be readable.</p>",
         cancel_button())
     save_session(uid, "license", payload)
 
@@ -842,15 +842,15 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     await delete_message_tracked(context, uid, update.message.message_id, "applicant_identity_upload")
     stage, payload = get_session(uid)
     if stage not in ("license", "selfie"):
-        await send_ui_message(update.effective_chat.id, "<i>Use the buttons below to begin verification.</i>", reply_markup=main_menu(uid))
+        await send_ui_message(update.effective_chat.id, "<p>Use the buttons below to begin verification.</p>", reply_markup=main_menu(uid))
         return
     if stage == "license":
         payload["license_file"] = file_ref
         await edit_prompt(
             context, uid, payload,
-            "<b>03 / 03</b>  ·  <b>SELFIE</b>\n\n"
+            "<h2>03 / 03</h2><h3>SELFIE</h3><p>"
             "Send a clear, recent selfie with your face fully visible. "
-            "<footer>Send as a photo or image file to preserve original quality.</footer>",
+            "</p><footer>Send as a photo or image file to preserve original quality.</footer>",
             cancel_button())
         save_session(uid, "selfie", payload)
         return
@@ -860,7 +860,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     dob = payload.get("dob")
     if not license_file or not dob:
         clear_session(uid)
-        await send_ui_message(uid, "<b>SESSION INCOMPLETE</b>\nStart again from the main screen.", reply_markup=main_menu(uid))
+        await send_ui_message(uid, "<h2>SESSION INCOMPLETE</h2><p>Start again from the main screen.</p>", reply_markup=main_menu(uid))
         return
     user = update.effective_user
     username = "@" + user.username if user.username else "(no username)"
@@ -926,7 +926,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stage, payload = get_session(uid)
         await edit_prompt(
             context, uid, payload,
-            "<b>FILE NOT ACCEPTED</b>\nSend a JPEG, PNG, or WEBP image up to 10 MB.",
+            "<h3>FILE NOT ACCEPTED</h3><p>Send a JPEG, PNG, or WEBP image up to 10 MB.</p>",
             cancel_button() if stage in ("license", "selfie") else main_menu(uid))
         if stage:
             save_session(uid, stage, payload)
