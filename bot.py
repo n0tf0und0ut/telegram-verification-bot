@@ -594,8 +594,14 @@ async def retry_community_removals(context, limit=50):
             if scheduled and datetime.fromisoformat(scheduled) > datetime.now(timezone.utc):
                 continue
             action = current["action"] or "remove"
+            current_status = get_status(uid)
             expected = "banned" if action == "ban" else "revoked"
-            if get_status(uid) != expected:
+            if action == "unban":
+                if current_status == "banned":
+                    db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+                    db.commit()
+                    continue
+            elif current_status != expected:
                 db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
                 db.commit()
                 continue
@@ -624,6 +630,12 @@ async def retry_community_removals(context, limit=50):
             except TelegramError as exc:
                 error = exc
 
+            if succeeded and action == "unban" and current_status == "unbanning":
+                db.execute(
+                    "UPDATE users SET status='new',dob=NULL,updated_at=?,source='unbanned' WHERE user_id=? AND status='unbanning'",
+                    (now(), uid),
+                )
+                db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
             if succeeded and invite_revoked:
                 db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
             else:
@@ -1541,11 +1553,40 @@ async def admin_callback(q, context, action, parts):
         removals = db.execute("SELECT COUNT(*) n FROM community_removal_tasks").fetchone()["n"]
         await edit_query(q, f"<h2>PRIVACY CLEANUP</h2><p>Outstanding message deletions: <b>{remaining}</b></p><p>Outstanding community removals: <b>{removals}</b></p>", reply_markup=admin_back())
     elif action == "audit":
-        rows = db.execute("SELECT target_id,event,created_at FROM audit_events ORDER BY id DESC LIMIT 25").fetchall()
-        body = ("<ul>" + "".join(
-            f"<li>{r['created_at'][:16]} · {escape(r['event'])} · {member_label(r['target_id'])}</li>" for r in rows
-        ) + "</ul>") if rows else "<p>No recorded activity.</p>"
-        await edit_query(q, "<h2>ACTIVITY LOG</h2><hr/>" + body, reply_markup=admin_back())
+        page = max(0, min(int(parts[2]) if len(parts) > 2 else 0, 10000))
+        rows = db.execute(
+            "SELECT target_id,event,created_at FROM audit_events ORDER BY id DESC LIMIT 8 OFFSET ?",
+            (page * 8,),
+        ).fetchall()
+        labels = {
+            "application_submitted": "Application submitted",
+            "application_withdrawn": "Application withdrawn",
+            "submission_withdrawn": "Submission withdrawn",
+            "approved": "Application approved",
+            "rejected": "Application rejected",
+            "access_revoked": "Access revoked",
+            "member_banned": "Member banned",
+            "member_unbanned": "Member unbanned",
+            "trusted_authorized": "Account authorized",
+            "invitation_published": "Invitation issued",
+            "invitation_delivery_failed": "Invitation delivery failed",
+            "application_expired": "Application expired",
+        }
+        body = ("<hr/>" + "".join(
+            f"<p><b>{escape(labels.get(r['event'], r['event'].replace('_', ' ').title()))}</b>"
+            f"<br/>{escape(member_label(r['target_id']))}"
+            f"<br/><i>{escape(r['created_at'][:16].replace('T', ' '))} UTC</i></p>"
+            for r in rows
+        )) if rows else "<p>No activity recorded on this page.</p>"
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("Newer", callback_data=f"admin:audit:{page-1}"))
+        if len(rows) == 8:
+            nav.append(InlineKeyboardButton("Older", callback_data=f"admin:audit:{page+1}"))
+        buttons = [nav] if nav else []
+        buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
+        await edit_query(q, f"<h2>RECENT ACTIVITY</h2><p>Page {page + 1} · newest first</p>{body}",
+                         reply_markup=InlineKeyboardMarkup(buttons))
     elif action == "stats":
         rows = db.execute("SELECT status,COUNT(*) n FROM users GROUP BY status").fetchall()
         body = ("<ul>" + "".join(
@@ -1914,13 +1955,14 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
     async with account_action_lock():
         if get_status(target_id) != "banned":
             return False
-        # Replace any pending ban retry atomically. A crash after this commit can
-        # only replay the unban action; it can never reapply the permanent ban.
+        # Keep admission closed while Telegram processes the unban. Once the
+        # unban succeeds, reset the account to a clean new-applicant state.
         with db.transaction():
             db.execute(
-                "UPDATE users SET status='revoked',dob=NULL,updated_at=?,source='unbanned_not_authorized' WHERE user_id=?",
+                "UPDATE users SET status='unbanning',dob=NULL,updated_at=?,source='unbanning' WHERE user_id=? AND status='banned'",
                 (now(), target_id),
             )
+            db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
             db.execute(
                 "INSERT INTO community_removal_tasks(user_id,attempts,last_error,created_at,next_attempt_at,action) "
                 "VALUES(?,0,NULL,?,?,'unban') ON CONFLICT(user_id) DO UPDATE SET "
@@ -1930,10 +1972,25 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
         try:
             await context.bot.unban_chat_member(CHANNEL_ID, target_id, only_if_banned=True)
             invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target_id,)).fetchone()
+            invite_revoked = True
             if invite:
-                await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
-                db.execute("DELETE FROM invite_links WHERE user_id=?", (target_id,))
-            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
+                try:
+                    await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
+                    db.execute("DELETE FROM invite_links WHERE user_id=?", (target_id,))
+                except TelegramError:
+                    invite_revoked = False
+                    log.warning("Unbanned account %s still has an invitation awaiting revocation", target_id)
+            db.execute(
+                "UPDATE users SET status='new',dob=NULL,updated_at=?,source='unbanned' WHERE user_id=? AND status='unbanning'",
+                (now(), target_id),
+            )
+            if invite_revoked:
+                db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
+            else:
+                db.execute(
+                    "UPDATE community_removal_tasks SET attempts=1,last_error='InviteRevocationPending',next_attempt_at=? WHERE user_id=?",
+                    ((datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(), target_id),
+                )
             db.commit()
         except TelegramError as exc:
             task = db.execute("SELECT attempts FROM community_removal_tasks WHERE user_id=?", (target_id,)).fetchone()
@@ -1945,7 +2002,7 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
             )
             db.commit()
             log.warning("Unban for account %s remains queued for retry: %s", target_id, type(exc).__name__)
-        audit(actor_id, target_id, "member_unbanned", "authorization remains revoked; unban retry is durable")
+        audit(actor_id, target_id, "member_unbanned", "account reset to new after Telegram unban; invitation cleanup retries if needed")
         return "queued" if db.execute("SELECT 1 FROM community_removal_tasks WHERE user_id=?", (target_id,)).fetchone() else True
 
 
