@@ -435,7 +435,13 @@ def record_profile(user):
            VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
            first_name=excluded.first_name,last_name=excluded.last_name,
            username=excluded.username,updated_at=excluded.updated_at""",
-        (user.id, user.first_name or "", user.last_name or "", user.username or "", now()),
+        (
+            user.id,
+            getattr(user, "first_name", "") or "",
+            getattr(user, "last_name", "") or "",
+            getattr(user, "username", "") or "",
+            now(),
+        ),
     )
     db.commit()
 
