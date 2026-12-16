@@ -1188,10 +1188,36 @@ async def admin_callback(q, context, action, parts):
         await send_ui_message(ADMIN_ID, message, admin_back())
     elif action in ("allow", "revoke"):
         save_session(uid, "admin_" + action)
-        await edit_query(q, 
+        await edit_query(q,
             ("<h2>AUTHORIZE ACCOUNT</h2><p>Enter the numeric Telegram user ID.</p>" if action == "allow"
              else "<h2>REVOKE ACCESS</h2><p>Enter the numeric Telegram user ID.</p>"),
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
+    elif action == "revoke_confirm":
+        stage, payload = get_session(uid)
+        try:
+            target = int(parts[2])
+            pending_target = int(payload.get("target_id", 0))
+        except (IndexError, TypeError, ValueError):
+            target = pending_target = 0
+        if stage != "admin_revoke_confirm" or target <= 0 or target != pending_target:
+            clear_session(uid)
+            await edit_query(q, "<h2>CONFIRMATION EXPIRED</h2><p>No access was changed. Start the revoke action again if needed.</p>", reply_markup=admin_menu())
+            return
+        clear_session(uid)
+        result = await revoke_account(context, target, actor_id=uid)
+        details = []
+        details.append("The account was removed from the community." if result["removed"]
+                       else "Removal could not be confirmed; future join requests will be declined.")
+        if not result["invite_revoked"]:
+            details.append("The outstanding invitation could not be revoked; its join requests will still be declined.")
+        await edit_query(q,
+            f"<h2>ACCESS REVOKED</h2><p>Account <code>{target}</code>.</p><footer>{escape(' '.join(details))}</footer>",
+            reply_markup=admin_menu())
+    elif action == "revoke_cancel":
+        stage, _ = get_session(uid)
+        if stage == "admin_revoke_confirm":
+            clear_session(uid)
+        await edit_query(q, "<h2>REVOCATION CANCELLED</h2><p>No access was changed.</p>", reply_markup=admin_menu())
     elif action == "approved":
         rows = db.execute("SELECT user_id,source FROM users WHERE status='approved' ORDER BY updated_at DESC LIMIT 30").fetchall()
         buttons = [[InlineKeyboardButton(f"Resend invite · {r['user_id']}", callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
@@ -1555,6 +1581,23 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await send_ui_message(update.effective_chat.id, "<h3>INVALID ID</h3><p>Enter a numeric Telegram user ID, or cancel.</p>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
                 return
             target = int(raw)
+            if target <= 0:
+                await send_ui_message(update.effective_chat.id, " <h3>INVALID ID</h3><p>Enter a positive numeric Telegram user ID.</p>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
+                return
+            if stage == "admin_revoke":
+                save_session(uid, "admin_revoke_confirm", {"target_id": target})
+                current_status = get_status(target)
+                await send_ui_message(
+                    update.effective_chat.id,
+                    f"<h2>CONFIRM ACCESS REVOCATION</h2><p>Target account: <code>{target}</code></p>"
+                    f"<p>Current status: <b>{escape(current_status.upper())}</b></p>"
+                    "<footer>This will revoke authorization, invalidate its invitation where possible, and remove the account from the community. This cannot be undone from this screen.</footer>",
+                    InlineKeyboardMarkup([
+                        [InlineKeyboardButton("Confirm revoke", callback_data=f"admin:revoke_confirm:{target}")],
+                        [InlineKeyboardButton("Cancel", callback_data="admin:revoke_cancel")],
+                    ]),
+                )
+                return
             clear_session(uid)
             if stage == "admin_allow":
                 async with account_action_lock():
