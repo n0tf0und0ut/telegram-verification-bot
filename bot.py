@@ -380,16 +380,17 @@ async def edit_prompt(context, uid, payload, text, reply_markup=None):
 
 def consent_text():
     return (
-        "<b>AGE VERIFICATION</b>  <code>18+</code>\n"
-        "<i>Private access. Manual approval.</i>\n\n"
-        "Access is limited to adults aged 18 or over.\n\n"
-        "<b>Have ready</b>\n"
-        "Your date of birth\n"
-        "The front of your driver's license\n"
-        "A selfie showing your face\n\n"
+        "<h2>AGE VERIFICATION</h2>"
+        "<p><b>18+</b> · PRIVATE COMMUNITY</p>"
+        "<p>Access is limited to adults aged 18 or over.</p>"
+        "<hr/>"
+        "<h3>Have ready</h3>"
+        "<ul><li>Your date of birth</li>"
+        "<li>The front of your driver's license</li>"
+        "<li>A selfie showing your face</li></ul>"
         "<blockquote>Your submission goes directly to the administrator for manual review. "
-        "Telegram bot chats are not end-to-end encrypted.</blockquote>\n"
-        "Continue only if you consent to submitting these materials."
+        "Telegram bot chats are not end-to-end encrypted.</blockquote>"
+        "<footer>Continue only if you consent to submitting these materials.</footer>"
     )
 
 
@@ -409,18 +410,21 @@ async def send_home(message, uid, edit=False):
         counts = {r["status"]: r["n"] for r in db.execute(
             "SELECT status,COUNT(*) n FROM users GROUP BY status").fetchall()}
         text = (
-            "<b>THE BUS STOP</b>  <code>CONTROL</code>\n"
-            "<i>Access management</i>\n\n"
-            f"<b>{counts.get('pending', 0)}</b> awaiting review  ·  "
-            f"<b>{counts.get('approved', 0)}</b> approved\n\n"
-            "Select a workspace action."
+            "<h2>THE BUS STOP</h2><p><b>CONTROL</b> · ACCESS MANAGEMENT</p>"
+            "<hr/>"
+            f"<p><b>{counts.get('pending', 0)}</b> awaiting review</p>"
+            f"<p><b>{counts.get('approved', 0)}</b> approved accounts</p>"
+            "<footer>Select a workspace action.</footer>"
         )
     else:
         text = (
-            "<b>THE BUS STOP</b>  <code>PRIVATE · 18+</code>\n"
-            "<i>Access is granted by administrator approval.</i>\n\n"
-            "Start your age verification below. Your application and documents "
-            "are submitted privately in this chat."
+            "<h1>THE BUS STOP</h1>"
+            "<p><b>PRIVATE COMMUNITY</b> · 18+</p>"
+            "<hr/>"
+            "<h3>Entry by approval</h3>"
+            "<p>Complete age verification privately in this chat. "
+            "An administrator reviews every application.</p>"
+            "<footer>Start with the button below.</footer>"
         )
     if edit:
         target = message.message if hasattr(message, "message") else message
