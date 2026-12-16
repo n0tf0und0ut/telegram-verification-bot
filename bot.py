@@ -327,6 +327,10 @@ schema = [
         user_id {BIGINT} PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
         updated_at TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending'
     )""",
+    f"""CREATE TABLE IF NOT EXISTS community_removal_tasks (
+        user_id {BIGINT} PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT, created_at TEXT NOT NULL, next_attempt_at TEXT NOT NULL DEFAULT ''
+    )""",
     f"""CREATE TABLE IF NOT EXISTS audit_events (
         id {ID_PRIMARY_KEY}, actor_id {BIGINT} NOT NULL, target_id {BIGINT} NOT NULL,
         event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL
@@ -362,6 +366,7 @@ else:
 
 # Create indexes only after all legacy columns have been upgraded.
 db.execute("CREATE INDEX IF NOT EXISTS idx_deletion_tasks_retry ON deletion_tasks(attempts,next_attempt_at,id)")
+db.execute("CREATE INDEX IF NOT EXISTS idx_community_removal_retry ON community_removal_tasks(attempts,next_attempt_at)")
 
 # DOB is deliberately never retained in the permanent user record.
 db.execute("UPDATE users SET dob=NULL")
@@ -439,6 +444,33 @@ async def delete_message_tracked(context, chat_id, message_id, reason):
         enqueue_deletion(chat_id, message_id, reason)
         log.warning("Deletion queued for retry (%s/%s): %s", chat_id, message_id, exc)
         return False
+
+
+async def retry_community_removals(context, limit=50):
+    """Retry Telegram community removal from a durable outbox."""
+    rows = db.execute(
+        "SELECT user_id,attempts FROM community_removal_tasks "
+        "WHERE attempts < ? AND (next_attempt_at='' OR next_attempt_at<=?) "
+        "ORDER BY created_at LIMIT ?",
+        (MAX_DELETION_ATTEMPTS, now(), limit),
+    ).fetchall()
+    for row in rows:
+        uid = row["user_id"]
+        try:
+            await context.bot.ban_chat_member(CHANNEL_ID, uid)
+            await context.bot.unban_chat_member(CHANNEL_ID, uid, only_if_banned=True)
+            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+        except TelegramError as exc:
+            attempts = row["attempts"] + 1
+            delay = min(3600, 60 * (2 ** min(attempts - 1, 6)))
+            retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+            db.execute(
+                "UPDATE community_removal_tasks SET attempts=?,last_error=?,next_attempt_at=? WHERE user_id=?",
+                (attempts, type(exc).__name__, retry_at, uid),
+            )
+            log.error("Community removal for account %s failed; retry %s/%s scheduled.",
+                      uid, attempts, MAX_DELETION_ATTEMPTS)
+    db.commit()
 
 
 async def retry_deletions(context, limit=100):
@@ -1057,10 +1089,16 @@ async def admin_callback(q, context, action, parts):
             "UPDATE deletion_tasks SET attempts=0,next_attempt_at=?",
             (now(),),
         )
+        db.execute(
+            "UPDATE community_removal_tasks SET attempts=0,next_attempt_at=?",
+            (now(),),
+        )
         db.commit()
         await retry_deletions(context)
+        await retry_community_removals(context)
         remaining = db.execute("SELECT COUNT(*) n FROM deletion_tasks").fetchone()["n"]
-        await edit_query(q, f"<h2>PRIVACY CLEANUP</h2><p>Outstanding deletion tasks: <b>{remaining}</b></p>", reply_markup=admin_back())
+        removals = db.execute("SELECT COUNT(*) n FROM community_removal_tasks").fetchone()["n"]
+        await edit_query(q, f"<h2>PRIVACY CLEANUP</h2><p>Outstanding message deletions: <b>{remaining}</b></p><p>Outstanding community removals: <b>{removals}</b></p>", reply_markup=admin_back())
     elif action == "audit":
         rows = db.execute("SELECT target_id,event,created_at FROM audit_events ORDER BY id DESC LIMIT 25").fetchall()
         body = ("<ul>" + "".join(
@@ -1290,17 +1328,21 @@ async def revoke_account(context, target_id, actor_id=ADMIN_ID):
 
 
 async def _revoke_account_locked(context, target_id, actor_id):
-    """Atomically revoke authorization before any Telegram side effects."""
-    row = get_user(target_id)
-    if row is None:
-        set_user(target_id, "revoked", [], source="revoked")
-    elif row["status"] != "revoked":
-        if not transition_user(target_id, row["status"], "revoked"):
-            return {"status": "changed", "removed": False, "invite_revoked": False}
-        db.execute("UPDATE users SET source='revoked' WHERE user_id=?", (target_id,))
-        db.commit()
+    """Atomically revoke authorization and persist community removal before API calls."""
+    with db.transaction():
+        db.execute(
+            "INSERT INTO users(user_id,status,dob,updated_at,review_message_ids,keep_review,source) "
+            "VALUES(?,'revoked',NULL,?,'[]',0,'revoked') "
+            "ON CONFLICT(user_id) DO UPDATE SET status='revoked',dob=NULL,updated_at=excluded.updated_at,source='revoked'",
+            (target_id, now()),
+        )
+        db.execute(
+            "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at) "
+            "VALUES(?,0,?,?) ON CONFLICT(user_id) DO NOTHING",
+            (target_id, now(), now()),
+        )
 
-    # Join requests now fail closed even if a later Telegram operation fails.
+    # Join requests now fail closed; removal is durable even if this worker stops.
     await delete_review_messages(context, target_id)
 
     invite = db.execute(
@@ -1322,9 +1364,23 @@ async def _revoke_account_locked(context, target_id, actor_id):
     try:
         await context.bot.ban_chat_member(CHANNEL_ID, target_id)
         await context.bot.unban_chat_member(CHANNEL_ID, target_id, only_if_banned=True)
+        db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
+        db.commit()
         removed = True
-    except TelegramError:
-        log.exception("Could not remove revoked user %s", target_id)
+    except TelegramError as exc:
+        log.exception("Could not remove revoked user %s; durable retry remains queued", target_id)
+        task = db.execute(
+            "SELECT attempts FROM community_removal_tasks WHERE user_id=?", (target_id,)
+        ).fetchone()
+        if task:
+            attempts = task["attempts"] + 1
+            delay = min(3600, 60 * (2 ** min(attempts - 1, 6)))
+            retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+            db.execute(
+                "UPDATE community_removal_tasks SET attempts=?,last_error=?,next_attempt_at=? WHERE user_id=?",
+                (attempts, type(exc).__name__, retry_at, target_id),
+            )
+            db.commit()
 
     audit(
         actor_id,
@@ -1354,12 +1410,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             target = int(raw)
             clear_session(uid)
             if stage == "admin_allow":
-                await delete_review_messages(context, target)
-                set_user(target, "approved", [], source="trusted_exception")
-                audit(uid, target, "trusted_authorized")
-                link = await invitation_for(context, target)
-                db.execute("UPDATE invite_links SET delivery_status='manual',updated_at=? WHERE user_id=?", (now(), target))
-                db.commit()
+                async with account_action_lock():
+                    await delete_review_messages(context, target)
+                    set_user(target, "approved", [], source="trusted_exception")
+                    db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target,))
+                    db.commit()
+                    audit(uid, target, "trusted_authorized")
+                    link = await invitation_for(context, target)
+                    db.execute("UPDATE invite_links SET delivery_status='manual',updated_at=? WHERE user_id=?", (now(), target))
+                    db.commit()
                 await send_ui_message(update.effective_chat.id,
                     f"<h2>TRUSTED ACCOUNT AUTHORIZED</h2><p><code>{target}</code> does not need to start or message the bot.</p>"
                     f"<p><a href=\"{escape(link, quote=True)}\">Open 24-hour join-request link</a></p>"
@@ -1537,6 +1596,7 @@ async def startup_maintenance(app):
     if expired or pending_expired:
         log.info("Expired %s abandoned sessions and %s stale applications.", expired, pending_expired)
     await retry_deletions(app)
+    await retry_community_removals(app)
     app.create_task(maintenance_loop(app))
 
 
@@ -1569,6 +1629,7 @@ async def maintenance_loop(app):
             expired = expire_sessions(24)
             pending_expired = await expire_pending_applications(app)
             await retry_deletions(app)
+            await retry_community_removals(app)
             if pending_expired:
                 log.info("Expired %s stale pending applications.", pending_expired)
             if expired:
