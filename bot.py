@@ -15,6 +15,7 @@ from telegram.ext import (
     filters,
 )
 from age_check import parse_dob_and_age
+from admission import join_request_decision
 
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
@@ -356,8 +357,9 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     uid = request.from_user.id
     status = get_status(uid)
+    decision = join_request_decision(status)
     try:
-        if status == "approved":
+        if decision == "approve":
             await context.bot.approve_chat_join_request(chat_id=CHANNEL_ID, user_id=uid)
             log.info("Approved community join request for authorized user %s", uid)
         else:
