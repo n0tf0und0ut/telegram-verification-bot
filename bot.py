@@ -747,7 +747,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             set_user(uid, "new", remaining)
         await edit_query(q, 
             "<h2>APPLICATION DATA CLEARED</h2><p>Failed Telegram deletions are queued for automatic retry. "
-            "Telegram copies, screenshots, downloads, or administrator-saved copies may remain outside the bot's control.",
+            "Telegram copies, screenshots, downloads, or administrator-saved copies may remain outside the bot's control.</p>",
             reply_markup=main_menu(uid))
 
 
@@ -899,7 +899,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
             context, uid, payload,
             "<h2>APPLICATION RECEIVED</h2>"
             "<p>Your materials are with the administrator.</p>"
-            "You will receive a message when a decision is made.",
+            "<footer>You will receive a message when a decision is made.</footer>",
             main_menu(uid))
     except TelegramError:
         log.exception("Could not submit review for applicant %s", uid)
@@ -918,7 +918,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
     if update.effective_chat.type != "private":
-        await send_ui_message(update.effective_chat.id, "Continue verification in a private chat with the bot.")
+        await send_ui_message(update.effective_chat.id, "<h3>PRIVATE CHAT REQUIRED</h3><p>Continue verification in a private chat with this bot.</p>")
         return
     if doc.mime_type not in {"image/jpeg", "image/png", "image/webp"} or (doc.file_size and doc.file_size > 10 * 1024 * 1024):
         uid = update.effective_user.id
