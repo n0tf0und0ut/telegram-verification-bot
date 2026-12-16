@@ -131,7 +131,7 @@ The applicant and administrator interface keeps one tracked home/control-panel m
 
 ## Operational limits
 
-- Run exactly one polling worker for a bot token. Invitation/admission/revocation serialization is process-local; it is not a substitute for a distributed lock across multiple workers.
+- Run exactly one polling worker for a bot token. Production PostgreSQL startup acquires a session-level advisory lock and exits if another worker already owns it; the lock is released on graceful shutdown and automatically on database disconnect. SQLite development mode does not provide cross-process worker exclusion. The in-process account lock serializes admission, invitation, revocation, trusted authorization, and removal retries.
 - The GitHub Actions suite uses simulated Telegram interactions. A green CI run does not prove live Bot API permissions, message editing behavior, join-request admission, or EthioDeploy startup.
 - Age eligibility is calculated from the submitted DOB; identity-document authenticity and facial liveness are not independently verified.
 - The bot uses PostgreSQL for production persistence. SQLite is for local development and tests only.
