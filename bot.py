@@ -698,7 +698,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif stage == "license":
             await edit_query(q, "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>Send a clear image of the front of your driver's license.</p>", reply_markup=cancel_button())
         elif stage == "selfie":
-            await edit_query(q, "<h2>03 / 03</h2><h3>SELFIE</h3><p>Send a clear, recent selfie with your face fully visible.</p>", reply_markup=cancel_button())
+            await edit_query(q, "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>Send a clear, recent selfie with your face fully visible.</p>", reply_markup=cancel_button())
         else:
             await edit_query(q, "<h2>NO ACTIVE SESSION</h2><p>Start a new verification from the main screen.</p>", reply_markup=main_menu(uid))
     elif action == "consent":
