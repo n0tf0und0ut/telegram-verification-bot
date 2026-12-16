@@ -102,6 +102,66 @@ class PersistentWorkflowTests(unittest.TestCase):
 
 
 
+class PostgresMigrationTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("DATABASE_URL"), "requires PostgreSQL integration job")
+    def test_sqlite_import_preserves_state_but_discards_legacy_dob(self):
+        from migrate_sqlite_to_postgres import migrate
+        import psycopg
+        from psycopg.rows import dict_row
+
+        user_id = 799991234
+        with tempfile.NamedTemporaryFile(suffix=".sqlite3") as handle:
+            source = sqlite3.connect(handle.name)
+            source.executescript("""
+                CREATE TABLE users (
+                    user_id INTEGER PRIMARY KEY, status TEXT NOT NULL, dob TEXT,
+                    updated_at TEXT NOT NULL, review_message_ids TEXT,
+                    keep_review INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'application'
+                );
+                CREATE TABLE sessions (user_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE deletion_tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                    reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+                    created_at TEXT NOT NULL, UNIQUE(chat_id,message_id)
+                );
+            """)
+            source.execute(
+                "INSERT INTO users VALUES(?,?,?,?,?,?,?)",
+                (user_id, "approved", "1990-01-01", "2026-12-01T00:00:00+00:00", "[]", 0, "application"),
+            )
+            source.execute(
+                "INSERT INTO sessions VALUES(?,?,?,?)",
+                (user_id, "selfie", '{"dob":"1990-01-01","license_file_id":"abc"}', "2026-12-01T00:00:00+00:00"),
+            )
+            source.execute("INSERT INTO settings VALUES(?,?)", ("verification_channel_id", "-100123"))
+            source.execute(
+                "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at) VALUES(?,?,?,?)",
+                (-100123, 456, "migration-test", "2026-12-01T00:00:00+00:00"),
+            )
+            source.commit()
+            source.close()
+
+            migrate(handle.name, os.environ["DATABASE_URL"])
+            target = psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
+            try:
+                user = target.execute("SELECT status,dob FROM users WHERE user_id=%s", (user_id,)).fetchone()
+                session = target.execute("SELECT stage,payload FROM sessions WHERE user_id=%s", (user_id,)).fetchone()
+                setting = target.execute("SELECT value FROM settings WHERE key=%s", ("verification_channel_id",)).fetchone()
+                task = target.execute("SELECT reason FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456)).fetchone()
+                self.assertEqual((user["status"], user["dob"]), ("approved", None))
+                self.assertEqual(session["stage"], "selfie")
+                self.assertEqual(setting["value"], "-100123")
+                self.assertEqual(task["reason"], "migration-test")
+            finally:
+                target.execute("DELETE FROM users WHERE user_id=%s", (user_id,))
+                target.execute("DELETE FROM sessions WHERE user_id=%s", (user_id,))
+                target.execute("DELETE FROM settings WHERE key=%s", ("verification_channel_id",))
+                target.execute("DELETE FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456))
+                target.commit()
+                target.close()
+
+
 class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_message_deletion_is_retried_and_cleared(self):
         chat_id, message_id = 10002, 987655
