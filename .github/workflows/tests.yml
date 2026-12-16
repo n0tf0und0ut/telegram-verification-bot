@@ -8,6 +8,7 @@ on:
 jobs:
   sqlite-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       ALLOW_SQLITE: "true"
     steps:
@@ -16,11 +17,17 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python -m unittest discover -v
+      - name: Run full test suite with hang diagnostics
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: >-
+          timeout --signal=TERM --kill-after=30s 12m
+          python -c 'import faulthandler, unittest; faulthandler.dump_traceback_later(300, repeat=True); suite=unittest.defaultTestLoader.discover("."); result=unittest.TextTestRunner(verbosity=2).run(suite); raise SystemExit(not result.wasSuccessful())'
       - run: python -m py_compile bot.py age_check.py admission.py
 
   postgres-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: public.ecr.aws/docker/library/postgres:16
@@ -43,5 +50,28 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python -m unittest discover -v
+      - name: Run full test suite with hang diagnostics
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: >-
+          timeout --signal=TERM --kill-after=30s 12m
+          python -c 'import faulthandler, unittest; faulthandler.dump_traceback_later(300, repeat=True); suite=unittest.defaultTestLoader.discover("."); result=unittest.TextTestRunner(verbosity=2).run(suite); raise SystemExit(not result.wasSuccessful())'
       - run: python -m py_compile bot.py age_check.py admission.py
+
+  name-ui-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      BOT_TOKEN: "123456:TEST_TOKEN"
+      ADMIN_ID: "10001"
+      CHANNEL_ID: "-1001234567890"
+      ALLOW_SQLITE: "true"
+      DB_PATH: /tmp/name-ui-tests.sqlite3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m unittest test_z_name_based_admin_and_start -v
+      - run: python -m py_compile bot.py test_z_name_based_admin_and_start.py
