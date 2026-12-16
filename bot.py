@@ -1,14 +1,17 @@
 import asyncio
 import json
 import logging
+from html import escape
 import os
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.ext import Defaults
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
-    Application, CallbackQueryHandler, ChatJoinRequestHandler, ChatMemberHandler,
+    Application, CallbackQueryHandler, ChatJoinRequestHandler,
     CommandHandler, ContextTypes, MessageHandler, filters,
 )
 from age_check import parse_dob_and_age
@@ -268,13 +271,13 @@ def main_menu(uid):
 
 def admin_menu():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("Pending applications", callback_data="admin:pending:0")],
-        [InlineKeyboardButton("Authorize trusted user", callback_data="admin:allow"),
+        [InlineKeyboardButton("Review queue", callback_data="admin:pending:0"),
+         InlineKeyboardButton("Approved accounts", callback_data="admin:approved:0")],
+        [InlineKeyboardButton("Authorize account", callback_data="admin:allow"),
          InlineKeyboardButton("Revoke access", callback_data="admin:revoke")],
-        [InlineKeyboardButton("Approved users", callback_data="admin:approved:0"),
+        [InlineKeyboardButton("Activity log", callback_data="admin:audit"),
          InlineKeyboardButton("Statistics", callback_data="admin:stats")],
-        [InlineKeyboardButton("Retry document cleanup", callback_data="admin:cleanup"),
-         InlineKeyboardButton("Recent activity", callback_data="admin:audit")],
+        [InlineKeyboardButton("Retry privacy cleanup", callback_data="admin:cleanup")],
     ])
 
 
@@ -284,21 +287,22 @@ def cancel_button():
 
 def consent_text():
     return (
-        "AGE VERIFICATION · 18+\n\n"
-        "To request access, you must be at least 18.\n\n"
-        "You will submit your date of birth, a photo of the FRONT of your driver's license, "
-        "and a selfie showing your face.\n\n"
-        "Your materials go directly to the administrator for manual review. "
-        "The bot does not authenticate documents or perform liveness checks. "
-        "Telegram bot chats are not end-to-end encrypted. "
-        "The administrator may view or save submitted materials.\n\n"
-        "Continue only if you consent."
+        "<b>AGE VERIFICATION</b>  <code>18+</code>\n"
+        "<i>Private access. Manual approval.</i>\n\n"
+        "Access is limited to adults aged 18 or over.\n\n"
+        "<b>Have ready</b>\n"
+        "Your date of birth\n"
+        "The front of your driver's license\n"
+        "A selfie showing your face\n\n"
+        "<blockquote>Your submission goes directly to the administrator for manual review. "
+        "Telegram bot chats are not end-to-end encrypted.</blockquote>\n"
+        "Continue only if you consent to submitting these materials."
     )
 
 
 def consent_markup():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("I agree — continue", callback_data="user:consent")],
+        [InlineKeyboardButton("Continue", callback_data="user:consent")],
         [InlineKeyboardButton("Cancel", callback_data="user:cancel")],
     ])
 
@@ -309,18 +313,21 @@ def admin_back():
 
 async def send_home(message, uid, edit=False):
     if is_admin(uid):
-        text = "THE BUS STOP\nADMIN DASHBOARD\n\nChoose an option."
+        counts = {r["status"]: r["n"] for r in db.execute(
+            "SELECT status,COUNT(*) n FROM users GROUP BY status").fetchall()}
+        text = (
+            "<b>THE BUS STOP</b>  <code>CONTROL</code>\n"
+            "<i>Access management</i>\n\n"
+            f"<b>{counts.get('pending', 0)}</b> awaiting review  ·  "
+            f"<b>{counts.get('approved', 0)}</b> approved\n\n"
+            "Select a workspace action."
+        )
     else:
         text = (
-            "🚏 THE BUS STOP\n\n"
-            "Welcome to The Bus Stop.\n"
-            "Access is restricted to adults aged 18 and over.\n\n"
-            "BEFORE YOU BEGIN, HAVE READY:\n"
-            "• Your date of birth\n"
-            "• The front of your driver's license\n"
-            "• A selfie\n\n"
-            "Complete the process privately through this bot. "
-            "Do not post identification or personal information in the channel."
+            "<b>THE BUS STOP</b>  <code>PRIVATE · 18+</code>\n"
+            "<i>Access is granted by administrator approval.</i>\n\n"
+            "Start your age verification below. Your application and documents "
+            "are submitted privately in this chat."
         )
     if edit:
         await message.edit_message_text(text, reply_markup=main_menu(uid))
@@ -338,20 +345,26 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     status = get_status(uid)
     if status == "pending":
-        await update.message.reply_text("Your application is awaiting review.", reply_markup=main_menu(uid))
+        await update.message.reply_text(
+            "<b>APPLICATION IN REVIEW</b>\n<i>Your submission is with the administrator.</i>",
+            reply_markup=main_menu(uid))
     elif status == "approved":
         invite = db.execute("SELECT delivery_status FROM invite_links WHERE user_id=?", (uid,)).fetchone()
         delivery = invite["delivery_status"] if invite else "pending"
         message = (
-            "Your application is approved and your invitation was sent."
+            "<b>ACCESS APPROVED</b>\nYour private invitation has been sent."
             if delivery == "sent" else
-            "Your account is approved. The administrator will share your invitation."
+            "<b>ACCESS APPROVED</b>\nThe administrator will share your invitation."
             if delivery == "manual" else
-            "Your account is approved, but invitation delivery is not confirmed. The administrator has been notified."
+            "<b>ACCESS APPROVED</b>\nInvitation delivery is being resolved."
         )
         await update.message.reply_text(message, reply_markup=main_menu(uid))
     elif status in ("rejected", "revoked", "expired"):
-        message = {"rejected": "Your application was not approved.", "revoked": "Your access authorization has been revoked.", "expired": "Your previous application expired. You can submit a new one."}[status]
+        message = {
+            "rejected": "<b>APPLICATION NOT APPROVED</b>\nYou may contact the administrator if you believe this is an error.",
+            "revoked": "<b>ACCESS REVOKED</b>\nThis account is no longer authorized.",
+            "expired": "<b>APPLICATION EXPIRED</b>\nYou can submit a new application."
+        }[status]
         await update.message.reply_text(message, reply_markup=main_menu(uid))
     else:
         if context.args and context.args[0] == "verify":
@@ -725,10 +738,11 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     review_ids = []
     try:
         m = await context.bot.send_message(
-            ADMIN_ID, "NEW 18+ VERIFICATION\n\n"
-            f"Name: {user.full_name}\nUsername: {username}\nTelegram ID: {uid}\n"
-            f"Date of birth entered: {dob}\n\n"
-            "Compare the DOB with the license and selfie. Manual review only; authenticity is not verified.")
+            ADMIN_ID, "<b>NEW APPLICATION</b>  <code>18+</code>\n\n"
+            f"<b>Name</b>  {escape(user.full_name)}\n<b>Username</b>  {escape(username)}\n"
+            f"<b>Telegram ID</b>  <code>{uid}</code>\n"
+            f"<b>Date of birth</b>  <code>{escape(dob)}</code>\n\n"
+            "<i>Manual review only. Document authenticity and liveness are not verified.</i>")
         review_ids.append(m.message_id)
         for label, asset in (("LICENSE FRONT", license_file), ("SELFIE", file_ref)):
             if asset["kind"] == "document":
@@ -752,7 +766,8 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         clear_session(uid)
         audit(uid, uid, "application_submitted")
         await update.effective_chat.send_message(
-            "APPLICATION SUBMITTED\n\nYour materials were sent privately for manual review. "
+            "<b>APPLICATION RECEIVED</b>\n"
+            "<i>Your materials are with the administrator.</i>\n\n"
             "You will receive a message when a decision is made.", reply_markup=main_menu(uid))
     except TelegramError:
         log.exception("Could not submit review for applicant %s", uid)
@@ -779,94 +794,13 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await process_upload(update, context, {"kind": "document", "file_id": doc.file_id})
 
 
-async def publish_verification_lobby(context, channel_id):
-    """Create or refresh the single-purpose, button-led verification entry post."""
-    set_setting("verification_channel_id", channel_id)
-    me = await context.bot.get_me()
-    body = (
-        "🚏 THE BUS STOP\n\n"
-        "PRIVATE COMMUNITY · 18+\n\n"
-        "Welcome to The Bus Stop.\n"
-        "Access is restricted to adults aged 18 and over.\n\n"
-        "BEFORE YOU BEGIN, HAVE READY:\n"
-        "• Your date of birth\n"
-        "• The front of your driver's license\n"
-        "• A selfie\n\n"
-        "Complete the process privately through our verification bot.\n\n"
-        "Do not post identification or personal information in this channel."
-    )
-    keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton(
-            "START VERIFICATION",
-            url=f"https://t.me/{me.username}?start=verify",
-        )
-    ]])
-    post_id = get_setting("verification_post_id")
-    if post_id:
-        try:
-            try:
-                await context.bot.edit_message_text(
-                    chat_id=channel_id, message_id=int(post_id), text=body,
-                    reply_markup=keyboard, disable_web_page_preview=True)
-            except BadRequest as exc:
-                if "message is not modified" not in str(exc).lower():
-                    raise
-            await context.bot.pin_chat_message(
-                chat_id=channel_id, message_id=int(post_id), disable_notification=True)
-            return
-        except TelegramError:
-            log.info("Stored verification post unavailable; publishing a replacement.")
-    message = await context.bot.send_message(
-        channel_id, body, reply_markup=keyboard, disable_web_page_preview=True)
-    set_setting("verification_post_id", message.message_id)
-    await context.bot.pin_chat_message(
-        chat_id=channel_id, message_id=message.message_id, disable_notification=True)
-
-
-async def handle_bot_membership(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    change = update.my_chat_member
-    if not change or change.chat.type != "channel":
-        return
-    if change.chat.id == CHANNEL_ID or change.from_user.id != ADMIN_ID:
-        return
-    if change.new_chat_member.status != "administrator":
-        return
-    existing_channel = get_setting("verification_channel_id")
-    if existing_channel and int(existing_channel) != change.chat.id:
-        await context.bot.send_message(
-            ADMIN_ID,
-            f"VERIFICATION CHANNEL NOT CHANGED\n\nI am already connected to channel {existing_channel}. "
-            "I did not publish anything in the newly added channel. Remove me from it or change the configured channel deliberately.",
-        )
-        return
-    try:
-        await publish_verification_lobby(context, change.chat.id)
-        await context.bot.send_message(
-            ADMIN_ID,
-            "VERIFICATION CHANNEL CONNECTED\n\nI published and pinned the onboarding post automatically. "
-            "Share the private verification-channel invitation yourself with intended applicants.")
-    except TelegramError:
-        log.exception("Could not configure verification channel %s", change.chat.id)
-        await context.bot.send_message(
-            ADMIN_ID,
-            "I detected the verification channel, but could not publish/pin the onboarding post. "
-            "Check that I have permission to post messages and pin messages there.")
-
-
-async def refresh_lobby_on_startup(app):
+async def startup_maintenance(app):
     expired = expire_sessions(24)
     pending_expired = await expire_pending_applications(app)
     if expired or pending_expired:
         log.info("Expired %s abandoned sessions and %s stale applications.", expired, pending_expired)
     await retry_deletions(app)
     app.create_task(maintenance_loop(app))
-    channel_id = get_setting("verification_channel_id")
-    if not channel_id:
-        return
-    try:
-        await publish_verification_lobby(app, int(channel_id))
-    except TelegramError:
-        log.exception("Could not refresh verification lobby post at startup")
 
 
 async def expire_pending_applications(context, days=30):
@@ -928,12 +862,13 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 def main():
-    app = Application.builder().token(TOKEN).build()
+    app = Application.builder().token(TOKEN).defaults(
+        Defaults(parse_mode=ParseMode.HTML)
+    ).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(callback_router, pattern=r"^(user|admin):"))
     app.add_handler(ChatJoinRequestHandler(handle_join_request))
-    app.add_handler(ChatMemberHandler(handle_bot_membership, ChatMemberHandler.MY_CHAT_MEMBER))
-    app.post_init = refresh_lobby_on_startup
+    app.post_init = startup_maintenance
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.Document.IMAGE, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
