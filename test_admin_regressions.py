@@ -7,7 +7,7 @@ import test_persistence  # noqa: F401
 from telegram.error import TelegramError
 from bot import (
     ADMIN_ID, db, admin_menu, ban_account, get_session, get_status,
-    record_profile, save_session, set_user, show_member_selector,
+    record_profile, retry_community_removals, save_session, set_user, show_member_selector,
     unban_account,
 )
 
@@ -97,6 +97,52 @@ class OwnerAndUnbanRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result, True)
         self.assertEqual(get_status(target), "new")
         self.assertIsNone(get_session(target)[0])
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (target,)
+        ).fetchone())
+
+    async def test_invite_cleanup_failure_keeps_unbanned_account_closed_until_retry(self):
+        target = 881003
+        set_user(target, "banned")
+        db.execute(
+            "INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status) "
+            "VALUES(?,?,?,?,?)",
+            (target, "https://t.me/+old-invite", "2099-01-01T00:00:00+00:00", "2026-12-16T00:00:00+00:00", "sent"),
+        )
+        db.commit()
+
+        class InitiallyFailingBot:
+            async def unban_chat_member(self, chat_id, user_id, only_if_banned=True):
+                return True
+
+            async def revoke_chat_invite_link(self, chat_id, invite_link):
+                raise TelegramError("temporary invite cleanup failure")
+
+        result = await unban_account(SimpleNamespace(bot=InitiallyFailingBot()), target)
+        self.assertEqual(result, "queued")
+        self.assertEqual(get_status(target), "unbanning")
+        self.assertIsNotNone(db.execute(
+            "SELECT invite_link FROM invite_links WHERE user_id=?", (target,)
+        ).fetchone())
+
+        db.execute(
+            "UPDATE community_removal_tasks SET next_attempt_at=? WHERE user_id=?",
+            ("", target),
+        )
+        db.commit()
+
+        class RecoveredBot:
+            async def unban_chat_member(self, chat_id, user_id, only_if_banned=True):
+                return True
+
+            async def revoke_chat_invite_link(self, chat_id, invite_link):
+                return True
+
+        await retry_community_removals(SimpleNamespace(bot=RecoveredBot()))
+        self.assertEqual(get_status(target), "new")
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM invite_links WHERE user_id=?", (target,)
+        ).fetchone())
         self.assertIsNone(db.execute(
             "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (target,)
         ).fetchone())
