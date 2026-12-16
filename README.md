@@ -79,7 +79,7 @@ Telegram delivery is treated as an external side effect, not as proof that a dat
 
 ## Admission security
 
-The community must remain private. The bot creates join-request invitations, never unrestricted direct-entry links. Every join request is checked against the requesting Telegram account's database status. Only accounts whose status is exactly `approved` are admitted. Unknown, new, pending, rejected, expired, and revoked accounts are declined. Forwarding an invitation does not transfer approval to another Telegram account.
+The community must remain private. The bot creates join-request invitations, never unrestricted direct-entry links. Every join request is checked against the requesting Telegram account's database status. Only accounts whose status is exactly `approved` are admitted. Unknown, new, pending, rejected, expired, revoked, and banned accounts are declined. A banned account cannot restart verification or downgrade its ban through stale applicant controls. Forwarding an invitation does not transfer approval to another Telegram account.
 
 ## Telegram permissions
 
