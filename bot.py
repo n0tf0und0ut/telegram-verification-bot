@@ -456,8 +456,8 @@ async def edit_prompt(context, uid, payload, text, reply_markup=None):
 def consent_text():
     return (
         "<h2>THE BUS STOP</h2>"
-        "<p><b>PRIVATE COMMUNITY · 18+</b></p>"
-        "<p>Access is limited to adults aged 18 or over.</p>"
+        "<p><b>PRIVATE COMMUNITY · 21+</b></p>"
+        "<p>Access is limited to adults aged 21 or over.</p>"
         "<hr/>"
         "<h3>Before you begin</h3>"
         "<ul><li>Your date of birth</li>"
@@ -494,7 +494,7 @@ async def send_home(message, uid, edit=False):
     else:
         text = (
             "<h1>THE BUS STOP</h1>"
-            "<p><b>PRIVATE COMMUNITY · 18+</b></p>"
+            "<p><b>PRIVATE COMMUNITY · 21+</b></p>"
             "<hr/>"
             "<p>Access is by approval. Complete the age check privately in this chat. "
             "An administrator reviews every request.</p>"
@@ -772,7 +772,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if stage == "consent":
             await edit_query(q, consent_text(), reply_markup=consent_markup())
         elif stage == "dob":
-            await edit_query(q, "<h2>01 / 03</h2><h3>DATE OF BIRTH</h3><p>Enter your date of birth as <code>YYYY-MM-DD</code>.</p>", reply_markup=cancel_button())
+            await edit_query(q, "<h2>01 / 03</h2><h3>DATE OF BIRTH</h3><p>Enter your date of birth as <code>MM/DD/YYYY</code>.</p>", reply_markup=cancel_button())
         elif stage == "license":
             await edit_query(q, "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>Send a clear image of the front of your driver's license.</p>", reply_markup=cancel_button())
         elif stage == "selfie":
@@ -788,8 +788,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_session(uid, "dob", payload)
         await edit_query(q, 
             "<h2>01 / 03</h2><h3>DATE OF BIRTH</h3><p>"
-            "Enter your date of birth as <code>YYYY-MM-DD</code>.</p>"
-            "<footer>Example: 2000-04-23</footer>",
+            "Enter your date of birth as <code>MM/DD/YYYY</code>.</p>"
+            "<footer>Example: 04/23/2000</footer>",
             reply_markup=cancel_button())
     elif action == "cancel":
         clear_session(uid)
@@ -881,15 +881,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await delete_message_tracked(context, uid, update.message.message_id, "applicant_dob_invalid")
         await edit_prompt(context, uid, payload,
-                          "<h3>DATE NOT RECOGNIZED</h3><p>Enter a real date in the format <code>YYYY-MM-DD</code>.</p>",
+                          "<h3>DATE NOT RECOGNIZED</h3><p>Enter a real date in the format <code>MM/DD/YYYY</code>.</p>",
                           cancel_button())
         return
     await delete_message_tracked(context, uid, update.message.message_id, "applicant_dob")
-    if age < 18:
+    if age < 21:
         clear_session(uid)
         set_user(uid, "rejected")
         await edit_prompt(context, uid, payload,
-                          "<h2>AGE REQUIREMENT NOT MET</h2><p>Access is limited to people aged 18 or over.</p>",
+                          "<h2>AGE REQUIREMENT NOT MET</h2><p>Access is limited to people aged 21 or over.</p>",
                           main_menu(uid))
         return
     payload["dob"] = raw
