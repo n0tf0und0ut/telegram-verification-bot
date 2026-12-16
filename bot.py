@@ -331,7 +331,6 @@ schema = [
 for statement in schema:
     db.execute(statement)
 db.execute("CREATE INDEX IF NOT EXISTS idx_users_status_updated_at ON users(status,updated_at)")
-db.execute("CREATE INDEX IF NOT EXISTS idx_deletion_tasks_retry ON deletion_tasks(attempts,next_attempt_at,id)")
 db.commit()
 
 # Upgrade databases created by earlier bot versions.
@@ -356,6 +355,9 @@ else:
     deletion_cols = {r["name"] for r in db.execute("PRAGMA table_info(deletion_tasks)")}
     if "next_attempt_at" not in deletion_cols:
         db.execute("ALTER TABLE deletion_tasks ADD COLUMN next_attempt_at TEXT NOT NULL DEFAULT ''")
+
+# Create indexes only after all legacy columns have been upgraded.
+db.execute("CREATE INDEX IF NOT EXISTS idx_deletion_tasks_retry ON deletion_tasks(attempts,next_attempt_at,id)")
 
 # DOB is deliberately never retained in the permanent user record.
 db.execute("UPDATE users SET dob=NULL")
