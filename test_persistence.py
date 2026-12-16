@@ -480,13 +480,16 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
         context = SimpleNamespace(bot=SimpleNamespace())
 
-        async def verify_claimed_before_delete(_context, target):
-            self.assertEqual(target, user_id)
-            self.assertEqual(get_status(target), "expired")
-
-        with patch("bot.delete_review_messages", side_effect=verify_claimed_before_delete) as deletion:
+        with patch("bot.delete_review_messages", AsyncMock()) as deletion:
             self.assertEqual(await expire_pending_applications(context, days=30), 1)
-        deletion.assert_awaited_once_with(context, user_id)
+        self.assertEqual(get_status(user_id), "expired")
+        deletion.assert_not_awaited()
+        task_ids = db.execute(
+            "SELECT message_id FROM deletion_tasks WHERE chat_id=? AND reason=? ORDER BY message_id",
+            (ADMIN_ID, f"review:{user_id}"),
+        ).fetchall()
+        self.assertEqual([row["message_id"] for row in task_ids], [99001])
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND reason=?", (ADMIN_ID, f"review:{user_id}"))
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.commit()
 
@@ -499,17 +502,15 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
         )
         db.commit()
         context = SimpleNamespace(bot=SimpleNamespace())
-        real_transition = transition_user
+        def approval_wins(target):
+            if target == user_id:
+                self.assertTrue(transition_user(target, "pending", "approved"))
+            return False
 
-        def approval_wins(target, expected, new_status, review_ids=None):
-            if target == user_id and expected == "pending" and new_status == "expired":
-                self.assertTrue(real_transition(target, "pending", "approved"))
-            return real_transition(target, expected, new_status, review_ids)
-
-        with patch("bot.transition_user", side_effect=approval_wins) as transition, patch("bot.delete_review_messages", AsyncMock()) as deletion:
+        with patch("bot.claim_expiration_and_queue_cleanup", side_effect=approval_wins) as claim:
             self.assertEqual(await expire_pending_applications(context, days=30), 0)
         self.assertEqual(get_status(user_id), "approved")
-        deletion.assert_not_awaited()
+        claim.assert_called_once_with(user_id)
         row = db.execute("SELECT review_message_ids FROM users WHERE user_id=?", (user_id,)).fetchone()
         self.assertEqual(json.loads(row["review_message_ids"]), [99002, 99003])
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
