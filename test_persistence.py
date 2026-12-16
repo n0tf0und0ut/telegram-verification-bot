@@ -1627,6 +1627,26 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(db.execute("SELECT user_id FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone())
         db.execute("DELETE FROM users WHERE user_id=?", (target,)); db.commit()
 
+    async def test_retry_respects_backoff_updated_while_waiting_for_lock(self):
+        target = 799996010
+        set_user(target, "revoked")
+        db.execute("INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) VALUES(?,0,?,?,'remove')", (target, now(), now())); db.commit()
+        class SwitchingLock:
+            async def __aenter__(self):
+                future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+                db.execute("UPDATE community_removal_tasks SET next_attempt_at=? WHERE user_id=?", (future, target)); db.commit()
+            async def __aexit__(self, exc_type, exc, tb): return False
+        class FakeBot:
+            def __init__(self): self.banned=[]
+            async def ban_chat_member(self, chat_id, uid): self.banned.append((chat_id,uid))
+        fake=FakeBot()
+        with patch("bot.account_action_lock", return_value=SwitchingLock()):
+            await retry_community_removals(SimpleNamespace(bot=fake))
+        self.assertEqual(fake.banned, [])
+        self.assertIsNotNone(db.execute("SELECT user_id FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone())
+        db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target,))
+        db.execute("DELETE FROM users WHERE user_id=?", (target,)); db.commit()
+
     async def test_permanent_ban_and_unban_never_reauthorizes(self):
         target=799996007
         class FakeBot:
