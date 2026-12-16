@@ -456,20 +456,31 @@ async def retry_community_removals(context, limit=50):
     ).fetchall()
     for row in rows:
         uid = row["user_id"]
-        try:
-            await context.bot.ban_chat_member(CHANNEL_ID, uid)
-            await context.bot.unban_chat_member(CHANNEL_ID, uid, only_if_banned=True)
-            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
-        except TelegramError as exc:
-            attempts = row["attempts"] + 1
-            delay = min(3600, 60 * (2 ** min(attempts - 1, 6)))
-            retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
-            db.execute(
-                "UPDATE community_removal_tasks SET attempts=?,last_error=?,next_attempt_at=? WHERE user_id=?",
-                (attempts, type(exc).__name__, retry_at, uid),
-            )
-            log.error("Community removal for account %s failed; retry %s/%s scheduled.",
-                      uid, attempts, MAX_DELETION_ATTEMPTS)
+        async with account_action_lock():
+            # A trusted authorization may have superseded this queued revocation.
+            if get_status(uid) != "revoked":
+                db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+                db.commit()
+                continue
+            current = db.execute(
+                "SELECT attempts FROM community_removal_tasks WHERE user_id=?", (uid,)
+            ).fetchone()
+            if not current:
+                continue
+            try:
+                await context.bot.ban_chat_member(CHANNEL_ID, uid)
+                await context.bot.unban_chat_member(CHANNEL_ID, uid, only_if_banned=True)
+                db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+            except TelegramError as exc:
+                attempts = current["attempts"] + 1
+                delay = min(3600, 60 * (2 ** min(attempts - 1, 6)))
+                retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+                db.execute(
+                    "UPDATE community_removal_tasks SET attempts=?,last_error=?,next_attempt_at=? WHERE user_id=?",
+                    (attempts, type(exc).__name__, retry_at, uid),
+                )
+                log.error("Community removal for account %s failed; retry %s/%s scheduled.",
+                          uid, attempts, MAX_DELETION_ATTEMPTS)
     db.commit()
 
 
