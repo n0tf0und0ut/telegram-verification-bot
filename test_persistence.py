@@ -95,8 +95,27 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
     async def test_message_edit_still_raises_real_telegram_errors(self):
         api = AsyncMock(side_effect=TelegramError("Bad Request: message to edit not found"))
         with patch("bot.telegram_api", api):
-            with self.assertRaisesRegex(TelegramError, "message to edit not found"):
+            with self.assertRaisesRegex(TelegramError, "(?i)message to edit not found"):
                 await edit_ui_message(700010, 456, "<h2>REQUEST STATUS</h2>", main_menu(700010))
+
+    async def test_user_status_callback_edits_dashboard_with_current_status(self):
+        query = SimpleNamespace(
+            data="user:status",
+            from_user=SimpleNamespace(id=700011),
+            message=SimpleNamespace(chat=SimpleNamespace(id=700011), message_id=789),
+            answer=AsyncMock(),
+        )
+        update = SimpleNamespace(callback_query=query)
+        with patch("bot.get_status", return_value="pending"), patch("bot.telegram_api", new=AsyncMock(return_value=True)) as api:
+            await callback_router(update, SimpleNamespace())
+        query.answer.assert_awaited_once()
+        api.assert_awaited_once()
+        method, payload = api.await_args.args
+        self.assertEqual(method, "editMessageText")
+        self.assertEqual(payload["chat_id"], 700011)
+        self.assertEqual(payload["message_id"], 789)
+        self.assertIn("IN REVIEW", payload["text"])
+        self.assertIn("awaiting an administrator decision", payload["text"])
 
     async def test_applicant_prompt_recreates_missing_native_message(self):
         api = AsyncMock(side_effect=[
