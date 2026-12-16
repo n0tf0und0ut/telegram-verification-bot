@@ -1136,6 +1136,59 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.exception("Could not alert administrator about button failure")
 
 
+async def revoke_account(context, target_id, actor_id=ADMIN_ID):
+    """Atomically revoke authorization before any Telegram side effects."""
+    if actor_id != ADMIN_ID:
+        raise PermissionError("Only the configured administrator may revoke access.")
+
+    row = get_user(target_id)
+    if row is None:
+        set_user(target_id, "revoked", [], source="revoked")
+    elif row["status"] != "revoked":
+        if not transition_user(target_id, row["status"], "revoked"):
+            return {"status": "changed", "removed": False, "invite_revoked": False}
+        db.execute("UPDATE users SET source='revoked' WHERE user_id=?", (target_id,))
+        db.commit()
+
+    # Join requests now fail closed even if a later Telegram operation fails.
+    await delete_review_messages(context, target_id)
+
+    invite = db.execute(
+        "SELECT invite_link FROM invite_links WHERE user_id=?", (target_id,)
+    ).fetchone()
+    invite_revoked = invite is None
+    if invite:
+        try:
+            await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
+        except TelegramError:
+            log.exception("Could not revoke outstanding invite for %s", target_id)
+            invite_revoked = False
+        else:
+            db.execute("DELETE FROM invite_links WHERE user_id=?", (target_id,))
+            db.commit()
+            invite_revoked = True
+
+    removed = False
+    try:
+        await context.bot.ban_chat_member(CHANNEL_ID, target_id)
+        await context.bot.unban_chat_member(CHANNEL_ID, target_id, only_if_banned=True)
+        removed = True
+    except TelegramError:
+        log.exception("Could not remove revoked user %s", target_id)
+
+    audit(
+        actor_id,
+        target_id,
+        "access_revoked",
+        f"removed={removed};invite_revoked={invite_revoked}",
+    )
+    return {
+        "status": "revoked",
+        "removed": removed,
+        "invite_revoked": invite_revoked,
+    }
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
         await send_ui_message(update.effective_chat.id, "<h3>PRIVATE CHAT REQUIRED</h3><p>Continue in a private chat with this bot.</p>")
@@ -1163,27 +1216,26 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "<footer>Share this link with the authorized account.</footer>",
                     admin_menu())
             else:
-                await delete_review_messages(context, target)
-                invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target,)).fetchone()
-                if invite:
-                    try:
-                        await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
-                    except TelegramError:
-                        log.exception("Could not revoke outstanding invite for %s", target)
-                set_user(target, "revoked", [], source="revoked")
-                db.execute("DELETE FROM invite_links WHERE user_id=?", (target,))
-                db.commit()
-                audit(uid, target, "access_revoked")
-                try:
-                    await context.bot.ban_chat_member(CHANNEL_ID, target)
-                    await context.bot.unban_chat_member(CHANNEL_ID, target, only_if_banned=True)
-                    detail = " They were removed from the community."
-                except TelegramError:
-                    log.exception("Could not remove revoked user %s", target)
-                    detail = " Future join requests will be declined; removal could not be confirmed."
-                await send_ui_message(update.effective_chat.id,
-                    f"<h2>ACCESS REVOKED</h2><p>Account <code>{target}</code>.</p><footer>{escape(detail.strip())}</footer>",
-                    admin_menu())
+                result = await revoke_account(context, target, actor_id=uid)
+                if result["status"] == "changed":
+                    await send_ui_message(
+                        update.effective_chat.id,
+                        f"<h2>ACCOUNT STATE CHANGED</h2><p>Account <code>{target}</code> changed during revocation. Review its current status before retrying.</p>",
+                        admin_menu(),
+                    )
+                    return
+                details = []
+                if result["removed"]:
+                    details.append("The account was removed from the community.")
+                else:
+                    details.append("Removal could not be confirmed; future join requests will be declined.")
+                if not result["invite_revoked"]:
+                    details.append("The outstanding invitation could not be revoked; its join requests will still be declined.")
+                await send_ui_message(
+                    update.effective_chat.id,
+                    f"<h2>ACCESS REVOKED</h2><p>Account <code>{target}</code>.</p><footer>{escape(' '.join(details))}</footer>",
+                    admin_menu(),
+                )
             return
         return
 
