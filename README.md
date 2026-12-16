@@ -15,6 +15,12 @@ A private Telegram admission bot. Routine applicant and administrator workflows 
 
 The applicant's DOB and uploaded Telegram file IDs are temporarily stored in the SQLite session table so the flow survives process restarts. The session is deleted after submission, cancellation, or withdrawal. New DOB values are not copied into the users table. Telegram may retain messages or media outside the bot's control.
 
+## Private verification channel automation
+
+When the configured administrator adds the bot as an administrator to the separate private verification channel, Telegram notifies the bot. It automatically creates or refreshes the onboarding post, pins it, and places a reusable community join-request link in that post. The link is account-checked: only users already marked approved can enter. This gives trusted exceptions a route that does not require them to start or message the bot. The administrator dashboard also exposes a button to generate/retrieve the private verification-channel invite link.
+
+The bot must have permission in the verification channel to post messages, pin messages, and create invite links. It detects the channel automatically from the membership update; no channel ID needs to be copied into environment variables. Applicants can also start verification directly from the bot's deep link.
+
 ## Administrator experience
 
 Open the bot's private chat as the configured administrator and tap `/start` once to open the dashboard.
@@ -38,7 +44,7 @@ A trusted exception does not need to start or message the bot. The administrator
 - Bot chats are not end-to-end encrypted.
 - The administrator receives the entered DOB, license-front image, and selfie for manual review.
 - The bot does not authenticate document security features, verify the issuer, or perform liveness detection.
-- Applicant-sent messages are deleted where Telegram permits. Review messages are deleted after a decision only if they are not retained; deletion failures are logged.
+- Applicant-sent messages are deleted where Telegram permits. Review messages are deleted after a decision by default; deletion failures are logged.
 - SQLite stores Telegram IDs, status, timestamps, source, review message IDs, and in-progress session data. Session data contains DOB and Telegram file IDs only until submission/cancellation. Use persistent storage for `DB_PATH`.
 - Deleting bot-held records cannot recall Telegram copies, screenshots, downloads, or administrator-saved copies.
 - One Telegram account per application does not prove one application per person.
@@ -52,7 +58,7 @@ In the private community, the bot needs administrator permissions to:
 - Approve join requests.
 - Ban users (required for removal on revocation).
 
-Keep the community private. Polling requests all Telegram update types, including join requests.
+In the private verification channel, the bot also needs administrator permissions to post messages, pin messages, and create invite links. Keep both channels private. Polling requests all Telegram update types, including join requests.
 
 ## Environment
 
