@@ -683,6 +683,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await upsert_ui_message(update.effective_chat.id, uid, "home",
             "<h2>REQUEST RECEIVED</h2><p>Your submission is being reviewed by the administrator.</p>",
             reply_markup=main_menu(uid))
+    elif status == "submitting":
+        await upsert_ui_message(update.effective_chat.id, uid, "home",
+            "<h2>SUBMISSION PROCESSING</h2><p>Your materials are being delivered for review.</p>",
+            reply_markup=main_menu(uid))
     elif status == "approved":
         invite = db.execute("SELECT delivery_status FROM invite_links WHERE user_id=?", (uid,)).fetchone()
         delivery = invite["delivery_status"] if invite else "pending"
@@ -930,7 +934,7 @@ async def admin_callback(q, context, action, parts):
 
 
 async def withdraw_application(context, uid):
-    """Withdraw a pending application, clear its session, and queue any failed privacy deletions."""
+    """Withdraw only if the current workflow state still belongs to the applicant."""
     row = get_user(uid)
     if row and row["status"] in ("approved", "rejected", "revoked"):
         return "locked"
@@ -941,8 +945,13 @@ async def withdraw_application(context, uid):
             remaining = json.loads(remaining_row["review_message_ids"] or "[]") if remaining_row else []
         except (TypeError, json.JSONDecodeError):
             remaining = []
-        set_user(uid, "new", remaining)
+        if not transition_user(uid, "pending", "new", remaining):
+            return "locked"
         audit(uid, uid, "application_withdrawn")
+    elif row and row["status"] == "submitting":
+        if not transition_user(uid, "submitting", "new"):
+            return "locked"
+        audit(uid, uid, "submission_withdrawn")
     clear_session(uid)
     return "withdrawn"
 
@@ -1075,6 +1084,7 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         messages = {
             "new": "<i>No application has been submitted.</i>",
             "pending": "<h3>IN REVIEW</h3><p>Your request is awaiting an administrator decision.</p>",
+            "submitting": "<h3>SUBMISSION PROCESSING</h3><p>Your materials are being delivered for review.</p>",
             "approved": "<h3>APPROVED</h3><p>Check your private invitation message.</p>",
             "rejected": "<h3>NOT APPROVED</h3><p>Contact the administrator if you believe this is an error.</p>",
             "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
@@ -1255,7 +1265,13 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         review_ids.extend(await send_review_album(
             ADMIN_ID, (license_file, file_ref), caption, caption_entities, keyboard
         ))
-        set_user(uid, "pending", review_ids)
+        if not transition_user(uid, "submitting", "pending", review_ids):
+            # A concurrent withdrawal or state change won. Remove the review
+            # material rather than resurrecting the application.
+            for mid in review_ids:
+                await delete_message_tracked(context, ADMIN_ID, mid, f"review:{uid}")
+            clear_session(uid)
+            return
         clear_session(uid)
         audit(uid, uid, "application_submitted")
         await edit_prompt(
