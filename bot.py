@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import TelegramError
 from telegram.ext import (
-    Application, CallbackQueryHandler, ChatJoinRequestHandler,
+    Application, CallbackQueryHandler, ChatJoinRequestHandler, ChatMemberHandler,
     CommandHandler, ContextTypes, MessageHandler, filters,
 )
 from age_check import parse_dob_and_age
@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS sessions (
  user_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
  updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """)
 cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
 for name, declaration in (
@@ -82,6 +83,17 @@ def is_admin(uid):
     return uid == ADMIN_ID
 
 
+def get_setting(key):
+    row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def set_setting(key, value):
+    db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+               (key, str(value)))
+    db.commit()
+
+
 def get_session(uid):
     row = db.execute("SELECT stage,payload FROM sessions WHERE user_id=?", (uid,)).fetchone()
     if not row:
@@ -123,6 +135,7 @@ def admin_menu():
          InlineKeyboardButton("Revoke access", callback_data="admin:revoke")],
         [InlineKeyboardButton("Approved users", callback_data="admin:approved:0"),
          InlineKeyboardButton("Statistics", callback_data="admin:stats")],
+        [InlineKeyboardButton("Verification channel invite", callback_data="admin:verifyinvite")],
     ])
 
 
@@ -288,6 +301,23 @@ async def admin_callback(q, context, action, parts):
             ("Enter the numeric Telegram user ID to authorize as a trusted exception." if action == "allow"
              else "Enter the numeric Telegram user ID whose access should be revoked."),
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
+    elif action == "verifyinvite":
+        channel_id = get_setting("verification_channel_id")
+        if not channel_id:
+            await q.edit_message_text(
+                "The verification channel is not connected yet. Add this bot as an administrator to the private verification channel. I will detect it and publish the onboarding post automatically.",
+                reply_markup=admin_back())
+            return
+        invite = get_setting("verification_channel_invite")
+        if not invite:
+            created = await context.bot.create_chat_invite_link(
+                chat_id=int(channel_id), name="The Bus Stop verification lobby")
+            invite = created.invite_link
+            set_setting("verification_channel_invite", invite)
+        await q.edit_message_text(
+            "PRIVATE VERIFICATION CHANNEL INVITE\n\n" + invite +
+            "\n\nShare this link only with people you want to enter the private verification lobby.",
+            reply_markup=admin_back())
     elif action == "approved":
         rows = db.execute("SELECT user_id,source FROM users WHERE status='approved' ORDER BY updated_at DESC LIMIT 30").fetchall()
         body = "\n".join(f"• {r['user_id']} · {r['source']}" for r in rows) or "No approved accounts."
@@ -463,6 +493,77 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_chat.send_message("Submission could not be delivered. Your application was not marked pending. Please retry later.", reply_markup=main_menu(uid))
 
 
+
+async def publish_verification_lobby(context, channel_id):
+    """Create or refresh the private lobby's pinned onboarding post."""
+    set_setting("verification_channel_id", channel_id)
+    community_link = get_setting("community_entry_link")
+    if not community_link:
+        community_link = (await make_request_link(context, expires_hours=None)).invite_link
+        set_setting("community_entry_link", community_link)
+    me = await context.bot.get_me()
+    body = (
+        "THE BUS STOP · PRIVATE VERIFICATION\n\n"
+        "NEW HERE?\n"
+        "Tap Start verification to complete the 18+ review privately with the bot.\n"
+        f"https://t.me/{me.username}?start=verify\n\n"
+        "ALREADY APPROVED OR TRUSTED BY AN ADMINISTRATOR?\n"
+        "Request entry to the private community here. Every request is checked against the approved Telegram account list; forwarding this link does not authorize another account.\n"
+        + community_link + "\n\n"
+        "Do not post your date of birth, identification, or selfie in this channel."
+    )
+    post_id = get_setting("verification_post_id")
+    if post_id:
+        try:
+            await context.bot.edit_message_text(
+                chat_id=channel_id, message_id=int(post_id), text=body,
+                disable_web_page_preview=True)
+            await context.bot.pin_chat_message(chat_id=channel_id, message_id=int(post_id), disable_notification=True)
+            return
+        except TelegramError:
+            log.info("Stored verification post unavailable; publishing a replacement.")
+    message = await context.bot.send_message(channel_id, body, disable_web_page_preview=True)
+    await context.bot.pin_chat_message(chat_id=channel_id, message_id=message.message_id, disable_notification=True)
+    set_setting("verification_post_id", message.message_id)
+
+
+async def handle_bot_membership(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    change = update.my_chat_member
+    if not change or change.chat.type != "channel":
+        return
+    if change.chat.id == CHANNEL_ID or change.from_user.id != ADMIN_ID:
+        return
+    if change.new_chat_member.status != "administrator":
+        return
+    try:
+        await publish_verification_lobby(context, change.chat.id)
+        invite = get_setting("verification_channel_invite")
+        if not invite:
+            created = await context.bot.create_chat_invite_link(
+                chat_id=change.chat.id, name="The Bus Stop verification lobby")
+            set_setting("verification_channel_invite", created.invite_link)
+        await context.bot.send_message(
+            ADMIN_ID,
+            "VERIFICATION CHANNEL CONNECTED\n\nI published and pinned the onboarding post automatically. "
+            "Use the dashboard's Verification channel invite button when you need to share access to the private lobby.")
+    except TelegramError:
+        log.exception("Could not configure verification channel %s", change.chat.id)
+        await context.bot.send_message(
+            ADMIN_ID,
+            "I detected the verification channel, but could not publish/pin the onboarding post. "
+            "Check that I have permission to post messages and pin messages there.")
+
+
+async def refresh_lobby_on_startup(app):
+    channel_id = get_setting("verification_channel_id")
+    if not channel_id:
+        return
+    try:
+        await publish_verification_lobby(app, int(channel_id))
+    except TelegramError:
+        log.exception("Could not refresh verification lobby post at startup")
+
+
 async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
     request = update.chat_join_request
     if request.chat.id != CHANNEL_ID:
@@ -485,6 +586,8 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(callback_router, pattern=r"^(user|admin):"))
     app.add_handler(ChatJoinRequestHandler(handle_join_request))
+    app.add_handler(ChatMemberHandler(handle_bot_membership, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.post_init = refresh_lobby_on_startup
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
