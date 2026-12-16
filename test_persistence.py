@@ -18,7 +18,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router, transition_user)
+from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router, transition_user, process_upload)
 
 
 def open_secondary_connection():
@@ -552,6 +552,58 @@ class ButtonEndToEndTests(unittest.IsolatedAsyncioTestCase):
         pending_labels = [button.text for row in main_menu(799991239).inline_keyboard for button in row]
         self.assertIn("Withdraw request", pending_labels)
         db.execute("DELETE FROM users WHERE user_id=?", (799991239,))
+        db.commit()
+
+
+class ApplicantUploadFlowTests(unittest.IsolatedAsyncioTestCase):
+    def update(self, uid, message_id):
+        user = SimpleNamespace(id=uid, username="applicant", full_name="Test Applicant")
+        return SimpleNamespace(
+            effective_user=user,
+            effective_chat=SimpleNamespace(type="private", id=uid),
+            message=SimpleNamespace(message_id=message_id),
+        )
+
+    async def test_license_then_selfie_submits_exactly_one_pending_application(self):
+        uid = 799992300
+        save_session(uid, "license", {"dob": "01/01/2000", "prompt_message_id": 7001})
+        context = SimpleNamespace(bot=SimpleNamespace())
+        with patch("bot.delete_message_tracked", AsyncMock()), patch("bot.edit_prompt", AsyncMock()):
+            await process_upload(self.update(uid, 7002), context, {"kind": "photo", "file_id": "license-file"})
+        stage, payload = get_session(uid)
+        self.assertEqual(stage, "selfie")
+        self.assertEqual(payload["license_file"], {"kind": "photo", "file_id": "license-file"})
+
+        album = AsyncMock(return_value=[7101, 7102])
+        with patch("bot.delete_message_tracked", AsyncMock()), patch("bot.send_review_album", album), patch("bot.edit_prompt", AsyncMock()):
+            await process_upload(self.update(uid, 7003), context, {"kind": "photo", "file_id": "selfie-file"})
+        self.assertEqual(get_status(uid), "pending")
+        self.assertEqual(get_session(uid), (None, {}))
+        album.assert_awaited_once()
+        row = db.execute("SELECT review_message_ids FROM users WHERE user_id=?", (uid,)).fetchone()
+        self.assertEqual(json.loads(row["review_message_ids"]), [7101, 7102])
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_duplicate_final_upload_cannot_create_second_review_album(self):
+        uid = 799992301
+        set_user(uid, "pending", [7201, 7202])
+        save_session(uid, "selfie", {
+            "dob": "01/01/2000",
+            "license_file": {"kind": "photo", "file_id": "license-file"},
+        })
+        album = AsyncMock(return_value=[7203, 7204])
+        with patch("bot.delete_message_tracked", AsyncMock()), patch("bot.send_review_album", album):
+            await process_upload(
+                self.update(uid, 7205),
+                SimpleNamespace(bot=SimpleNamespace()),
+                {"kind": "photo", "file_id": "duplicate-selfie"},
+            )
+        album.assert_not_awaited()
+        self.assertEqual(get_status(uid), "pending")
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
         db.commit()
 
 
