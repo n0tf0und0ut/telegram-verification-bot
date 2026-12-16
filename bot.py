@@ -1609,7 +1609,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     # dereferencing effective_user or attempting to reply into a channel.
     if not update.effective_chat or update.effective_chat.type != "private":
         return
-    if not update.effective_user or not update.effective_message:
+    if not update.effective_user:
         return
     uid = update.effective_user.id
     if is_admin(uid):
