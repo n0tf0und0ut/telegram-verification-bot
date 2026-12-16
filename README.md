@@ -129,6 +129,40 @@ The migration preserves account statuses, active sessions, outstanding message-d
 
 The applicant and administrator interface keeps one tracked home/control-panel message per Telegram account and edits it in place on subsequent `/start` events. If the tracked message no longer exists, the bot attempts to delete it and creates a replacement. The applicant's active verification prompt is also edited in place. The applicant and administrator interface uses the standard Telegram Bot API `sendMessage` and `editMessageText` methods with native message entities. Existing HTML message templates are converted to plain text plus Telegram formatting entities before sending. Review submissions use one `sendMediaGroup` album with the applicant details in the caption and decision controls attached to the first media item. Inline buttons use Telegram's default neutral styling; no primary, success, or danger color styles are applied. The same restrained formatting approach is used by the Daily Bulletin bot.
 
+## Backup, restore, and rollback
+
+Use the managed PostgreSQL provider's backup feature as the primary production backup. Before a release that changes persistence behavior, take an additional logical backup from an authorized operator workstation:
+
+```sh
+pg_dump --format=custom --no-owner --no-acl --file=verification-pre-release.dump "$DATABASE_URL"
+```
+
+Restore into a separate, empty recovery database first; validate row counts and application startup before considering a production restore:
+
+```sh
+createdb verification_recovery
+pg_restore --no-owner --no-acl --dbname="$RECOVERY_DATABASE_URL" verification-pre-release.dump
+```
+
+For a full disaster restore, stop the polling worker, restore the selected backup, verify the `users`, `sessions`, `invite_links`, `deletion_tasks`, `community_removal_tasks`, and `audit_events` tables, then restart exactly one worker. Restoring an older backup can lose decisions and queued cleanup created after that backup; reconcile those events before reopening admission.
+
+Rollback the application by redeploying the previously known-good commit in EthioDeploy. The new revocation table is additive, so the previous application version can run against the database schema, but it will not process `community_removal_tasks`. Before rolling back, ensure that queue is empty or manually complete every outstanding revocation and invite revocation. Do not drop the new table during an application rollback.
+
+## Live Telegram smoke test
+
+Run this against a private test group and a non-production test bot before switching the community to the new build:
+
+1. Confirm the bot is an administrator with invite-link, join-request approval, and ban-member permissions.
+2. Open the direct `?start=verify` link as a fresh test account. Confirm the screen says **21+**, and DOB selection is button-only.
+3. Complete a test submission. Confirm the administrator receives one consolidated review album with the expected controls.
+4. Withdraw a pending test request. Confirm the status changes and review images are deleted or appear in the cleanup queue.
+5. Submit again, approve the account, and confirm the invitation expires after 24 hours and requires a join request.
+6. Submit a join request from the approved test account and confirm admission. Forward the invite to an unapproved test account and confirm it is declined.
+7. Revoke the approved test account. Confirm it is removed, its invitation is revoked, and a subsequent join request is declined.
+8. Temporarily simulate a Telegram API failure in a test environment. Confirm cleanup remains queued and succeeds after recovery.
+
+Do not use real applicant identity documents for this smoke test. The bot checks the submitted DOB and account authorization; it does not authenticate document authenticity or face liveness.
+
 ## Operational limits
 
 - Run exactly one polling worker for a bot token. Production PostgreSQL startup acquires a session-level advisory lock and exits if another worker already owns it; the lock is released on graceful shutdown and automatically on database disconnect. SQLite development mode does not provide cross-process worker exclusion. The in-process account lock serializes admission, invitation, revocation, trusted authorization, and removal retries.
