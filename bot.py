@@ -1217,7 +1217,7 @@ async def show_pending(q, page=0):
     buttons = []
     for row in rows:
         buttons.append([InlineKeyboardButton(
-            f"Review applicant {row['user_id']}", callback_data=f"admin:applicant:{row['user_id']}")])
+            member_label(row["user_id"]), callback_data=f"admin:applicant:{row['user_id']}")])
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton("Previous", callback_data=f"admin:pending:{page-1}"))
@@ -1227,10 +1227,112 @@ async def show_pending(q, page=0):
         buttons.append(nav)
     buttons.append([InlineKeyboardButton("Back", callback_data="admin:home")])
     body = ("<ul>" + "".join(
-        f"<li><code>{r['user_id']}</code> · {r['updated_at'][:16]}</li>" for r in rows
+        f"<li>{member_label(r['user_id'])} · {r['updated_at'][:16]}</li>" for r in rows
     ) + "</ul>") if rows else "<p>No applications are waiting.</p>"
     await edit_query(q, "<h2>REVIEW QUEUE</h2><p>Awaiting administrator decision</p><hr/>" + body,
                      reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def show_member_selector(q, context, action, page=0):
+    """List identities known to the bot; IDs remain internal callback/database keys."""
+    page = max(0, min(int(page), 10000))
+    rows = db.execute(
+        """SELECT p.user_id,p.first_name,p.last_name,p.username,
+                  COALESCE(u.status,'new') AS status
+           FROM user_profiles p LEFT JOIN users u ON u.user_id=p.user_id
+           ORDER BY lower(trim(p.first_name || ' ' || p.last_name)),lower(p.username),p.user_id
+           LIMIT 8 OFFSET ?""", (page * 8,),
+    ).fetchall()
+    buttons = []
+    for row in rows:
+        status = (row["status"] or "new").replace("_", " ").title()
+        name = " ".join(part for part in (row["first_name"], row["last_name"]) if part).strip()
+        username = f"@{row['username']}" if row["username"] else ""
+        label = name or username or "Unnamed account"
+        if username and name:
+            label += f" · {username}"
+        buttons.append([InlineKeyboardButton(
+            f"{label[:38]} · {status}"[:60],
+            callback_data=f"admin:select:{action}:{row['user_id']}:{page}",
+        )])
+    nav = []
+    if page:
+        nav.append(InlineKeyboardButton("Previous", callback_data=f"admin:members:{action}:{page-1}"))
+    if len(rows) == 8:
+        nav.append(InlineKeyboardButton("Next", callback_data=f"admin:members:{action}:{page+1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
+    heading = {
+        "allow":"AUTHORIZE ACCOUNT", "revoke":"REVOKE ACCESS", "ban":"BAN MEMBER",
+        "unban":"UNBAN MEMBER", "status":"MEMBER STATUS",
+    }.get(action, "SELECT MEMBER")
+    body = ("<p>Select a person by name.</p>" if rows else
+            "<p>No named accounts are available. A person must first apply, start a private chat with the bot, or submit a join request.</p>")
+    await edit_query(q, f"<h2>{heading}</h2>{body}", reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def select_member(q, context, action, target, page=0):
+    if target <= 0 or target == ADMIN_ID:
+        await edit_query(q, "<h2>INVALID TARGET</h2><p>This account cannot be selected.</p>", reply_markup=admin_menu())
+        return
+    status = get_status(target)
+    label = member_label(target)
+    if action == "status":
+        controls = []
+        if status != "banned":
+            controls.extend([
+                [InlineKeyboardButton("Revoke access", callback_data=f"admin:select:revoke:{target}:{page}")],
+                [InlineKeyboardButton("Ban member", callback_data=f"admin:select:ban:{target}:{page}")],
+            ])
+        else:
+            controls.append([InlineKeyboardButton("Unban member", callback_data=f"admin:select:unban:{target}:{page}")])
+        controls.extend([
+            [InlineKeyboardButton("Back to people", callback_data=f"admin:members:status:{page}")],
+            [InlineKeyboardButton("Dashboard", callback_data="admin:home")],
+        ])
+        await edit_query(q, f"<h2>MEMBER STATUS</h2><p><b>{label}</b></p><p>Current status: <b>{escape(status.upper())}</b></p>",
+                         reply_markup=InlineKeyboardMarkup(controls))
+    elif action == "allow":
+        if status == "banned":
+            await edit_query(q, f"<h2>ACCOUNT IS BANNED</h2><p><b>{label}</b> must be unbanned before authorization.</p>",
+                             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="admin:members:allow:0")]]))
+            return
+        async with account_action_lock():
+            await delete_review_messages(context, target)
+            set_user(target, "approved", [], source="trusted_exception")
+            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target,))
+            db.commit()
+            audit(q.from_user.id, target, "trusted_authorized")
+            link = await invitation_for(context, target)
+            db.execute("UPDATE invite_links SET delivery_status='manual',updated_at=? WHERE user_id=?", (now(), target))
+            db.commit()
+        await edit_query(q, f"<h2>ACCOUNT AUTHORIZED</h2><p><b>{label}</b></p>"
+                            f"<p><a href=\"{escape(link, quote=True)}\">Open 24-hour join-request link</a></p>"
+                            "<footer>Share this link with the selected person.</footer>", reply_markup=admin_menu())
+    elif action == "unban":
+        changed = await unban_account(context, target, actor_id=q.from_user.id)
+        message = ("Telegram ban removed; authorization remains revoked." if changed is True else
+                   "Unban is queued for retry; authorization remains revoked." if changed == "queued" else
+                   "This account is not currently banned.")
+        await edit_query(q, f"<h2>UNBAN RESULT</h2><p><b>{label}</b></p><p>{message}</p>", reply_markup=admin_menu())
+    elif action in ("revoke", "ban"):
+        is_ban = action == "ban"
+        stage = "admin_ban_confirm" if is_ban else "admin_revoke_confirm"
+        confirm = "ban_confirm" if is_ban else "revoke_confirm"
+        cancel = "ban_cancel" if is_ban else "revoke_cancel"
+        save_session(q.from_user.id, stage, {"target_id": target, "target_name": label, "return_page": page})
+        verb = "PERMANENT BAN" if is_ban else "ACCESS REVOCATION"
+        consequence = ("This permanently blocks the account until explicitly unbanned."
+                       if is_ban else "This revokes authorization, invalidates its invitation where possible, and attempts community removal.")
+        await edit_query(q, f"<h2>CONFIRM {verb}</h2><p>Selected person: <b>{label}</b></p>"
+                            f"<p>Current status: <b>{escape(status.upper())}</b></p><footer>{consequence}</footer>",
+                         reply_markup=InlineKeyboardMarkup([
+                             [InlineKeyboardButton("Confirm", callback_data=f"admin:{confirm}:{target}")],
+                             [InlineKeyboardButton("Cancel", callback_data=f"admin:{cancel}")],
+                         ]))
+    else:
+        await edit_query(q, "<h2>SELECTION UNAVAILABLE</h2>", reply_markup=admin_menu())
 
 
 async def admin_callback(q, context, action, parts):
@@ -1244,6 +1346,12 @@ async def admin_callback(q, context, action, parts):
         await send_home(q, uid, edit=True)
     elif action == "pending":
         await show_pending(q, int(parts[2]))
+    elif action in ("allow", "revoke", "ban", "unban", "status"):
+        await show_member_selector(q, context, action, 0)
+    elif action == "members":
+        await show_member_selector(q, context, parts[2], int(parts[3]))
+    elif action == "select":
+        await select_member(q, context, parts[2], int(parts[3]), int(parts[4]))
     elif action == "applicant":
         applicant = int(parts[2])
         row = get_user(applicant)
@@ -1297,11 +1405,6 @@ async def admin_callback(q, context, action, parts):
                    "Unban/cleanup is queued for retry; account remains unauthorized and no ban retry can reverse the action." if changed == "queued" else
                    "Account is not currently banned.")
         await edit_query(q, f"<h2>UNBAN RESULT</h2><p>Account <code>{target}</code></p><p>{escape(message)}</p>", reply_markup=admin_menu())
-    elif action in ("allow", "revoke", "ban", "unban", "status"):
-        save_session(uid, "admin_" + action)
-        titles = {"allow":"AUTHORIZE ACCOUNT","revoke":"REVOKE ACCESS","ban":"PERMANENT BAN","unban":"UNBAN ACCOUNT","status":"MEMBER STATUS"}
-        await edit_query(q, f"<h2>{titles[action]}</h2><p>Enter the numeric Telegram user ID.</p>",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
     elif action in ("revoke_target", "ban_target"):
         try:
             target = int(parts[2])
