@@ -484,7 +484,7 @@ def main_menu(uid):
             "Continue" if stage else "Request access",
             callback_data="user:resume" if stage else "user:start")])
     buttons.append([InlineKeyboardButton("Check request", callback_data="user:status")])
-    if status in ("new", "pending"):
+    if status == "pending":
         buttons.append([InlineKeyboardButton("Withdraw request", callback_data="user:delete")])
     return InlineKeyboardMarkup(buttons)
 
@@ -889,6 +889,27 @@ async def admin_callback(q, context, action, parts):
             f"<li><b>{escape(r['status'].title())}</b> · {r['n']}</li>" for r in rows
         ) + "</ul>") if rows else "<p>No records.</p>"
         await edit_query(q, "<h2>VERIFICATION OVERVIEW</h2><hr/>" + body, reply_markup=admin_back())
+    else:
+        await edit_query(q, "<h2>BUTTON UNAVAILABLE</h2><p>Return to the dashboard and try again.</p>",
+                         reply_markup=admin_back())
+
+
+async def withdraw_application(context, uid):
+    """Withdraw a pending application, clear its session, and queue any failed privacy deletions."""
+    row = get_user(uid)
+    if row and row["status"] in ("approved", "rejected", "revoked"):
+        return "locked"
+    if row and row["status"] == "pending":
+        await delete_review_messages(context, uid)
+        remaining_row = get_user(uid)
+        try:
+            remaining = json.loads(remaining_row["review_message_ids"] or "[]") if remaining_row else []
+        except (TypeError, json.JSONDecodeError):
+            remaining = []
+        set_user(uid, "new", remaining)
+        audit(uid, uid, "application_withdrawn")
+    clear_session(uid)
+    return "withdrawn"
 
 
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1020,19 +1041,18 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         }
         await edit_query(q, "<h2>REQUEST STATUS</h2><hr/>" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
     elif action == "delete":
-        row = get_user(uid)
-        if row and row["status"] in ("approved", "rejected", "revoked"):
-            await edit_query(q, "<h2>RECORD RETAINED</h2><p>The decision record remains to enforce admission. No pending application data remains.</p>", reply_markup=main_menu(uid))
+        result = await withdraw_application(context, uid)
+        if result == "locked":
+            await edit_query(q,
+                "<h2>RECORD RETAINED</h2><p>This application has already received a decision. Contact the administrator if you need a correction.</p>",
+                reply_markup=main_menu(uid))
             return
-        await delete_review_messages(context, uid)
-        clear_session(uid)
-        if row:
-            remaining = json.loads(get_user(uid)["review_message_ids"] or "[]")
-            set_user(uid, "new", remaining)
-        await edit_query(q, 
-            "<h2>APPLICATION DATA CLEARED</h2><p>Failed Telegram deletions are queued for automatic retry. "
-            "Telegram copies, screenshots, downloads, or administrator-saved copies may remain outside the bot's control.</p>",
+        await edit_query(q,
+            "<h2>REQUEST WITHDRAWN</h2><p>Your pending application has been withdrawn. Its review images were deleted or queued for automatic deletion.</p>",
             reply_markup=main_menu(uid))
+    else:
+        await edit_query(q, "<h2>BUTTON UNAVAILABLE</h2><p>Return to the dashboard and try again.</p>",
+                         reply_markup=main_menu(uid))
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
