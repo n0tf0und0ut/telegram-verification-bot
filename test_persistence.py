@@ -1615,7 +1615,9 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
             effective_message=SimpleNamespace(chat=SimpleNamespace(id=target), message_id=9931),
         )
         with patch("bot.upsert_ui_message", new=AsyncMock()) as upsert:
-            await start(update, SimpleNamespace(args=["verify"]))
+            await start(update, SimpleNamespace(
+                args=["verify"], bot=SimpleNamespace(delete_message=AsyncMock())
+            ))
         self.assertEqual(get_status(target), "banned")
         self.assertIn("ACCOUNT BANNED", upsert.await_args.args[3])
         db.execute("DELETE FROM users WHERE user_id=?", (target,)); db.commit()
