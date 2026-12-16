@@ -30,7 +30,7 @@ SCHEMA = [
     )""",
     """CREATE TABLE IF NOT EXISTS invite_links (
         user_id BIGINT PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending'
     )""",
     """CREATE TABLE IF NOT EXISTS audit_events (
         id BIGSERIAL PRIMARY KEY, actor_id BIGINT NOT NULL, target_id BIGINT NOT NULL,
@@ -110,12 +110,15 @@ def migrate(sqlite_path, database_url):
                 counts["deletion_tasks"] = len(rows)
 
             if table_exists(source, "invite_links"):
-                rows = source.execute("SELECT user_id,invite_link,expires_at,updated_at FROM invite_links").fetchall()
-                cur.executemany(
-                    """INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at)
-                       VALUES(%s,%s,%s,%s) ON CONFLICT(user_id) DO NOTHING""",
-                    [tuple(r) for r in rows],
-                )
+                cols = {r["name"] for r in source.execute("PRAGMA table_info(invite_links)")}
+                rows = source.execute("SELECT * FROM invite_links").fetchall()
+                for row in rows:
+                    delivery_status = row["delivery_status"] if "delivery_status" in cols else "pending"
+                    cur.execute(
+                        """INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status)
+                           VALUES(%s,%s,%s,%s,%s) ON CONFLICT(user_id) DO NOTHING""",
+                        (row["user_id"], row["invite_link"], row["expires_at"], row["updated_at"], delivery_status),
+                    )
                 counts["invite_links"] = len(rows)
 
             if table_exists(source, "audit_events"):
