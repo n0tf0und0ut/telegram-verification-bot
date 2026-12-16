@@ -161,16 +161,16 @@ def admin_back():
 
 async def send_home(message, uid, edit=False):
     if is_admin(uid):
-        text = "THE BUS STOP\\nADMIN DASHBOARD\\n\\nChoose an option."
+        text = "THE BUS STOP\nADMIN DASHBOARD\n\nChoose an option."
     else:
         text = (
-            "🚏 THE BUS STOP\\n\\n"
-            "Welcome to The Bus Stop.\\n"
-            "Access is restricted to adults aged 18 and over.\\n\\n"
-            "BEFORE YOU BEGIN, HAVE READY:\\n"
-            "• Your date of birth\\n"
-            "• The front of your driver's license\\n"
-            "• A selfie\\n\\n"
+            "🚏 THE BUS STOP\n\n"
+            "Welcome to The Bus Stop.\n"
+            "Access is restricted to adults aged 18 and over.\n\n"
+            "BEFORE YOU BEGIN, HAVE READY:\n"
+            "• Your date of birth\n"
+            "• The front of your driver's license\n"
+            "• A selfie\n\n"
             "Complete the process privately through this bot. "
             "Do not post identification or personal information in the channel."
         )
@@ -348,16 +348,16 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stage, _ = get_session(uid)
         if stage == "consent":
             await q.edit_message_text(
-                "AGE VERIFICATION · 18+\\n\\nYou will submit your date of birth, the front of your driver's license, "
+                "AGE VERIFICATION · 18+\n\nYou will submit your date of birth, the front of your driver's license, "
                 "and a selfie. Your materials go directly to the administrator for manual review. "
                 "Telegram bot chats are not end-to-end encrypted. Continue only if you consent.",
                 reply_markup=consent_markup())
         elif stage == "dob":
-            await q.edit_message_text("STEP 1 OF 3 · DATE OF BIRTH\\n\\nEnter your date of birth as YYYY-MM-DD.", reply_markup=cancel_button())
+            await q.edit_message_text("STEP 1 OF 3 · DATE OF BIRTH\n\nEnter your date of birth as YYYY-MM-DD.", reply_markup=cancel_button())
         elif stage == "license":
-            await q.edit_message_text("STEP 2 OF 3 · DRIVER'S LICENSE\\n\\nSend a clear photo of the FRONT of your driver's license.", reply_markup=cancel_button())
+            await q.edit_message_text("STEP 2 OF 3 · DRIVER'S LICENSE\n\nSend a clear photo of the FRONT of your driver's license.", reply_markup=cancel_button())
         elif stage == "selfie":
-            await q.edit_message_text("STEP 3 OF 3 · SELFIE\\n\\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
+            await q.edit_message_text("STEP 3 OF 3 · SELFIE\n\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
         else:
             await q.edit_message_text("No verification session is in progress.", reply_markup=main_menu(uid))
     elif action == "consent":
@@ -522,15 +522,15 @@ async def publish_verification_lobby(context, channel_id):
     set_setting("verification_channel_id", channel_id)
     me = await context.bot.get_me()
     body = (
-        "🚏 THE BUS STOP\\n\\n"
-        "PRIVATE COMMUNITY · 18+\\n\\n"
-        "Welcome to The Bus Stop.\\n"
-        "Access is restricted to adults aged 18 and over.\\n\\n"
-        "BEFORE YOU BEGIN, HAVE READY:\\n"
-        "• Your date of birth\\n"
-        "• The front of your driver's license\\n"
-        "• A selfie\\n\\n"
-        "Complete the process privately through our verification bot.\\n\\n"
+        "🚏 THE BUS STOP\n\n"
+        "PRIVATE COMMUNITY · 18+\n\n"
+        "Welcome to The Bus Stop.\n"
+        "Access is restricted to adults aged 18 and over.\n\n"
+        "BEFORE YOU BEGIN, HAVE READY:\n"
+        "• Your date of birth\n"
+        "• The front of your driver's license\n"
+        "• A selfie\n\n"
+        "Complete the process privately through our verification bot.\n\n"
         "Do not post identification or personal information in this channel."
     )
     keyboard = InlineKeyboardMarkup([[
