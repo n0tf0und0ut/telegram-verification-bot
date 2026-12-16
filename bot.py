@@ -835,7 +835,7 @@ async def handle_bot_membership(update: Update, context: ContextTypes.DEFAULT_TY
     if existing_channel and int(existing_channel) != change.chat.id:
         await context.bot.send_message(
             ADMIN_ID,
-            f"VERIFICATION CHANNEL NOT CHANGED\\n\\nI am already connected to channel {existing_channel}. "
+            f"VERIFICATION CHANNEL NOT CHANGED\n\nI am already connected to channel {existing_channel}. "
             "I did not publish anything in the newly added channel. Remove me from it or change the configured channel deliberately.",
         )
         return
