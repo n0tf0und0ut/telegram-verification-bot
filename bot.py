@@ -121,11 +121,17 @@ def clear_session(uid):
 def main_menu(uid):
     if is_admin(uid):
         return admin_menu()
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("Start verification", callback_data="user:start")],
-        [InlineKeyboardButton("Application status", callback_data="user:status")],
-        [InlineKeyboardButton("Withdraw / delete my application", callback_data="user:delete")],
-    ])
+    status = get_status(uid)
+    stage, _ = get_session(uid)
+    buttons = []
+    if status == "new":
+        buttons.append([InlineKeyboardButton(
+            "Continue verification" if stage else "Start verification",
+            callback_data="user:resume" if stage else "user:start")])
+    buttons.append([InlineKeyboardButton("Application status", callback_data="user:status")])
+    if status in ("new", "pending"):
+        buttons.append([InlineKeyboardButton("Withdraw / delete my application", callback_data="user:delete")])
+    return InlineKeyboardMarkup(buttons)
 
 
 def admin_menu():
@@ -343,6 +349,22 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     action = parts[1]
     if action == "start":
         await begin_verification(q, uid)
+    elif action == "resume":
+        stage, _ = get_session(uid)
+        if stage == "consent":
+            await q.edit_message_text(
+                "AGE VERIFICATION · 18+\\n\\nYou will submit your date of birth, the front of your driver's license, "
+                "and a selfie. Your materials go directly to the administrator for manual review. "
+                "Telegram bot chats are not end-to-end encrypted. Continue only if you consent.",
+                reply_markup=consent_markup())
+        elif stage == "dob":
+            await q.edit_message_text("STEP 1 OF 3 · DATE OF BIRTH\\n\\nEnter your date of birth as YYYY-MM-DD.", reply_markup=cancel_button())
+        elif stage == "license":
+            await q.edit_message_text("STEP 2 OF 3 · DRIVER'S LICENSE\\n\\nSend a clear photo of the FRONT of your driver's license.", reply_markup=cancel_button())
+        elif stage == "selfie":
+            await q.edit_message_text("STEP 3 OF 3 · SELFIE\\n\\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
+        else:
+            await q.edit_message_text("No verification session is in progress.", reply_markup=main_menu(uid))
     elif action == "consent":
         stage, payload = get_session(uid)
         if stage != "consent":
@@ -420,7 +442,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.delete()
         except TelegramError:
             log.warning("Could not delete invalid DOB message from user %s", uid)
-        await update.message.reply_text("Enter a valid date in YYYY-MM-DD format.", reply_markup=cancel_button())
+        await update.effective_chat.send_message("Enter a valid date in YYYY-MM-DD format.", reply_markup=cancel_button())
         return
     try:
         await update.message.delete()
@@ -429,7 +451,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if age < 18:
         clear_session(uid)
         set_user(uid, "rejected")
-        await update.message.reply_text("You do not meet the 18+ requirement.", reply_markup=main_menu(uid))
+        await update.effective_chat.send_message("You do not meet the 18+ requirement.", reply_markup=main_menu(uid))
         return
     payload["dob"] = raw
     save_session(uid, "license", payload)
