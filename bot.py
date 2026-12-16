@@ -381,6 +381,26 @@ def set_setting(key, value):
                (key, str(value)))
     db.commit()
 
+async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
+    """Maintain one editable top-level UI message per user and purpose."""
+    key = f"ui_message:{uid}:{purpose}"
+    existing = get_setting(key)
+    if existing:
+        try:
+            await edit_ui_message(chat_id, int(existing), html, reply_markup)
+            return int(existing)
+        except TelegramError as exc:
+            if "message is not modified" in str(exc).lower():
+                return int(existing)
+            log.info("Replacing stale UI message %s for %s", existing, key)
+            try:
+                await telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": int(existing)})
+            except TelegramError:
+                pass
+    sent = await send_ui_message(chat_id, html, reply_markup)
+    set_setting(key, sent["message_id"])
+    return sent["message_id"]
+
 
 def get_session(uid):
     row = db.execute("SELECT stage,payload FROM sessions WHERE user_id=?", (uid,)).fetchone()
@@ -562,8 +582,9 @@ async def send_home(message, uid, edit=False):
     if edit:
         target = message.message if hasattr(message, "message") else message
         await edit_ui_message(target.chat.id, target.message_id, text, main_menu(uid))
+        set_setting(f"ui_message:{uid}:home", target.message_id)
     else:
-        await send_ui_message(message.chat.id, text, main_menu(uid))
+        await upsert_ui_message(message.chat.id, uid, "home", text, main_menu(uid))
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -576,7 +597,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     status = get_status(uid)
     if status == "pending":
-        await send_ui_message(update.effective_chat.id, 
+        await upsert_ui_message(update.effective_chat.id, uid, "home",
             "<h2>REQUEST RECEIVED</h2><p>Your submission is being reviewed by the administrator.</p>",
             reply_markup=main_menu(uid))
     elif status == "approved":
@@ -589,19 +610,29 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if delivery == "manual" else
             "<h2>ACCESS APPROVED</h2><p>Invitation delivery is being resolved.</p>"
         )
-        await send_ui_message(update.effective_chat.id, message, reply_markup=main_menu(uid))
+        await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
     elif status in ("rejected", "revoked", "expired"):
         message = {
             "rejected": "<h2>APPLICATION NOT APPROVED</h2><p>You may contact the administrator if you believe this is an error.</p>",
             "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
             "expired": "<h2>APPLICATION EXPIRED</h2><p>You can submit a new application.</p>"
         }[status]
-        await send_ui_message(update.effective_chat.id, message, reply_markup=main_menu(uid))
+        await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
     else:
         if context.args and context.args[0] == "verify":
+            _, old_payload = get_session(uid)
+            old_prompt = old_payload.get("prompt_message_id")
             clear_session(uid)
-            prompt = await send_ui_message(uid, consent_text(), consent_markup())
-            save_session(uid, "consent", {"prompt_message_id": prompt["message_id"]})
+            if old_prompt:
+                try:
+                    await edit_ui_message(uid, int(old_prompt), consent_text(), consent_markup())
+                    prompt_id = int(old_prompt)
+                except TelegramError:
+                    prompt = await send_ui_message(uid, consent_text(), consent_markup())
+                    prompt_id = prompt["message_id"]
+            else:
+                prompt_id = await upsert_ui_message(uid, uid, "home", consent_text(), consent_markup())
+            save_session(uid, "consent", {"prompt_message_id": prompt_id})
         else:
             await send_home(update.effective_message, uid)
 
@@ -1060,32 +1091,33 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     username = "@" + user.username if user.username else "(no username)"
     review_ids = []
     try:
-        m = await send_ui_message(
-            ADMIN_ID, "<h2>NEW APPLICATION</h2><p><b>Name</b> · " + escape(user.full_name) + "</p>"
-            f"<p><b>Username</b> · {escape(username)}</p><p><b>Telegram ID</b> · <code>{uid}</code></p>"
-            f"<p><b>Date of birth</b> · <code>{escape(dob)}</code></p>"
-            "<footer>Manual review only. Document authenticity and liveness are not verified.</footer>")
-        review_ids.append(m["message_id"])
-        for label, asset in (("LICENSE FRONT", license_file), ("SELFIE", file_ref)):
-            if asset["kind"] == "document":
-                m = await context.bot.send_document(ADMIN_ID, asset["file_id"], caption=f"{label} · Applicant {uid}")
-            else:
-                m = await context.bot.send_photo(ADMIN_ID, asset["file_id"], caption=f"{label} · Applicant {uid}")
-            review_ids.append(m.message_id)
+        review_html = (
+            "<b>NEW APPLICATION</b>\n"
+            + escape(user.full_name) + "\n"
+            + escape(username) + " · <code>" + str(uid) + "</code>\n"
+            + "DOB · <code>" + escape(dob) + "</code>\n"
+            + "<i>Manual review only · authenticity and liveness are not verified.</i>"
+        )
+        caption, caption_entities = rich_content(review_html)
+        media = []
+        for index, asset in enumerate((license_file, file_ref)):
+            item = {"type": asset["kind"], "media": asset["file_id"]}
+            if index == 0:
+                item["caption"] = caption
+                item["caption_entities"] = caption_entities
+            media.append(item)
+        messages = await telegram_api("sendMediaGroup", {
+            "chat_id": ADMIN_ID, "media": media
+        })
+        review_ids.extend(message["message_id"] for message in messages)
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}"),
              InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
         ])
-        try:
-            await telegram_api("editMessageCaption", {
-                "chat_id": ADMIN_ID, "message_id": review_ids[-1],
-                "caption": f"SELFIE · Applicant {uid}",
-                "reply_markup": rich_reply_markup(keyboard),
-            })
-        except TelegramError:
-            log.exception("Could not attach decision buttons to applicant %s selfie", uid)
-            m = await send_ui_message(ADMIN_ID, f"<p>Decision controls · Applicant <code>{uid}</code></p>", keyboard)
-            review_ids.append(m["message_id"])
+        await telegram_api("editMessageReplyMarkup", {
+            "chat_id": ADMIN_ID, "message_id": review_ids[0],
+            "reply_markup": rich_reply_markup(keyboard),
+        })
         set_user(uid, "pending", review_ids)
         clear_session(uid)
         audit(uid, uid, "application_submitted")
