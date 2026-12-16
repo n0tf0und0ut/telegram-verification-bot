@@ -8,9 +8,9 @@ Share this link wherever applicants should begin:
 
 `https://t.me/<BOT_USERNAME>?start=verify`
 
-The deep link opens the bot directly at the consent screen.
+The deep link opens the bot directly at the consent screen. The interface uses restrained community branding, concise copy, clear progress markers, and neutral buttons without colored action styles.
 
-1. Review the age requirement and what must be submitted.
+1. Review the age requirement and submission requirements.
 2. Tap **Continue**.
 3. Enter date of birth in `YYYY-MM-DD` format.
 4. Upload the front of the driver's license.
@@ -18,7 +18,7 @@ The deep link opens the bot directly at the consent screen.
 6. Receive a private status update after manual review.
 7. If approved, receive a 24-hour join-request invitation.
 
-The applicant flow uses one persistent, edited message. It is rendered with Telegram Bot API Rich Messages: structured headings, paragraphs, lists, dividers, footers, theme-aware button styling, and clear progress markers. The main action is styled as primary, approval as success, and destructive actions as danger. Applicants can resume an in-progress session from the main menu.
+The applicant flow uses ordinary Telegram messages with native formatting entities, matching the Daily Bulletin bot's formatting approach: bold section headings, selective emphasis, deliberate paragraph spacing, and neutral inline buttons. No Rich Message API or colored button styles are used. Applicants can resume an in-progress request from the main menu.
 
 Images may be sent as photos or as image documents. Accepted document formats are JPEG, PNG, and WEBP, up to 10 MB. Documents are forwarded as documents so Telegram does not recompress them.
 
@@ -105,7 +105,7 @@ The migration preserves account statuses, active sessions, outstanding deletion 
 
 ## Interface implementation
 
-The project uses the Telegram Bot API Rich Message endpoints (`sendRichMessage` and `editMessageText` with `rich_message`) for the applicant and administrator interface. The pinned `python-telegram-bot` library still handles long polling, updates, media, and chat administration; HTTPX calls the newer Rich Message endpoints directly. Inline keyboard callback data remains compatible with the existing callback router.
+The applicant and administrator interface uses the standard Telegram Bot API `sendMessage` and `editMessageText` methods with native message entities. Existing HTML message templates are converted to plain text plus Telegram formatting entities before sending. Inline buttons use Telegram's default neutral styling; no primary, success, or danger color styles are applied. The same restrained formatting approach is used by the Daily Bulletin bot.
 
 ## Tests
 

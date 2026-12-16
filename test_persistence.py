@@ -36,8 +36,8 @@ def secondary_execute(connection, sql, params=()):
 class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
     def test_consent_screen_has_clear_hierarchy_and_minimal_disclosure(self):
         text = consent_text()
-        self.assertIn("<h2>AGE VERIFICATION</h2>", text)
-        self.assertIn("<b>18+</b>", text)
+        self.assertIn("<h2>THE BUS STOP</h2>", text)
+        self.assertIn("18+", text)
         self.assertIn("date of birth", text)
         self.assertIn("driver's license", text)
         self.assertIn("selfie", text)
@@ -52,10 +52,10 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
 
     def test_applicant_home_has_direct_entry_button_and_status_control(self):
         labels = [button.text for row in main_menu(700008).inline_keyboard for button in row]
-        self.assertEqual(labels[:2], ["Start verification", "Check status"])
+        self.assertEqual(labels[:2], ["Request access", "Check request"])
 
 
-    async def test_applicant_prompt_edits_existing_rich_message_in_place(self):
+    async def test_applicant_prompt_edits_existing_native_message_in_place(self):
         api = AsyncMock(return_value=True)
         payload = {"prompt_message_id": 123}
         with patch("bot.telegram_api", api):
@@ -66,10 +66,10 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.await_args.args[0], "editMessageText")
         self.assertEqual(api.await_args.args[1]["message_id"], 123)
         self.assertEqual(
-            api.await_args.args[1]["rich_message"]["html"], "<h2>02 / 03</h2>"
+            api.await_args.args[1]["text"], "02 / 03"
         )
 
-    async def test_applicant_prompt_recreates_missing_rich_message(self):
+    async def test_applicant_prompt_recreates_missing_native_message(self):
         api = AsyncMock(side_effect=[
             TelegramError("message to edit not found"),
             {"message_id": 1000},
@@ -82,32 +82,44 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, 1000)
         self.assertEqual(payload["prompt_message_id"], 1000)
         self.assertEqual(api.await_args_list[0].args[0], "editMessageText")
-        self.assertEqual(api.await_args_list[1].args[0], "sendRichMessage")
+        self.assertEqual(api.await_args_list[1].args[0], "sendMessage")
 
-    def test_rich_keyboard_uses_semantic_button_styles(self):
+    def test_inline_keyboard_uses_neutral_unstyled_buttons(self):
         markup = InlineKeyboardMarkup([
             [InlineKeyboardButton("Continue", callback_data="user:consent")],
             [InlineKeyboardButton("Cancel", callback_data="user:cancel")],
         ])
         rows = rich_reply_markup(markup)["inline_keyboard"]
-        self.assertEqual(rows[0][0]["style"], "primary")
-        self.assertEqual(rows[1][0]["style"], "danger")
+        self.assertEqual(rows, [[{"text": "Continue", "callback_data": "user:consent"}],
+                                [{"text": "Cancel", "callback_data": "user:cancel"}]])
+        self.assertTrue(all("style" not in button for row in rows for button in row))
 
 
-    def test_rich_content_preserves_line_breaks(self):
-        self.assertEqual(rich_content("First line\nSecond line"), "First line<br/>Second line")
+    def test_message_formatter_uses_native_text_and_entities(self):
+        text, entities = rich_content("<h2>🚏 THE BUS STOP</h2><p><b>PRIVATE COMMUNITY · 18+</b></p><p><i>Access is by approval.</i></p>")
+        self.assertEqual(text, "🚏 THE BUS STOP\n\nPRIVATE COMMUNITY · 18+\n\nAccess is by approval.")
+        self.assertEqual([entity["type"] for entity in entities], ["bold", "bold", "italic"])
+        self.assertEqual(entities[0], {"type": "bold", "offset": 0, "length": 15})
+        self.assertEqual(entities[1]["offset"], 17)
+        self.assertEqual(entities[2]["type"], "italic")
+        self.assertEqual(entities[2]["offset"], 42)
 
-    async def test_send_ui_message_calls_rich_message_api(self):
+    def test_message_formatter_uses_utf16_offsets_for_emoji(self):
+        text, entities = rich_content("<b>🚏</b> x")
+        self.assertEqual(text, "🚏 x")
+        self.assertEqual(entities, [{"type": "bold", "offset": 0, "length": 2}])
+
+    async def test_send_ui_message_uses_native_message_api_and_neutral_buttons(self):
         api = AsyncMock(return_value={"message_id": 2000})
         with patch("bot.telegram_api", api):
             result = await send_ui_message(700011, "<h2>Welcome</h2>", consent_markup())
         self.assertEqual(result["message_id"], 2000)
-        self.assertEqual(api.await_args.args[0], "sendRichMessage")
+        self.assertEqual(api.await_args.args[0], "sendMessage")
         payload = api.await_args.args[1]
-        self.assertEqual(payload["rich_message"]["html"], "<h2>Welcome</h2>")
+        self.assertEqual(payload["text"], "Welcome")
         buttons = payload["reply_markup"]["inline_keyboard"]
-        self.assertEqual(buttons[0][0]["style"], "primary")
-        self.assertEqual(buttons[1][0]["style"], "danger")
+        self.assertNotIn("style", buttons[0][0])
+        self.assertNotIn("style", buttons[1][0])
 
 
 class PersistentWorkflowTests(unittest.TestCase):

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 from html import escape
+from html.parser import HTMLParser
 import os
 import sqlite3
 import httpx
@@ -57,13 +58,6 @@ def rich_reply_markup(markup):
             item = {"text": button.text}
             if button.callback_data is not None:
                 item["callback_data"] = button.callback_data
-                if button.callback_data == "admin:approve" or button.callback_data.startswith("admin:approve:"):
-                    item["style"] = "success"
-                elif (button.callback_data.startswith("admin:reject:")
-                      or button.callback_data in {"user:cancel", "user:delete", "admin:revoke"}):
-                    item["style"] = "danger"
-                elif button.callback_data in {"user:consent", "user:start", "user:resume"}:
-                    item["style"] = "primary"
             elif button.url is not None:
                 item["url"] = button.url
             converted.append(item)
@@ -71,24 +65,101 @@ def rich_reply_markup(markup):
     return {"inline_keyboard": rows}
 
 
+class MessageFormatter(HTMLParser):
+    """Convert the bot's small HTML vocabulary to native Telegram text entities."""
+    BLOCK = {"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "footer"}
+    ENTITY = {"b": "bold", "strong": "bold", "i": "italic", "em": "italic", "code": "code", "u": "underline", "s": "strikethrough", "del": "strikethrough"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.entities = []
+        self.stack = []
+
+    def current_length(self):
+        return sum(len(part.encode("utf-16-le")) // 2 for part in self.parts)
+
+    def separator(self, count=1):
+        current = "".join(self.parts)
+        needed = max(0, count - (len(current) - len(current.rstrip("\n"))))
+        if needed:
+            self.parts.append("\n" * needed)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "br":
+            self.separator(1)
+            return
+        if tag == "hr":
+            self.separator(2)
+            return
+        if tag in self.BLOCK:
+            self.separator(2 if tag in {"p", "h1", "h2", "h3", "h4", "h5", "h6"} else 1)
+        if tag == "li":
+            self.parts.append("• ")
+        kind = "bold" if tag in {"h1", "h2", "h3", "h4", "h5", "h6"} else self.ENTITY.get(tag)
+        if tag == "a" and attrs.get("href"):
+            kind = "text_link"
+        if kind:
+            self.stack.append((tag, kind, self.current_length(), attrs.get("href")))
+
+    def handle_endtag(self, tag):
+        for index in range(len(self.stack) - 1, -1, -1):
+            opened, kind, start, url = self.stack[index]
+            if opened == tag:
+                del self.stack[index]
+                end = self.current_length()
+                if end > start:
+                    entity = {"type": kind, "offset": start, "length": end - start}
+                    if url:
+                        entity["url"] = url
+                    self.entities.append(entity)
+                break
+        if tag in self.BLOCK:
+            self.separator(2 if tag in {"p", "h1", "h2", "h3", "h4", "h5", "h6"} else 1)
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def result(self):
+        text = "".join(self.parts).strip()
+        trim_start = len("".join(self.parts)) - len("".join(self.parts).lstrip())
+        trim_end = len("".join(self.parts).rstrip())
+        def units(value):
+            return len(value.encode("utf-16-le")) // 2
+        start_units = units("".join(self.parts)[:trim_start])
+        end_units = units("".join(self.parts)[:trim_end])
+        entities = []
+        for item in self.entities:
+            left, right = item["offset"], item["offset"] + item["length"]
+            left, right = max(left, start_units), min(right, end_units)
+            if right > left:
+                entity = dict(item)
+                entity["offset"], entity["length"] = left - start_units, right - left
+                entities.append(entity)
+        entities.sort(key=lambda item: (item["offset"], -item["length"]))
+        return text, entities
+
+
 def rich_content(html):
-    return html.replace("\r\n", "\n").replace("\n", "<br/>")
+    """Return native Telegram text and entities from the existing HTML message templates."""
+    parser = MessageFormatter()
+    parser.feed(html.replace("\\r\\n", "\\n"))
+    return parser.result()
 
 
 async def send_ui_message(chat_id, html, reply_markup=None):
-    payload = {"chat_id": chat_id, "rich_message": {"html": rich_content(html)}}
+    text, entities = rich_content(html)
+    payload = {"chat_id": chat_id, "text": text, "entities": entities, "link_preview_options": {"is_disabled": True}}
     markup = rich_reply_markup(reply_markup)
     if markup is not None:
         payload["reply_markup"] = markup
-    return await telegram_api("sendRichMessage", payload)
+    return await telegram_api("sendMessage", payload)
 
 
 async def edit_ui_message(chat_id, message_id, html, reply_markup=None):
-    payload = {
-        "chat_id": chat_id,
-        "message_id": message_id,
-        "rich_message": {"html": rich_content(html)},
-    }
+    text, entities = rich_content(html)
+    payload = {"chat_id": chat_id, "message_id": message_id, "text": text, "entities": entities, "link_preview_options": {"is_disabled": True}}
     markup = rich_reply_markup(reply_markup)
     if markup is not None:
         payload["reply_markup"] = markup
@@ -342,11 +413,11 @@ def main_menu(uid):
     buttons = []
     if status in ("new", "expired"):
         buttons.append([InlineKeyboardButton(
-            "Continue" if stage else "Start verification",
+            "Continue" if stage else "Request access",
             callback_data="user:resume" if stage else "user:start")])
-    buttons.append([InlineKeyboardButton("Check status", callback_data="user:status")])
+    buttons.append([InlineKeyboardButton("Check request", callback_data="user:status")])
     if status in ("new", "pending"):
-        buttons.append([InlineKeyboardButton("Delete application", callback_data="user:delete")])
+        buttons.append([InlineKeyboardButton("Withdraw request", callback_data="user:delete")])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -384,17 +455,17 @@ async def edit_prompt(context, uid, payload, text, reply_markup=None):
 
 def consent_text():
     return (
-        "<h2>AGE VERIFICATION</h2>"
-        "<p><b>18+</b> · PRIVATE COMMUNITY</p>"
+        "<h2>THE BUS STOP</h2>"
+        "<p><b>PRIVATE COMMUNITY · 18+</b></p>"
         "<p>Access is limited to adults aged 18 or over.</p>"
         "<hr/>"
-        "<h3>Have ready</h3>"
+        "<h3>Before you begin</h3>"
         "<ul><li>Your date of birth</li>"
         "<li>The front of your driver's license</li>"
         "<li>A selfie showing your face</li></ul>"
-        "<blockquote>Your submission goes directly to the administrator for manual review. "
-        "Telegram bot chats are not end-to-end encrypted.</blockquote>"
-        "<footer>Continue only if you consent to submitting these materials.</footer>"
+        "<p>Your materials go directly to the administrator for manual review. "
+        "Telegram bot chats are not end-to-end encrypted.</p>"
+        "<footer>Continue only if you agree to submit these materials.</footer>"
     )
 
 
@@ -406,7 +477,7 @@ def consent_markup():
 
 
 def admin_back():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("Back to dashboard", callback_data="admin:home")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="admin:home")]])
 
 
 async def send_home(message, uid, edit=False):
@@ -423,12 +494,11 @@ async def send_home(message, uid, edit=False):
     else:
         text = (
             "<h1>THE BUS STOP</h1>"
-            "<p><b>PRIVATE COMMUNITY</b> · 18+</p>"
+            "<p><b>PRIVATE COMMUNITY · 18+</b></p>"
             "<hr/>"
-            "<h3>Entry by approval</h3>"
-            "<p>Complete age verification privately in this chat. "
-            "An administrator reviews every application.</p>"
-            "<footer>Start with the button below.</footer>"
+            "<p>Access is by approval. Complete the age check privately in this chat. "
+            "An administrator reviews every request.</p>"
+            "<footer>Use the button below to begin.</footer>"
         )
     if edit:
         target = message.message if hasattr(message, "message") else message
@@ -448,7 +518,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status = get_status(uid)
     if status == "pending":
         await send_ui_message(update.effective_chat.id, 
-            "<h2>APPLICATION IN REVIEW</h2><p>Your submission is with the administrator.</p>",
+            "<h2>REQUEST RECEIVED</h2><p>Your submission is being reviewed by the administrator.</p>",
             reply_markup=main_menu(uid))
     elif status == "approved":
         invite = db.execute("SELECT delivery_status FROM invite_links WHERE user_id=?", (uid,)).fetchone()
@@ -583,7 +653,7 @@ async def show_pending(q, page=0):
         nav.append(InlineKeyboardButton("Next", callback_data=f"admin:pending:{page+1}"))
     if nav:
         buttons.append(nav)
-    buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
+    buttons.append([InlineKeyboardButton("Back", callback_data="admin:home")])
     body = ("<ul>" + "".join(
         f"<li><code>{r['user_id']}</code> · {r['updated_at'][:16]}</li>" for r in rows
     ) + "</ul>") if rows else "<p>No applications are waiting.</p>"
@@ -704,9 +774,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif stage == "dob":
             await edit_query(q, "<h2>01 / 03</h2><h3>DATE OF BIRTH</h3><p>Enter your date of birth as <code>YYYY-MM-DD</code>.</p>", reply_markup=cancel_button())
         elif stage == "license":
-            await edit_query(q, "<h2>02 / 03</h2><h3>DRIVER'S LICENSE</h3><p>Send a clear image of the <b>front</b> of your license.</p>", reply_markup=cancel_button())
+            await edit_query(q, "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>Send a clear image of the front of your driver's license.</p>", reply_markup=cancel_button())
         elif stage == "selfie":
-            await edit_query(q, "<h2>03 / 03</h2><h3>SELFIE</h3><p>Send a clear, recent selfie with your face fully visible.</p>", reply_markup=cancel_button())
+            await edit_query(q, "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>Send a clear, recent selfie with your face fully visible.</p>", reply_markup=cancel_button())
         else:
             await edit_query(q, "<h2>NO ACTIVE SESSION</h2><p>Start a new verification from the main screen.</p>", reply_markup=main_menu(uid))
     elif action == "consent":
@@ -728,13 +798,13 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         status = get_status(uid)
         messages = {
             "new": "<i>No application has been submitted.</i>",
-            "pending": "<h3>IN REVIEW</h3><p>Your application is awaiting an administrator decision.</p>",
-            "approved": "<h3>APPROVED</h3><p>Check your invitation message.</p>",
+            "pending": "<h3>IN REVIEW</h3><p>Your request is awaiting an administrator decision.</p>",
+            "approved": "<h3>APPROVED</h3><p>Check your private invitation message.</p>",
             "rejected": "<h3>NOT APPROVED</h3><p>Contact the administrator if you believe this is an error.</p>",
             "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
-            "expired": "<h3>EXPIRED</h3><p>You can submit a new application.</p>",
+            "expired": "<h3>EXPIRED</h3><p>You can submit a new request.</p>",
         }
-        await edit_query(q, "<h2>APPLICATION STATUS</h2><hr/>" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
+        await edit_query(q, "<h2>REQUEST STATUS</h2><hr/>" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
     elif action == "delete":
         row = get_user(uid)
         if row and row["status"] in ("approved", "rejected", "revoked"):
@@ -825,7 +895,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     payload["dob"] = raw
     await edit_prompt(
         context, uid, payload,
-        "<h2>02 / 03</h2><h3>DRIVER'S LICENSE</h3><p>"
+        "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>"
         "Send a clear image of the <b>front</b> of your license. "
         "The date of birth and ID photo must be readable.</p>",
         cancel_button())
@@ -848,7 +918,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         payload["license_file"] = file_ref
         await edit_prompt(
             context, uid, payload,
-            "<h2>03 / 03</h2><h3>SELFIE</h3><p>"
+            "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>"
             "Send a clear, recent selfie with your face fully visible. "
             "</p><footer>Send as a photo or image file to preserve original quality.</footer>",
             cancel_button())
@@ -897,8 +967,8 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         audit(uid, uid, "application_submitted")
         await edit_prompt(
             context, uid, payload,
-            "<h2>APPLICATION RECEIVED</h2>"
-            "<p>Your materials are with the administrator.</p>"
+            "<h2>REQUEST RECEIVED</h2>"
+            "<p>Your materials are with the administrator for review.</p>"
             "<footer>You will receive a message when a decision is made.</footer>",
             main_menu(uid))
     except TelegramError:
