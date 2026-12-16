@@ -1541,8 +1541,10 @@ async def _revoke_account_locked(context, target_id, actor_id):
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private":
-        await send_ui_message(update.effective_chat.id, "<h3>PRIVATE CHAT REQUIRED</h3><p>Continue in a private chat with this bot.</p>")
+    # Never answer channel/group posts; this bot's workflow is private-chat only.
+    if not update.effective_chat or update.effective_chat.type != "private":
+        return
+    if not update.effective_user or not getattr(update, "effective_message", None):
         return
     uid = update.effective_user.id
     raw = (update.message.text or "").strip()
@@ -1603,11 +1605,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, file_ref):
+    # Channel/group posts are not applicant messages. Ignore them before
+    # dereferencing effective_user or attempting to reply into a channel.
+    if not update.effective_chat or update.effective_chat.type != "private":
+        return
+    if not update.effective_user:
+        return
     uid = update.effective_user.id
     if is_admin(uid):
-        return
-    if update.effective_chat.type != "private":
-        await send_ui_message(update.effective_chat.id, "<h3>PRIVATE CHAT REQUIRED</h3><p>Continue verification in a private chat with this bot.</p>")
         return
     await delete_message_tracked(context, uid, update.message.message_id, "applicant_identity_upload")
     stage, payload = get_session(uid)
@@ -1822,16 +1827,21 @@ def main():
     app = Application.builder().token(TOKEN).defaults(
         Defaults(parse_mode=ParseMode.HTML)
     ).build()
-    app.add_handler(CommandHandler("start", start))
+    private_chat = filters.ChatType.PRIVATE
+    app.add_handler(CommandHandler("start", start, filters=private_chat))
     app.add_handler(CallbackQueryHandler(callback_router, pattern=r"^(user|admin):"))
     app.add_handler(ChatJoinRequestHandler(handle_join_request))
     app.post_init = startup_maintenance
     app.post_shutdown = close_api_client
-    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
-    app.add_handler(MessageHandler(filters.Document.IMAGE, handle_document))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    # Explicitly scope every applicant message handler to private chats.
+    app.add_handler(MessageHandler(private_chat & filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(private_chat & filters.Document.IMAGE, handle_document))
+    app.add_handler(MessageHandler(private_chat & filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_error_handler(handle_error)
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    # This bot only needs private messages, callbacks, and join requests.
+    # Excluding channel_post/edited_channel_post prevents ordinary channel
+    # publishing from entering the applicant workflow at all.
+    app.run_polling(allowed_updates=["message", "callback_query", "chat_join_request"])
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@ The deep link opens the bot directly at the consent screen. The interface uses r
 
 The invitation remains in one persistent message; the notification contains no second invitation link. Invitation publication and notification delivery are tracked independently. If the notification fails, the invitation remains usable and the administrator can use **Approved accounts → Resend invite** to retry. A notification left in the ambiguous `sending` state after a process crash is not automatically resent, because Telegram may already have accepted it; an explicit administrator retry is required to avoid accidental duplicate alerts.
 
+The verification bot processes applicant conversations only in private chats. It ignores channel and group posts, including text, photo, and image-document updates; publishing announcements in The Bus Stop does not enter the verification workflow.
+
 The applicant flow uses ordinary Telegram messages with native formatting entities, matching the Daily Bulletin bot's formatting approach: bold section headings, selective emphasis, deliberate paragraph spacing, and neutral inline buttons. No Rich Message API or colored button styles are used. Applicants can resume an in-progress request from the main menu.
 
 Images may be sent as photos or as image documents. Accepted document formats are JPEG, PNG, and WEBP, up to 10 MB. Documents are forwarded as documents so Telegram does not recompress them.
