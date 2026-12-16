@@ -1394,13 +1394,13 @@ async def admin_callback(q, context, action, parts):
         audit(uid, applicant, status)
         if status == "approved":
             delivery = await send_invitation(context, applicant)
-            message = f"<p><b>Applicant {applicant}</b> · APPROVED</p><footer>Invitation delivery: {escape(delivery)}.</footer>"
+            message = f"<p><b>{member_label(applicant)}</b> · APPROVED</p><footer>Invitation delivery: {escape(delivery)}.</footer>"
         else:
             try:
                 await send_ui_message(applicant, "<h2>APPLICATION NOT APPROVED</h2><p>Contact the administrator if you believe this is an error.</p>")
             except TelegramError as exc:
                 log.warning("Could not notify rejected applicant %s: %s", applicant, exc)
-            message = f"Applicant {applicant}: REJECTED."
+            message = f"{member_label(applicant)}: REJECTED."
         await send_ui_message(ADMIN_ID, message, admin_back())
     elif action == "unban_target":
         try:
@@ -1414,7 +1414,7 @@ async def admin_callback(q, context, action, parts):
         message = ("Telegram ban removed; account remains unauthorized." if changed is True else
                    "Unban/cleanup is queued for retry; account remains unauthorized and no ban retry can reverse the action." if changed == "queued" else
                    "Account is not currently banned.")
-        await edit_query(q, f"<h2>UNBAN RESULT</h2><p>Account <code>{target}</code></p><p>{escape(message)}</p>", reply_markup=admin_menu())
+        await edit_query(q, f"<h2>UNBAN RESULT</h2><p><b>{member_label(target)}</b></p><p>{escape(message)}</p>", reply_markup=admin_menu())
     elif action in ("revoke_target", "ban_target"):
         try:
             target = int(parts[2])
@@ -1427,10 +1427,10 @@ async def admin_callback(q, context, action, parts):
         stage = "admin_ban_confirm" if is_ban else "admin_revoke_confirm"
         confirm = "ban_confirm" if is_ban else "revoke_confirm"
         cancel = "ban_cancel" if is_ban else "revoke_cancel"
-        save_session(uid, stage, {"target_id": target})
+        save_session(uid, stage, {"target_id": target, "target_name": member_label(target)})
         status = get_status(target)
         verb = "PERMANENT BAN" if is_ban else "ACCESS REVOCATION"
-        await edit_query(q, f"<h2>CONFIRM {verb}</h2><p>Target account: <code>{target}</code></p><p>Current status: <b>{escape(status.upper())}</b></p><footer>Confirm only if this is the intended Telegram account.</footer>",
+        await edit_query(q, f"<h2>CONFIRM {verb}</h2><p>Selected person: <b>{member_label(target)}</b></p><p>Current status: <b>{escape(status.upper())}</b></p><footer>Confirm only if this is the intended Telegram account.</footer>",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Confirm", callback_data=f"admin:{confirm}:{target}")],
                                                [InlineKeyboardButton("Cancel", callback_data=f"admin:{cancel}")]]))
     elif action == "revoke_confirm":
@@ -1484,7 +1484,7 @@ async def admin_callback(q, context, action, parts):
         await edit_query(q, "<h2>BAN CANCELLED</h2><p>No account was banned.</p>", reply_markup=admin_menu())
     elif action == "approved":
         rows = db.execute("SELECT user_id,source FROM users WHERE status='approved' ORDER BY updated_at DESC LIMIT 30").fetchall()
-        buttons = [[InlineKeyboardButton(f"Resend invite · {r['user_id']}", callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
+        buttons = [[InlineKeyboardButton(f"Resend · {member_label(r['user_id'])}"[:60], callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
         buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
         body = ("<ul>" + "".join(
             f"<li><code>{r['user_id']}</code> · {escape(r['source'])}</li>" for r in rows
@@ -1504,7 +1504,7 @@ async def admin_callback(q, context, action, parts):
         invite_state = invite_row["delivery_status"] if invite_row else "missing"
         notify_state = invite_row["notification_status"] if invite_row else "missing"
         await edit_query(q,
-            f"<h2>INVITATION STATUS</h2><p>Account <code>{target}</code></p>"
+            f"<h2>INVITATION STATUS</h2><p><b>{member_label(target)}</b></p>"
             f"<p>Invitation: <b>{escape(invite_state.upper())}</b></p>"
             f"<p>Notification: <b>{escape(notify_state.upper())}</b></p>"
             f"<footer>Action result: {escape(result.upper())}</footer>",
