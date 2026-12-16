@@ -468,6 +468,52 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expire_pending_applications(context, days=30), 1)
         self.assertEqual(get_status(user_id), "expired")
 
+    async def test_expiration_claims_state_before_deleting_review_evidence(self):
+        user_id = 700007
+        set_user(user_id, "pending", [99001])
+        db.execute(
+            "UPDATE users SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?",
+            (user_id,),
+        )
+        db.commit()
+        context = SimpleNamespace(bot=SimpleNamespace())
+
+        async def verify_claimed_before_delete(_context, target):
+            self.assertEqual(target, user_id)
+            self.assertEqual(get_status(target), "expired")
+
+        with patch("bot.delete_review_messages", side_effect=verify_claimed_before_delete) as deletion:
+            self.assertEqual(await expire_pending_applications(context, days=30), 1)
+        deletion.assert_awaited_once_with(context, user_id)
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+    async def test_expiration_losing_race_to_approval_preserves_review_evidence(self):
+        user_id = 700008
+        set_user(user_id, "pending", [99002, 99003])
+        db.execute(
+            "UPDATE users SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?",
+            (user_id,),
+        )
+        db.commit()
+        context = SimpleNamespace(bot=SimpleNamespace())
+        real_transition = transition_user
+
+        def approval_wins(target, expected, new_status, review_ids=None):
+            if target == user_id and expected == "pending" and new_status == "expired":
+                self.assertTrue(real_transition(target, "pending", "approved"))
+            return real_transition(target, expected, new_status, review_ids)
+
+        with patch("bot.transition_user", side_effect=approval_wins), \\
+             patch("bot.delete_review_messages", AsyncMock()) as deletion:
+            self.assertEqual(await expire_pending_applications(context, days=30), 0)
+        self.assertEqual(get_status(user_id), "approved")
+        deletion.assert_not_awaited()
+        row = db.execute("SELECT review_message_ids FROM users WHERE user_id=?", (user_id,)).fetchone()
+        self.assertEqual(json.loads(row["review_message_ids"]), [99002, 99003])
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
 
 
 class ButtonEndToEndTests(unittest.IsolatedAsyncioTestCase):
