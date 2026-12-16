@@ -98,7 +98,8 @@ class PersistentWorkflowTests(unittest.TestCase):
             "SELECT actor_id,target_id,event FROM audit_events WHERE target_id=? ORDER BY id DESC LIMIT 1",
             (700005,),
         ).fetchone()
-        self.assertEqual(tuple(row), (10001, 700005, "trusted_authorized"))
+        values = (row["actor_id"], row["target_id"], row["event"]) if isinstance(row, dict) else tuple(row)
+        self.assertEqual(values, (10001, 700005, "trusted_authorized"))
 
 
 
