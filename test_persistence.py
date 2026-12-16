@@ -840,8 +840,7 @@ class InvitationRevocationRaceTests(unittest.IsolatedAsyncioTestCase):
             set_user(target, "revoked", [])
             return "https://t.me/+race-test"
 
-        with patch("bot.invitation_for", side_effect=create_link_then_revoke), \\
-             patch("bot.send_ui_message", AsyncMock()) as delivery:
+        with patch("bot.invitation_for", side_effect=create_link_then_revoke) as invitation, patch("bot.send_ui_message", AsyncMock()) as delivery:
             result = await send_invitation(context, user_id)
         self.assertEqual(result, "revoked")
         delivery.assert_not_awaited()
