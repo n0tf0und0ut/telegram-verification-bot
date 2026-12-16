@@ -814,6 +814,43 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
 
+class InvitationRevocationRaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_link_created_during_revocation_is_revoked_not_delivered(self):
+        user_id = 799993004
+        set_user(user_id, "approved", [])
+
+        class FakeBot:
+            def __init__(self):
+                self.revoked = []
+
+            async def revoke_chat_invite_link(self, chat_id, invite_link):
+                self.revoked.append((chat_id, invite_link))
+
+        fake = FakeBot()
+        context = SimpleNamespace(bot=fake)
+
+        async def create_link_then_revoke(_context, target):
+            self.assertEqual(target, user_id)
+            db.execute(
+                "INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status) "
+                "VALUES(?,?,?,?,?)",
+                (target, "https://t.me/+race-test", "2099-01-01T00:00:00+00:00", now(), "pending"),
+            )
+            db.commit()
+            set_user(target, "revoked", [])
+            return "https://t.me/+race-test"
+
+        with patch("bot.invitation_for", side_effect=create_link_then_revoke), \\
+             patch("bot.send_ui_message", AsyncMock()) as delivery:
+            result = await send_invitation(context, user_id)
+        self.assertEqual(result, "revoked")
+        delivery.assert_not_awaited()
+        self.assertEqual(fake.revoked, [(CHANNEL_ID, "https://t.me/+race-test")])
+        self.assertIsNone(db.execute("SELECT user_id FROM invite_links WHERE user_id=?", (user_id,)).fetchone())
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+
 class RevocationSafetyTests(unittest.IsolatedAsyncioTestCase):
     async def test_revocation_claims_denial_before_external_cleanup(self):
         user_id = 799993001
