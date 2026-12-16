@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import TelegramError
 
 # Isolate the bot's module-level SQLite connection from any real deployment data.
@@ -35,8 +36,8 @@ def secondary_execute(connection, sql, params=()):
 class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
     def test_consent_screen_has_clear_hierarchy_and_minimal_disclosure(self):
         text = consent_text()
-        self.assertIn("<b>AGE VERIFICATION</b>", text)
-        self.assertIn("<code>18+</code>", text)
+        self.assertIn("<h2>AGE VERIFICATION</h2>", text)
+        self.assertIn("<b>18+</b>", text)
         self.assertIn("date of birth", text)
         self.assertIn("driver's license", text)
         self.assertIn("selfie", text)
