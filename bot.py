@@ -57,13 +57,6 @@ def rich_reply_markup(markup):
             item = {"text": button.text}
             if button.callback_data is not None:
                 item["callback_data"] = button.callback_data
-                if button.callback_data == "admin:approve" or button.callback_data.startswith("admin:approve:"):
-                    item["style"] = "success"
-                elif (button.callback_data.startswith("admin:reject:")
-                      or button.callback_data in {"user:cancel", "user:delete", "admin:revoke"}):
-                    item["style"] = "danger"
-                elif button.callback_data in {"user:consent", "user:start", "user:resume"}:
-                    item["style"] = "primary"
             elif button.url is not None:
                 item["url"] = button.url
             converted.append(item)
@@ -342,28 +335,28 @@ def main_menu(uid):
     buttons = []
     if status in ("new", "expired"):
         buttons.append([InlineKeyboardButton(
-            "Continue" if stage else "Start verification",
+            "Resume request" if stage else "Request access",
             callback_data="user:resume" if stage else "user:start")])
-    buttons.append([InlineKeyboardButton("Check status", callback_data="user:status")])
+    buttons.append([InlineKeyboardButton("Request status", callback_data="user:status")])
     if status in ("new", "pending"):
-        buttons.append([InlineKeyboardButton("Delete application", callback_data="user:delete")])
+        buttons.append([InlineKeyboardButton("Withdraw request", callback_data="user:delete")])
     return InlineKeyboardMarkup(buttons)
 
 
 def admin_menu():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("Review queue", callback_data="admin:pending:0"),
-         InlineKeyboardButton("Approved accounts", callback_data="admin:approved:0")],
-        [InlineKeyboardButton("Authorize account", callback_data="admin:allow"),
-         InlineKeyboardButton("Revoke access", callback_data="admin:revoke")],
-        [InlineKeyboardButton("Activity log", callback_data="admin:audit"),
+        [InlineKeyboardButton("Review requests", callback_data="admin:pending:0"),
+         InlineKeyboardButton("Cleared accounts", callback_data="admin:approved:0")],
+        [InlineKeyboardButton("Clear account", callback_data="admin:allow"),
+         InlineKeyboardButton("Remove clearance", callback_data="admin:revoke")],
+        [InlineKeyboardButton("Desk log", callback_data="admin:audit"),
          InlineKeyboardButton("Statistics", callback_data="admin:stats")],
-        [InlineKeyboardButton("Retry privacy cleanup", callback_data="admin:cleanup")],
+        [InlineKeyboardButton("Retry data cleanup", callback_data="admin:cleanup")],
     ])
 
 
 def cancel_button():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="user:cancel")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="user:cancel")]])
 
 
 async def edit_prompt(context, uid, payload, text, reply_markup=None):
@@ -384,17 +377,19 @@ async def edit_prompt(context, uid, payload, text, reply_markup=None):
 
 def consent_text():
     return (
-        "<h2>AGE VERIFICATION</h2>"
-        "<p><b>18+</b> · PRIVATE COMMUNITY</p>"
-        "<p>Access is limited to adults aged 18 or over.</p>"
+        "<h1>THE BUS STOP</h1>"
+        "<p><b>ACCESS DESK</b> · PRIVATE COMMUNITY · 18+</p>"
         "<hr/>"
-        "<h3>Have ready</h3>"
-        "<ul><li>Your date of birth</li>"
-        "<li>The front of your driver's license</li>"
+        "<h2>Your stop starts here.</h2>"
+        "<p>Entry is limited to adults aged 18 and over.</p>"
+        "<h3>Before boarding</h3>"
+        "<p>Have these ready:</p>"
+        "<ul><li>Date of birth</li>"
+        "<li>Front of your driver's license</li>"
         "<li>A selfie showing your face</li></ul>"
-        "<blockquote>Your submission goes directly to the administrator for manual review. "
+        "<blockquote>Your details and images go directly to the administrator for manual review. "
         "Telegram bot chats are not end-to-end encrypted.</blockquote>"
-        "<footer>Continue only if you consent to submitting these materials.</footer>"
+        "<footer>Continue only if you agree to submit these materials.</footer>"
     )
 
 
@@ -406,7 +401,7 @@ def consent_markup():
 
 
 def admin_back():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("Back to dashboard", callback_data="admin:home")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Back to desk", callback_data="admin:home")]])
 
 
 async def send_home(message, uid, edit=False):
@@ -414,21 +409,21 @@ async def send_home(message, uid, edit=False):
         counts = {r["status"]: r["n"] for r in db.execute(
             "SELECT status,COUNT(*) n FROM users GROUP BY status").fetchall()}
         text = (
-            "<h2>THE BUS STOP</h2><p><b>CONTROL</b> · ACCESS MANAGEMENT</p>"
+            "<h1>THE BUS STOP</h1><p><b>THE DESK</b> · ADMINISTRATION</p>"
             "<hr/>"
-            f"<p><b>{counts.get('pending', 0)}</b> awaiting review</p>"
-            f"<p><b>{counts.get('approved', 0)}</b> approved accounts</p>"
-            "<footer>Select a workspace action.</footer>"
+            f"<p><b>{counts.get('pending', 0)}</b> requests at the desk</p>"
+            f"<p><b>{counts.get('approved', 0)}</b> cleared accounts</p>"
+            "<footer>Select a desk action.</footer>"
         )
     else:
         text = (
             "<h1>THE BUS STOP</h1>"
-            "<p><b>PRIVATE COMMUNITY</b> · 18+</p>"
+            "<p><b>ACCESS DESK</b> · PRIVATE COMMUNITY · 18+</p>"
             "<hr/>"
-            "<h3>Entry by approval</h3>"
-            "<p>Complete age verification privately in this chat. "
-            "An administrator reviews every application.</p>"
-            "<footer>Start with the button below.</footer>"
+            "<h2>Next stop: The Bus Stop.</h2>"
+            "<p>Request entry here. Complete the age check privately in this chat; "
+            "the administrator reviews every request.</p>"
+            "<footer>Use the button below to get in line.</footer>"
         )
     if edit:
         target = message.message if hasattr(message, "message") else message
@@ -448,24 +443,24 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status = get_status(uid)
     if status == "pending":
         await send_ui_message(update.effective_chat.id, 
-            "<h2>APPLICATION IN REVIEW</h2><p>Your submission is with the administrator.</p>",
+            "<h2>AT THE DESK</h2><p>Your request is in the administrator’s review queue. We’ll message you when there is an update.</p>",
             reply_markup=main_menu(uid))
     elif status == "approved":
         invite = db.execute("SELECT delivery_status FROM invite_links WHERE user_id=?", (uid,)).fetchone()
         delivery = invite["delivery_status"] if invite else "pending"
         message = (
-            "<h2>ACCESS APPROVED</h2><p>Your private invitation has been sent.</p>"
+            "<h2>CLEARED FOR BOARDING</h2><p>Your private entry invitation has been sent.</p>"
             if delivery == "sent" else
-            "<h2>ACCESS APPROVED</h2><p>The administrator will share your invitation.</p>"
+            "<h2>CLEARED FOR BOARDING</h2><p>The administrator will share your private entry invitation.</p>"
             if delivery == "manual" else
-            "<h2>ACCESS APPROVED</h2><p>Invitation delivery is being resolved.</p>"
+            "<h2>CLEARED FOR BOARDING</h2><p>Your invitation is being prepared. Check back shortly.</p>"
         )
         await send_ui_message(update.effective_chat.id, message, reply_markup=main_menu(uid))
     elif status in ("rejected", "revoked", "expired"):
         message = {
-            "rejected": "<h2>APPLICATION NOT APPROVED</h2><p>You may contact the administrator if you believe this is an error.</p>",
-            "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
-            "expired": "<h2>APPLICATION EXPIRED</h2><p>You can submit a new application.</p>"
+            "rejected": "<h2>REQUEST NOT CLEARED</h2><p>Contact the administrator if you believe this decision is an error.</p>",
+            "revoked": "<h2>CLEARANCE WITHDRAWN</h2><p>This account is no longer authorized to enter.</p>",
+            "expired": "<h2>REQUEST EXPIRED</h2><p>You can start a new request from the access desk.</p>"
         }[status]
         await send_ui_message(update.effective_chat.id, message, reply_markup=main_menu(uid))
     else:
@@ -702,11 +697,11 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if stage == "consent":
             await edit_query(q, consent_text(), reply_markup=consent_markup())
         elif stage == "dob":
-            await edit_query(q, "<h2>01 / 03</h2><h3>DATE OF BIRTH</h3><p>Enter your date of birth as <code>YYYY-MM-DD</code>.</p>", reply_markup=cancel_button())
+            await edit_query(q, "<h2>ROUTE 01 / 03</h2><h3>DATE OF BIRTH</h3><p>Enter your date of birth as <code>YYYY-MM-DD</code>.</p>", reply_markup=cancel_button())
         elif stage == "license":
-            await edit_query(q, "<h2>02 / 03</h2><h3>DRIVER'S LICENSE</h3><p>Send a clear image of the <b>front</b> of your license.</p>", reply_markup=cancel_button())
+            await edit_query(q, "<h2>ROUTE 02 / 03</h2><h3>DRIVER'S LICENSE</h3><p>Send a clear image of the <b>front</b> of your license.</p>", reply_markup=cancel_button())
         elif stage == "selfie":
-            await edit_query(q, "<h2>03 / 03</h2><h3>SELFIE</h3><p>Send a clear, recent selfie with your face fully visible.</p>", reply_markup=cancel_button())
+            await edit_query(q, "<h2>ROUTE 03 / 03</h2><h3>SELFIE</h3><p>Send a clear, recent selfie with your face fully visible.</p>", reply_markup=cancel_button())
         else:
             await edit_query(q, "<h2>NO ACTIVE SESSION</h2><p>Start a new verification from the main screen.</p>", reply_markup=main_menu(uid))
     elif action == "consent":
@@ -734,7 +729,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
             "expired": "<h3>EXPIRED</h3><p>You can submit a new application.</p>",
         }
-        await edit_query(q, "<h2>APPLICATION STATUS</h2><hr/>" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
+        await edit_query(q, "<h2>YOUR PLACE IN LINE</h2><hr/>" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
     elif action == "delete":
         row = get_user(uid)
         if row and row["status"] in ("approved", "rejected", "revoked"):
@@ -897,9 +892,9 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         audit(uid, uid, "application_submitted")
         await edit_prompt(
             context, uid, payload,
-            "<h2>APPLICATION RECEIVED</h2>"
-            "<p>Your materials are with the administrator.</p>"
-            "<footer>You will receive a message when a decision is made.</footer>",
+            "<h2>REQUEST RECEIVED</h2>"
+            "<p>Your details are at the desk for review.</p>"
+            "<footer>We’ll message you when a decision is made.</footer>",
             main_menu(uid))
     except TelegramError:
         log.exception("Could not submit review for applicant %s", uid)
