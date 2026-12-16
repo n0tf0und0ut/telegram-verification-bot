@@ -20,7 +20,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router, transition_user, process_upload, withdraw_application, revoke_account)
+from bot import (MAX_DELETION_ATTEMPTS, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router, transition_user, process_upload, withdraw_application, revoke_account)
 
 
 def open_secondary_connection():
@@ -815,6 +815,76 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_status(uid), "approved")
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
+
+class DeletionRetryPolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_uses_backoff_and_stops_after_bounded_attempts(self):
+        chat_id, message_id = 10001, 99201
+        enqueue_deletion(chat_id, message_id, "retry-policy-test")
+        row = db.execute(
+            "SELECT id FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone()
+
+        class FailingBot:
+            def __init__(self):
+                self.calls = 0
+
+            async def delete_message(self, **kwargs):
+                self.calls += 1
+                raise TelegramError("simulated temporary failure")
+
+        fake = FailingBot()
+        await retry_deletions(SimpleNamespace(bot=fake))
+        task = db.execute(
+            "SELECT attempts,next_attempt_at FROM deletion_tasks WHERE id=?",
+            (row["id"],),
+        ).fetchone()
+        self.assertEqual(task["attempts"], 1)
+        self.assertGreater(task["next_attempt_at"], now())
+
+        db.execute(
+            "UPDATE deletion_tasks SET attempts=?,next_attempt_at='' WHERE id=?",
+            (MAX_DELETION_ATTEMPTS, row["id"]),
+        )
+        db.commit()
+        await retry_deletions(SimpleNamespace(bot=fake))
+        self.assertEqual(fake.calls, 1)
+        db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+        db.commit()
+
+    async def test_admin_cleanup_explicitly_requeues_exhausted_tasks(self):
+        chat_id, message_id = 10001, 99202
+        enqueue_deletion(chat_id, message_id, "manual-retry-test")
+        db.execute(
+            "UPDATE deletion_tasks SET attempts=?,next_attempt_at='2999-01-01T00:00:00+00:00' "
+            "WHERE chat_id=? AND message_id=?",
+            (MAX_DELETION_ATTEMPTS, chat_id, message_id),
+        )
+        db.commit()
+        query = SimpleNamespace(
+            data="admin:cleanup",
+            from_user=SimpleNamespace(id=10001),
+            message=SimpleNamespace(
+                message_id=99203,
+                chat=SimpleNamespace(id=10001),
+            ),
+            answer=AsyncMock(),
+        )
+        with patch("bot.retry_deletions", AsyncMock()) as retry, patch("bot.edit_query", AsyncMock()):
+            await callback_router(
+                SimpleNamespace(callback_query=query),
+                SimpleNamespace(bot=SimpleNamespace()),
+            )
+        row = db.execute(
+            "SELECT attempts,next_attempt_at FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone()
+        self.assertEqual(row["attempts"], 0)
+        self.assertGreater(row["next_attempt_at"], "2000-01-01T00:00:00+00:00")
+        retry.assert_awaited_once()
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        db.commit()
+
 
 class SecretRedactionTests(unittest.IsolatedAsyncioTestCase):
     def request_error(self, method, url):
