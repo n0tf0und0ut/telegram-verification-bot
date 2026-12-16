@@ -588,10 +588,9 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
             "admin:cleanup", "admin:audit", "admin:stats",
         ]
         from contextlib import ExitStack
-        for index, data in enumerate(actions):
-            uid = target + index
+        for data in actions:
             needs_pending = any(token in data for token in (":applicant:", ":approve:", ":reject:"))
-            set_user(uid, "pending" if needs_pending else "approved")
+            set_user(target, "pending" if needs_pending else "approved")
             query = self.query(data, admin_id, admin_id)
             context = SimpleNamespace(bot=SimpleNamespace())
             with self.subTest(callback=data), ExitStack() as stack:
@@ -604,9 +603,8 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
                 await callback_router(SimpleNamespace(callback_query=query), context)
             self.assertEqual(query.answer.await_count, 1)
             db.execute("DELETE FROM sessions WHERE user_id=?", (admin_id,))
-            db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-            db.execute("DELETE FROM invite_links WHERE user_id=?", (uid,))
-            db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM invite_links WHERE user_id=?", (target,))
+            db.execute("DELETE FROM users WHERE user_id=?", (target,))
         db.commit()
 
     async def test_non_admin_cannot_execute_admin_callbacks(self):
