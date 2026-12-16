@@ -484,7 +484,7 @@ class PostgresMigrationTests(unittest.TestCase):
             )
             source.execute(
                 "INSERT INTO audit_events VALUES(?,?,?,?,?,?)",
-                (17, 10001, user_id, "approved", None, "2026-12-01T00:00:00+00:00"),
+                (799991234, 10001, user_id, "approved", None, "2026-12-01T00:00:00+00:00"),
             )
             source.execute(
                 "INSERT INTO invite_links VALUES(?,?,?,?,?)",
