@@ -1245,17 +1245,17 @@ class InvitationIdempotencyTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual((first, second), ("sent", "already_sent"))
             self.assertEqual(fake.created, 1)
-            self.assertEqual(api.await_count, 1)
+            self.assertEqual(api.await_count, 2)  # persistent message + push notification
 
             resent = await send_invitation(context, user_id, force=True)
             self.assertEqual(resent, "sent")
             self.assertEqual(fake.created, 1)
-            self.assertEqual(api.await_count, 2)
+            self.assertEqual(api.await_count, 4)  # edit persistent message + explicit alert retry
 
         row = db.execute(
-            "SELECT delivery_status FROM invite_links WHERE user_id=?", (user_id,)
+            "SELECT delivery_status,notification_status FROM invite_links WHERE user_id=?", (user_id,)
         ).fetchone()
-        self.assertEqual(row["delivery_status"], "sent")
+        self.assertEqual((row["delivery_status"], row["notification_status"]), ("sent", "sent"))
         db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.commit()
