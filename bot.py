@@ -141,12 +141,25 @@ def admin_menu():
          InlineKeyboardButton("Revoke access", callback_data="admin:revoke")],
         [InlineKeyboardButton("Approved users", callback_data="admin:approved:0"),
          InlineKeyboardButton("Statistics", callback_data="admin:stats")],
-        [InlineKeyboardButton("Verification channel invite", callback_data="admin:verifyinvite")],
     ])
 
 
 def cancel_button():
     return InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="user:cancel")]])
+
+
+def consent_text():
+    return (
+        "AGE VERIFICATION · 18+\n\n"
+        "To request access, you must be at least 18.\n\n"
+        "You will submit your date of birth, a photo of the FRONT of your driver's license, "
+        "and a selfie showing your face.\n\n"
+        "Your materials go directly to the administrator for manual review. "
+        "The bot does not authenticate documents or perform liveness checks. "
+        "Telegram bot chats are not end-to-end encrypted. "
+        "The administrator may view or save submitted materials.\n\n"
+        "Continue only if you consent."
+    )
 
 
 def consent_markup():
@@ -161,11 +174,24 @@ def admin_back():
 
 
 async def send_home(message, uid, edit=False):
-    text = "THE BUS STOP · ADMIN" if is_admin(uid) else "THE BUS STOP · AGE VERIFICATION"
-    if edit:
-        await message.edit_message_text(text + "\n\nChoose an option.", reply_markup=main_menu(uid))
+    if is_admin(uid):
+        text = "THE BUS STOP\nADMIN DASHBOARD\n\nChoose an option."
     else:
-        await message.reply_text(text + "\n\nChoose an option.", reply_markup=main_menu(uid))
+        text = (
+            "🚏 THE BUS STOP\n\n"
+            "Welcome to The Bus Stop.\n"
+            "Access is restricted to adults aged 18 and over.\n\n"
+            "BEFORE YOU BEGIN, HAVE READY:\n"
+            "• Your date of birth\n"
+            "• The front of your driver's license\n"
+            "• A selfie\n\n"
+            "Complete the process privately through this bot. "
+            "Do not post identification or personal information in the channel."
+        )
+    if edit:
+        await message.edit_message_text(text, reply_markup=main_menu(uid))
+    else:
+        await message.reply_text(text, reply_markup=main_menu(uid))
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -186,7 +212,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Your application was not approved." if status == "rejected" else "Your access authorization has been revoked.",
             reply_markup=main_menu(uid))
     else:
-        await send_home(update.effective_message, uid)
+        if context.args and context.args[0] == "verify":
+            clear_session(uid)
+            save_session(uid, "consent")
+            await update.message.reply_text(consent_text(), reply_markup=consent_markup())
+        else:
+            await send_home(update.effective_message, uid)
 
 
 async def delete_review_messages(context, uid):
@@ -220,13 +251,7 @@ async def begin_verification(q, uid):
         return
     clear_session(uid)
     save_session(uid, "consent")
-    await q.edit_message_text(
-        "AGE VERIFICATION · 18+\n\nTo request access, you must be at least 18.\n\n"
-        "You will submit your date of birth, a photo of the FRONT of your driver's license, "
-        "and a selfie showing your face.\n\nYour materials go directly to the administrator for manual review. "
-        "The bot does not authenticate documents or perform liveness checks. Telegram bot chats are not end-to-end encrypted. "
-        "The administrator may view or save submitted materials.\n\nContinue only if you consent.",
-        reply_markup=consent_markup())
+    await q.edit_message_text(consent_text(), reply_markup=consent_markup())
 
 
 async def show_pending(q, page=0):
@@ -307,23 +332,6 @@ async def admin_callback(q, context, action, parts):
             ("Enter the numeric Telegram user ID to authorize as a trusted exception." if action == "allow"
              else "Enter the numeric Telegram user ID whose access should be revoked."),
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
-    elif action == "verifyinvite":
-        channel_id = get_setting("verification_channel_id")
-        if not channel_id:
-            await q.edit_message_text(
-                "The verification channel is not connected yet. Add this bot as an administrator to the private verification channel. I will detect it and publish the onboarding post automatically.",
-                reply_markup=admin_back())
-            return
-        invite = get_setting("verification_channel_invite")
-        if not invite:
-            created = await context.bot.create_chat_invite_link(
-                chat_id=int(channel_id), name="The Bus Stop verification lobby")
-            invite = created.invite_link
-            set_setting("verification_channel_invite", invite)
-        await q.edit_message_text(
-            "PRIVATE VERIFICATION CHANNEL INVITE\n\n" + invite +
-            "\n\nShare this link only with people you want to enter the private verification lobby.",
-            reply_markup=admin_back())
     elif action == "approved":
         rows = db.execute("SELECT user_id,source FROM users WHERE status='approved' ORDER BY updated_at DESC LIMIT 30").fetchall()
         body = "\n".join(f"• {r['user_id']} · {r['source']}" for r in rows) or "No approved accounts."
@@ -353,16 +361,16 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stage, _ = get_session(uid)
         if stage == "consent":
             await q.edit_message_text(
-                "AGE VERIFICATION · 18+\\n\\nYou will submit your date of birth, the front of your driver's license, "
+                "AGE VERIFICATION · 18+\n\nYou will submit your date of birth, the front of your driver's license, "
                 "and a selfie. Your materials go directly to the administrator for manual review. "
                 "Telegram bot chats are not end-to-end encrypted. Continue only if you consent.",
                 reply_markup=consent_markup())
         elif stage == "dob":
-            await q.edit_message_text("STEP 1 OF 3 · DATE OF BIRTH\\n\\nEnter your date of birth as YYYY-MM-DD.", reply_markup=cancel_button())
+            await q.edit_message_text("STEP 1 OF 3 · DATE OF BIRTH\n\nEnter your date of birth as YYYY-MM-DD.", reply_markup=cancel_button())
         elif stage == "license":
-            await q.edit_message_text("STEP 2 OF 3 · DRIVER'S LICENSE\\n\\nSend a clear photo of the FRONT of your driver's license.", reply_markup=cancel_button())
+            await q.edit_message_text("STEP 2 OF 3 · DRIVER'S LICENSE\n\nSend a clear photo of the FRONT of your driver's license.", reply_markup=cancel_button())
         elif stage == "selfie":
-            await q.edit_message_text("STEP 3 OF 3 · SELFIE\\n\\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
+            await q.edit_message_text("STEP 3 OF 3 · SELFIE\n\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
         else:
             await q.edit_message_text("No verification session is in progress.", reply_markup=main_menu(uid))
     elif action == "consent":
@@ -523,40 +531,47 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def publish_verification_lobby(context, channel_id):
-    """Create or refresh the private lobby's pinned onboarding post."""
+    """Create or refresh the single-purpose, button-led verification entry post."""
     set_setting("verification_channel_id", channel_id)
-    community_link = get_setting("community_entry_link")
-    if not community_link:
-        community_link = (await make_request_link(context, expires_hours=None)).invite_link
-        set_setting("community_entry_link", community_link)
     me = await context.bot.get_me()
     body = (
-        "THE BUS STOP · PRIVATE VERIFICATION\n\n"
-        "NEW HERE?\n"
-        "Tap Start verification to complete the 18+ review privately with the bot.\n"
-        f"https://t.me/{me.username}?start=verify\n\n"
-        "ALREADY APPROVED OR TRUSTED BY AN ADMINISTRATOR?\n"
-        "Request entry to the private community here. Every request is checked against the approved Telegram account list; forwarding this link does not authorize another account.\n"
-        + community_link + "\n\n"
-        "Do not post your date of birth, identification, or selfie in this channel."
+        "🚏 THE BUS STOP\n\n"
+        "PRIVATE COMMUNITY · 18+\n\n"
+        "Welcome to The Bus Stop.\n"
+        "Access is restricted to adults aged 18 and over.\n\n"
+        "BEFORE YOU BEGIN, HAVE READY:\n"
+        "• Your date of birth\n"
+        "• The front of your driver's license\n"
+        "• A selfie\n\n"
+        "Complete the process privately through our verification bot.\n\n"
+        "Do not post identification or personal information in this channel."
     )
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            "START VERIFICATION",
+            url=f"https://t.me/{me.username}?start=verify",
+        )
+    ]])
     post_id = get_setting("verification_post_id")
     if post_id:
         try:
             try:
                 await context.bot.edit_message_text(
                     chat_id=channel_id, message_id=int(post_id), text=body,
-                    disable_web_page_preview=True)
+                    reply_markup=keyboard, disable_web_page_preview=True)
             except BadRequest as exc:
                 if "message is not modified" not in str(exc).lower():
                     raise
-            await context.bot.pin_chat_message(chat_id=channel_id, message_id=int(post_id), disable_notification=True)
+            await context.bot.pin_chat_message(
+                chat_id=channel_id, message_id=int(post_id), disable_notification=True)
             return
         except TelegramError:
             log.info("Stored verification post unavailable; publishing a replacement.")
-    message = await context.bot.send_message(channel_id, body, disable_web_page_preview=True)
+    message = await context.bot.send_message(
+        channel_id, body, reply_markup=keyboard, disable_web_page_preview=True)
     set_setting("verification_post_id", message.message_id)
-    await context.bot.pin_chat_message(chat_id=channel_id, message_id=message.message_id, disable_notification=True)
+    await context.bot.pin_chat_message(
+        chat_id=channel_id, message_id=message.message_id, disable_notification=True)
 
 
 async def handle_bot_membership(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -569,15 +584,10 @@ async def handle_bot_membership(update: Update, context: ContextTypes.DEFAULT_TY
         return
     try:
         await publish_verification_lobby(context, change.chat.id)
-        invite = get_setting("verification_channel_invite")
-        if not invite:
-            created = await context.bot.create_chat_invite_link(
-                chat_id=change.chat.id, name="The Bus Stop verification lobby")
-            set_setting("verification_channel_invite", created.invite_link)
         await context.bot.send_message(
             ADMIN_ID,
             "VERIFICATION CHANNEL CONNECTED\n\nI published and pinned the onboarding post automatically. "
-            "Use the dashboard's Verification channel invite button when you need to share access to the private lobby.")
+            "Share the private verification-channel invitation yourself with intended applicants.")
     except TelegramError:
         log.exception("Could not configure verification channel %s", change.chat.id)
         await context.bot.send_message(

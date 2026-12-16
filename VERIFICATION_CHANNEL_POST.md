@@ -1,14 +1,17 @@
-🚏 THE BUS STOP — ACCESS
+🚏 THE BUS STOP
 
-This is the private verification lobby.
+PRIVATE COMMUNITY · 18+
 
-NEW HERE?
-Open the verification bot and tap Start verification:
-https://t.me/YOUR_BOT_USERNAME
+Welcome to The Bus Stop.
+Access is restricted to adults aged 18 and over.
 
-Complete the process privately in the bot. Do not post your date of birth, identification, or selfie in this channel.
+BEFORE YOU BEGIN, HAVE READY:
+• Your date of birth
+• The front of your driver's license
+• A selfie
 
-Already approved?
-Use the invitation delivered to your Telegram account after approval. Join requests are checked against the approved Telegram account. Forwarded invitations do not authorize other accounts.
+Complete the process privately through our verification bot.
 
-The Bus Stop community is private. Access requires administrator approval.
+Do not post identification or personal information in this channel.
+
+[Inline button: START VERIFICATION → https://t.me/YOUR_BOT_USERNAME?start=verify]

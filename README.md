@@ -17,9 +17,9 @@ The applicant's DOB and uploaded Telegram file IDs are temporarily stored in the
 
 ## Private verification channel automation
 
-When the configured administrator adds the bot as an administrator to the separate private verification channel, Telegram notifies the bot. It automatically creates or refreshes the onboarding post, pins it, and places a reusable community join-request link in that post. The link is account-checked: only users already marked approved can enter. This gives trusted exceptions a route that does not require them to start or message the bot. The administrator dashboard also exposes a button to generate/retrieve the private verification-channel invite link.
+When the configured administrator adds the bot as an administrator to the separate private verification channel, Telegram notifies the bot. It automatically publishes or refreshes one pinned onboarding post with a single **START VERIFICATION** button. That button opens the bot's private welcome screen. The post contains no approved-user route; people are invited to the verification channel personally by the administrator.
 
-The bot must have permission in the verification channel to post messages, pin messages, and create invite links. It detects the channel automatically from the membership update; no channel ID needs to be copied into environment variables. Applicants can also start verification directly from the bot's deep link.
+The bot needs permission in the verification channel to post messages and pin messages. It detects the channel automatically from Telegram's membership update; no channel ID needs to be copied into environment variables. The bot does not need invite-link creation permission in this channel.
 
 ## Administrator experience
 
@@ -58,7 +58,7 @@ In the private community, the bot needs administrator permissions to:
 - Approve join requests.
 - Ban users (required for removal on revocation).
 
-In the private verification channel, the bot also needs administrator permissions to post messages, pin messages, and create invite links. Keep both channels private. Polling requests all Telegram update types, including join requests.
+In the private verification channel, the bot needs permission to post messages and pin messages. It does not need invite-link creation permission there. Keep both channels private. Polling requests all Telegram update types, including join requests.
 
 ## Environment
 
