@@ -237,6 +237,7 @@ async def admin_callback(q, context, action, parts):
         return
     await q.answer()
     if action == "home":
+        clear_session(uid)
         await send_home(q, uid, edit=True)
     elif action == "pending":
         await show_pending(q, int(parts[2]))
@@ -263,10 +264,12 @@ async def admin_callback(q, context, action, parts):
             return
         status = "approved" if action == "approve" else "rejected"
         keep = bool(row["keep_review"])
+        set_user(applicant, status, [] if not keep else None)
+        await context.bot.send_message(
+            ADMIN_ID, f"Applicant {applicant}: {status.upper()}.",
+            reply_markup=admin_back())
         if not keep:
             await delete_review_messages(context, applicant)
-        set_user(applicant, status, [] if not keep else None)
-        await q.edit_message_text(f"Applicant {applicant}: {status.upper()}.", reply_markup=admin_back())
         try:
             if status == "approved":
                 link = await make_request_link(context)
