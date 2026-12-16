@@ -213,11 +213,28 @@ async def send_review_album(chat_id, assets, caption, caption_entities, reply_ma
         messages = await telegram_api("sendMediaGroup", {"chat_id": chat_id, "media": media})
     if not messages or len(messages) != len(assets):
         raise TelegramError("Telegram returned an incomplete review album.")
-    await telegram_api("editMessageReplyMarkup", {
-        "chat_id": chat_id, "message_id": messages[0]["message_id"],
-        "reply_markup": rich_reply_markup(reply_markup),
-    })
-    return [message["message_id"] for message in messages]
+    message_ids = [message["message_id"] for message in messages]
+    try:
+        await telegram_api("editMessageReplyMarkup", {
+            "chat_id": chat_id, "message_id": messages[0]["message_id"],
+            "reply_markup": rich_reply_markup(reply_markup),
+        })
+    except TelegramError:
+        # Album delivery is already successful. Preserve the review record and
+        # provide a separate control message rather than orphaning the images.
+        log.exception("Could not attach controls to review album in chat %s", chat_id)
+        try:
+            fallback = await send_ui_message(
+                chat_id,
+                "<h3>APPLICATION REVIEW</h3><p>Decision controls for the identity submission immediately above.</p>",
+                reply_markup,
+            )
+            message_ids.append(fallback["message_id"])
+        except TelegramError:
+            # The admin queue remains the recovery path; never discard the
+            # successfully delivered album merely because its keyboard failed.
+            log.exception("Could not send fallback review controls in chat %s", chat_id)
+    return message_ids
 
 
 async def close_api_client(app):
