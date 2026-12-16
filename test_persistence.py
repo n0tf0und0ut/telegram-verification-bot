@@ -18,7 +18,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router, transition_user, process_upload)
+from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router, transition_user, process_upload, withdraw_application)
 
 
 def open_secondary_connection():
@@ -582,6 +582,30 @@ class ApplicantUploadFlowTests(unittest.IsolatedAsyncioTestCase):
         album.assert_awaited_once()
         row = db.execute("SELECT review_message_ids FROM users WHERE user_id=?", (uid,)).fetchone()
         self.assertEqual(json.loads(row["review_message_ids"]), [7101, 7102])
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_concurrent_withdrawal_wins_over_late_submission_completion(self):
+        uid = 799992302
+        save_session(uid, "selfie", {
+            "dob": "01/01/2000",
+            "license_file": {"kind": "photo", "file_id": "license-file"},
+        })
+        context = SimpleNamespace(bot=SimpleNamespace())
+
+        async def send_album_then_withdraw(*args, **kwargs):
+            self.assertEqual(get_status(uid), "submitting")
+            self.assertEqual(await withdraw_application(context, uid), "withdrawn")
+            return [7301, 7302]
+
+        album = AsyncMock(side_effect=send_album_then_withdraw)
+        deletion = AsyncMock(return_value=True)
+        with patch("bot.delete_message_tracked", deletion), patch("bot.send_review_album", album), patch("bot.edit_prompt", AsyncMock()):
+            await process_upload(self.update(uid, 7303), context, {"kind": "photo", "file_id": "selfie-file"})
+        self.assertEqual(get_status(uid), "new")
+        self.assertEqual(get_session(uid), (None, {}))
+        self.assertEqual(deletion.await_count, 2)
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
         db.commit()
