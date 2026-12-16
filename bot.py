@@ -630,9 +630,9 @@ async def retry_community_removals(context, limit=50):
             except TelegramError as exc:
                 error = exc
 
-            if succeeded and action == "unban" and current_status == "unbanning":
+            if succeeded and action == "unban" and current_status in ("unbanning", "revoked"):
                 db.execute(
-                    "UPDATE users SET status='new',dob=NULL,updated_at=?,source='unbanned' WHERE user_id=? AND status='unbanning'",
+                    "UPDATE users SET status='new',dob=NULL,updated_at=?,source='unbanned' WHERE user_id=? AND status IN ('unbanning','revoked')",
                     (now(), uid),
                 )
                 db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
@@ -966,11 +966,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             message = "<h2>ACCESS APPROVED</h2><p>Your invitation is being prepared. Please check again shortly.</p>"
         await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
-    elif status in ("rejected", "revoked", "banned", "expired"):
+    elif status in ("rejected", "revoked", "banned", "unbanning", "expired"):
         message = {
             "rejected": "<h2>APPLICATION NOT APPROVED</h2><p>You may contact the administrator if you believe this is an error.</p>",
             "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
             "banned": "<h2>ACCOUNT BANNED</h2><p>This account is permanently blocked from joining.</p>",
+            "unbanning": "<h2>UNBAN PROCESSING</h2><p>Your Telegram ban is being removed. Try again shortly.</p>",
             "expired": "<h2>APPLICATION EXPIRED</h2><p>You can submit a new application.</p>"
         }[status]
         await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
@@ -1496,9 +1497,9 @@ async def admin_callback(q, context, action, parts):
             pending_target = int(payload.get("target_id", 0))
         except (IndexError, TypeError, ValueError):
             target = pending_target = 0
-        if stage != "admin_ban_confirm" or target <= 0 or target != pending_target:
+        if stage != "admin_ban_confirm" or target <= 0 or target != pending_target or target == ADMIN_ID:
             clear_session(uid)
-            await edit_query(q, "<h2>CONFIRMATION EXPIRED</h2><p>No account was banned. Start the action again if needed.</p>", reply_markup=admin_menu())
+            await edit_query(q, "<h2>INVALID BAN TARGET</h2><p>The owner account is protected and cannot be banned.</p>", reply_markup=admin_menu())
             return
         clear_session(uid)
         result = await ban_account(context, target, actor_id=uid)
