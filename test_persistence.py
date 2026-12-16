@@ -1,5 +1,6 @@
 import asyncio
 import json
+import httpx
 import os
 import sqlite3
 import tempfile
@@ -814,6 +815,60 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_status(uid), "approved")
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
+
+class SecretRedactionTests(unittest.IsolatedAsyncioTestCase):
+    def request_error(self, method, url):
+        request = httpx.Request(method, url)
+        response = httpx.Response(500, request=request)
+        return httpx.HTTPStatusError("simulated failure", request=request, response=response)
+
+    async def test_file_download_error_does_not_expose_bot_token(self):
+        class FailingClient:
+            async def get(self, url):
+                raise self_error
+
+        self_error = self.request_error(
+            "GET", "https://api.telegram.org/file/bot123456:TEST_TOKEN/file.jpg"
+        )
+        with patch("bot.API_CLIENT", FailingClient()), patch(
+            "bot.telegram_api", AsyncMock(return_value={"file_path": "file.jpg"})
+        ):
+            with self.assertRaises(TelegramError) as caught:
+                await send_review_album(
+                    10001,
+                    ({"kind": "photo", "file_id": "photo-id"}, {"kind": "document", "file_id": "doc-id"}),
+                    "REVIEW", [], None,
+                )
+        self.assertNotIn("123456:TEST_TOKEN", str(caught.exception))
+
+    async def test_media_upload_error_does_not_expose_bot_token(self):
+        class Download:
+            content = b"image-bytes"
+
+            def raise_for_status(self):
+                return None
+
+        class FailingClient:
+            async def get(self, url):
+                return Download()
+
+            async def post(self, url, **kwargs):
+                raise self_error
+
+        self_error = self.request_error(
+            "POST", "https://api.telegram.org/bot123456:TEST_TOKEN/sendMediaGroup"
+        )
+        with patch("bot.API_CLIENT", FailingClient()), patch(
+            "bot.telegram_api", AsyncMock(return_value={"file_path": "file.jpg"})
+        ):
+            with self.assertRaises(TelegramError) as caught:
+                await send_review_album(
+                    10001,
+                    ({"kind": "photo", "file_id": "photo-id"}, {"kind": "document", "file_id": "doc-id"}),
+                    "REVIEW", [], None,
+                )
+        self.assertNotIn("123456:TEST_TOKEN", str(caught.exception))
+
 
 class CallbackFailurePathTests(unittest.IsolatedAsyncioTestCase):
     def query(self, data, uid):
