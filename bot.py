@@ -285,6 +285,26 @@ def cancel_button():
     return InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="user:cancel")]])
 
 
+async def edit_prompt(context, uid, payload, text, reply_markup=None):
+    """Keep applicant progress in one editable bot message; recreate it if Telegram removed it."""
+    message_id = payload.get("prompt_message_id")
+    if message_id:
+        try:
+            await context.bot.edit_message_text(
+                chat_id=uid, message_id=message_id, text=text, reply_markup=reply_markup
+            )
+            return message_id
+        except BadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return message_id
+            log.info("Applicant prompt %s could not be edited; sending a replacement.", message_id)
+        except TelegramError:
+            log.exception("Could not edit applicant prompt %s", message_id)
+    message = await context.bot.send_message(chat_id=uid, text=text, reply_markup=reply_markup)
+    payload["prompt_message_id"] = message.message_id
+    return message.message_id
+
+
 def consent_text():
     return (
         "<b>AGE VERIFICATION</b>  <code>18+</code>\n"
