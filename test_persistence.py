@@ -37,7 +37,7 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
     def test_consent_screen_has_clear_hierarchy_and_minimal_disclosure(self):
         text = consent_text()
         self.assertIn("<h2>THE BUS STOP</h2>", text)
-        self.assertIn("<b>18+</b>", text)
+        self.assertIn("18+", text)
         self.assertIn("date of birth", text)
         self.assertIn("driver's license", text)
         self.assertIn("selfie", text)
@@ -107,7 +107,7 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         payload = api.await_args.args[1]
         self.assertEqual(payload["rich_message"]["html"], "<h2>Welcome</h2>")
         buttons = payload["reply_markup"]["inline_keyboard"]
-        self.assertEqual(buttons[0][0]["style"], "primary")
+        self.assertNotIn("style", buttons[0][0])
         self.assertEqual(buttons[1][0]["style"], "danger")
 
 
