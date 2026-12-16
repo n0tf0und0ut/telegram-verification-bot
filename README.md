@@ -66,6 +66,8 @@ The applicant flow advances through consent, year, month, day, license, and self
 
 The final upload uses a short-lived `submitting` reservation. The reservation prevents duplicate uploads from producing multiple review albums. The bot changes `submitting` to `pending` only if that reservation still exists. A concurrent withdrawal wins over a late upload completion; any late-created review messages are queued for deletion rather than restoring the application. A crashed reservation is reset after 15 minutes. Administrator approval/rejection and applicant withdrawal use compare-and-set transitions so stale or repeated taps cannot overwrite a completed decision.
 
+Pending-application expiration also claims `pending -> expired` with compare-and-set before deleting review evidence. Administrator revocation claims the `revoked` state before attempting invite revocation or community removal. If an external Telegram operation fails, the account remains unauthorized and future join requests are declined. Invitation creation and delivery are serialized within the single polling process; duplicate approval callbacks do not send duplicate invitations. The explicit administrator resend action can deliver the existing unexpired invitation again.
+
 Telegram delivery is treated as an external side effect, not as proof that a database transition succeeded. If album controls cannot be attached, the bot attempts a separate fallback control message; the administrator queue remains the recovery path if that also fails. Admission remains fail-closed: only the exact `approved` state can pass a join request.
 
 ## Admission security
@@ -126,6 +128,26 @@ The migration preserves account statuses, active sessions, outstanding deletion 
 ## Interface implementation
 
 The applicant and administrator interface keeps one tracked home/control-panel message per Telegram account and edits it in place on subsequent `/start` events. If the tracked message no longer exists, the bot attempts to delete it and creates a replacement. The applicant's active verification prompt is also edited in place. The applicant and administrator interface uses the standard Telegram Bot API `sendMessage` and `editMessageText` methods with native message entities. Existing HTML message templates are converted to plain text plus Telegram formatting entities before sending. Review submissions use one `sendMediaGroup` album with the applicant details in the caption and decision controls attached to the first media item. Inline buttons use Telegram's default neutral styling; no primary, success, or danger color styles are applied. The same restrained formatting approach is used by the Daily Bulletin bot.
+
+## Operational limits
+
+- Run exactly one polling worker for a bot token. Invitation delivery serialization is process-local; it is not a substitute for a distributed lock across multiple workers.
+- The GitHub Actions suite uses simulated Telegram interactions. A green CI run does not prove live Bot API permissions, message editing behavior, join-request admission, or EthioDeploy startup.
+- Age eligibility is calculated from the submitted DOB; identity-document authenticity and facial liveness are not independently verified.
+- The bot uses PostgreSQL for production persistence. SQLite is for local development and tests only.
+- The current application is intentionally compact, but most Telegram handlers and persistence operations remain in `bot.py`; the repository has not yet been decomposed into the full module boundaries described in the engineering brief.
+
+## Environment variables
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `BOT_TOKEN` | Yes | Telegram bot token. |
+| `ADMIN_ID` | Yes | Numeric Telegram ID authorized for administrator controls. |
+| `CHANNEL_ID` | Yes | Numeric ID of the private community. |
+| `DATABASE_URL` | Production | EthioDeploy-managed PostgreSQL connection string. |
+| `ALLOW_SQLITE` | Local/tests | Must be exactly `true` to enable SQLite. |
+| `DB_PATH` | Local/tests | Optional SQLite database file path; defaults to `verification.sqlite3`. |
+| `SQLITE_SOURCE` | Migration only | Path to the source SQLite database for the migration script. |
 
 ## Tests
 
