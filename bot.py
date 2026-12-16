@@ -84,7 +84,7 @@ schema = [
     )""",
     f"""CREATE TABLE IF NOT EXISTS invite_links (
         user_id {BIGINT} PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending'
     )""",
     f"""CREATE TABLE IF NOT EXISTS audit_events (
         id {ID_PRIMARY_KEY}, actor_id {BIGINT} NOT NULL, target_id {BIGINT} NOT NULL,
@@ -100,6 +100,7 @@ if db.backend == "postgres":
     db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS review_message_ids TEXT")
     db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS keep_review INTEGER NOT NULL DEFAULT 0")
     db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'application'")
+    db.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'pending'")
 else:
     cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
     for name, declaration in (
@@ -109,6 +110,9 @@ else:
     ):
         if name not in cols:
             db.execute(f"ALTER TABLE users ADD COLUMN {name} {declaration}")
+    invite_cols = {r["name"] for r in db.execute("PRAGMA table_info(invite_links)")}
+    if "delivery_status" not in invite_cols:
+        db.execute("ALTER TABLE invite_links ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'pending'")
 
 # DOB is deliberately never retained in the permanent user record.
 db.execute("UPDATE users SET dob=NULL")
@@ -335,7 +339,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if status == "pending":
         await update.message.reply_text("Your application is awaiting review.", reply_markup=main_menu(uid))
     elif status == "approved":
-        await update.message.reply_text("Your application is approved. Your invitation was sent when the administrator approved it.", reply_markup=main_menu(uid))
+        invite = db.execute("SELECT delivery_status FROM invite_links WHERE user_id=?", (uid,)).fetchone()
+        delivery = invite["delivery_status"] if invite else "pending"
+        message = (
+            "Your application is approved and your invitation was sent."
+            if delivery == "sent" else
+            "Your account is approved. The administrator will share your invitation."
+            if delivery == "manual" else
+            "Your account is approved, but invitation delivery is not confirmed. The administrator has been notified."
+        )
+        await update.message.reply_text(message, reply_markup=main_menu(uid))
     elif status in ("rejected", "revoked", "expired"):
         message = {"rejected": "Your application was not approved.", "revoked": "Your access authorization has been revoked.", "expired": "Your previous application expired. You can submit a new one."}[status]
         await update.message.reply_text(message, reply_markup=main_menu(uid))
@@ -374,7 +387,7 @@ async def make_request_link(context, expires_hours=24):
 
 
 async def invitation_for(context, uid):
-    row = db.execute("SELECT invite_link,expires_at FROM invite_links WHERE user_id=?", (uid,)).fetchone()
+    row = db.execute("SELECT invite_link,expires_at,delivery_status FROM invite_links WHERE user_id=?", (uid,)).fetchone()
     if row:
         try:
             if datetime.fromisoformat(row["expires_at"]) > datetime.now(timezone.utc):
@@ -384,9 +397,9 @@ async def invitation_for(context, uid):
     link = await make_request_link(context)
     expiry = datetime.now(timezone.utc) + timedelta(hours=24)
     db.execute("""INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at)
-        VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET invite_link=excluded.invite_link,
-        expires_at=excluded.expires_at,updated_at=excluded.updated_at""",
-        (uid, link.invite_link, expiry.isoformat(), now()))
+        VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET invite_link=excluded.invite_link,
+        expires_at=excluded.expires_at,updated_at=excluded.updated_at,delivery_status='pending'""",
+        (uid, link.invite_link, expiry.isoformat(), now(), "pending"))
     db.commit()
     return link.invite_link
 
@@ -409,6 +422,8 @@ async def send_invitation(context, uid):
         await context.bot.send_message(uid,
             "VERIFICATION APPROVED\n\nRequest entry to The Bus Stop using this private invitation within 24 hours:\n"
             + link + "\n\nAdmission is checked against your Telegram account.")
+        db.execute("UPDATE invite_links SET delivery_status='sent',updated_at=? WHERE user_id=?", (now(), uid))
+        db.commit()
         audit(ADMIN_ID, uid, "invitation_sent")
         return "sent"
     except TelegramError as exc:
@@ -418,6 +433,8 @@ async def send_invitation(context, uid):
                 f"Invitation delivery to {uid} failed. Relay this controlled join-request link manually:\n{link}")
         except TelegramError:
             log.exception("Could not deliver invitation fallback to administrator")
+        db.execute("UPDATE invite_links SET delivery_status='failed',updated_at=? WHERE user_id=?", (now(), uid))
+        db.commit()
         audit(ADMIN_ID, uid, "invitation_delivery_failed", str(exc)[:500])
         return "delivery_failed"
 
@@ -581,7 +598,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         messages = {
             "new": "No application has been submitted.",
             "pending": "Your application is awaiting administrator review.",
-            "approved": "Your application is approved. Your invitation was sent when approved.",
+            "approved": "Your application is approved. Check the invitation message or contact the administrator if it did not arrive.",
             "rejected": "Your application was not approved.",
             "revoked": "Your access authorization has been revoked.",
             "expired": "Your previous application expired. You can submit a new one.",
@@ -622,6 +639,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 set_user(target, "approved", [], source="trusted_exception")
                 audit(uid, target, "trusted_authorized")
                 link = await invitation_for(context, target)
+                db.execute("UPDATE invite_links SET delivery_status='manual',updated_at=? WHERE user_id=?", (now(), target))
+                db.commit()
                 await update.message.reply_text(
                     f"Account {target} is authorized as a trusted exception. They do not need to start or message the bot. "
                     f"Send them this controlled join-request link yourself (valid 24 hours):\n{link}",
