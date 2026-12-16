@@ -1011,7 +1011,7 @@ async def _send_invitation_locked(context, uid, force=False):
     )
     db.commit()
     try:
-        await send_ui_message(uid,
+        await upsert_ui_message(uid, uid, "home",
             "<h2>ACCESS APPROVED</h2>"
             "<p>Your private invitation is ready. It expires in 24 hours.</p>"
             f"<p><a href=\"{escape(link, quote=True)}\">Request entry to The Bus Stop</a></p>"
