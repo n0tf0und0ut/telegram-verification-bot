@@ -13,18 +13,18 @@ A private Telegram admission bot. Applicants and administrators use inline butto
 7. The applicant can check status or withdraw a pending application using the buttons.
 8. On approval, the bot sends a 24-hour, join-request invitation. The community checks the requesting Telegram account against the approved-user database.
 
-For better legibility, applicants can send images as **files/documents** rather than Telegram photos. Accepted document formats are JPEG, PNG, and WEBP, up to 10 MB. Document uploads are forwarded as documents so Telegram does not recompress them.
+Applicants can send images as **files/documents** rather than Telegram photos. Accepted document formats are JPEG, PNG, and WEBP, up to 10 MB. Document uploads are forwarded as documents so Telegram does not recompress them.
 
 ## Privacy, retention, and deletion
 
 - The bot does not authenticate license security features, verify the issuing authority, or perform facial liveness checks. Review is manual.
 - Telegram bot chats are not end-to-end encrypted. The administrator receives the entered DOB, license image, and selfie.
-- DOB and Telegram file identifiers are held in the in-progress SQLite session only. Abandoned sessions expire after **24 hours**; submitted/cancelled/withdrawn sessions are cleared immediately.
+- DOB and Telegram file identifiers are held in the in-progress database session only. Abandoned sessions expire after **24 hours**; submitted/cancelled/withdrawn sessions are cleared immediately.
 - Pending applications expire after **30 days**. The bot attempts to delete the administrator's review messages when an application expires.
 - Review messages are deleted after an approve/reject decision by default. Applicant-submitted DOB and image messages are deleted where Telegram permits.
-- Failed Telegram message deletions are written to a durable retry queue. The bot retries every 15 minutes and on startup. The administrator can also tap **Retry document cleanup** in the dashboard. A message that Telegram reports as already deleted is treated as complete.
-- SQLite secure-delete is enabled and the WAL is checkpointed after retention cleanup. This reduces residual data in the active database; it does not guarantee erasure from filesystem snapshots, backups, Telegram infrastructure, screenshots, downloads, or administrator-saved copies.
+- Failed Telegram message deletions are written to a durable retry queue. The bot retries every 15 minutes and on startup. The administrator can also tap **Retry document cleanup** in the dashboard.
 - Audit events retain administrative actions for up to **365 days**. Expired invitation records are purged. Approved/revoked account status records remain so admission enforcement continues to work.
+- Database row deletion cannot erase provider backups, Telegram copies, screenshots, downloads, or administrator-saved copies. EthioDeploy Postgres has scheduled backups; backup retention is controlled by the provider.
 - Do not collect identity documents without an appropriate legal basis, clear notice, restricted administrator access, and a documented retention policy.
 
 ## Administrator controls
@@ -54,24 +54,48 @@ The community must remain private. The bot creates join-request invitations, nev
 
 Keep both channels private. Polling requests all Telegram update types, including join requests.
 
-## Deployment and environment
+## Production deployment: EthioDeploy
 
-Required environment variables:
+EthioDeploy containers do **not** have persistent disks. Do not use SQLite for production state: the database file can disappear on redeploy. Use EthioDeploy's managed PostgreSQL addon instead. It injects `DATABASE_URL` into the project automatically.
 
-- `BOT_TOKEN`: BotFather token.
-- `ADMIN_ID`: numeric Telegram user ID of the administrator.
-- `CHANNEL_ID`: numeric ID of the private community.
-- `DB_PATH`: absolute path to the SQLite database on **persistent storage**. The default relative path is suitable only for local development.
+Required service configuration:
 
-Runtime command: `python bot.py`.
+1. Add a **Postgres** addon to the EthioDeploy project. Confirm that the runtime receives `DATABASE_URL`.
+2. Set the project service type to **Background Worker**. This bot uses Telegram long polling and does not serve HTTP.
+3. Set the start command to `python bot.py`.
+4. Keep one production worker for this bot token.
+5. Set the following environment variables:
+   - `BOT_TOKEN`: BotFather token.
+   - `ADMIN_ID`: numeric Telegram user ID of the administrator.
+   - `CHANNEL_ID`: numeric ID of the private community.
+   - `DATABASE_URL`: injected automatically by the Postgres addon; do not paste it into source control or chat.
 
-For EthioDeploy, configure the service to run that command, provide the three required secrets/IDs, and set `DB_PATH` to a persistent mounted storage path. Run **one bot instance only**: Telegram long polling and the SQLite database are not configured for multi-replica operation. Do not assume the container's ordinary filesystem survives redeployments; verify persistent-volume behavior before production use. The EthioDeploy account is not connected to this workspace, so platform-side settings and the live deployment cannot be inspected or changed from this repository workflow.
+EthioDeploy stops the old worker before starting the new worker, which avoids overlapping long-polling processes. The Postgres addon survives app redeployments and has provider-managed backups.
 
-Python 3.11+:
+### Local development
+
+SQLite is supported only as an explicit local/test backend:
 
 ```sh
-pip install -r requirements.txt
-python -m unittest discover -v
-python -m py_compile bot.py age_check.py admission.py
+ALLOW_SQLITE=true
+DB_PATH=verification.sqlite3
+BOT_TOKEN=...
+ADMIN_ID=...
+CHANNEL_ID=...
 python bot.py
 ```
+
+Production startup fails if `DATABASE_URL` is missing, preventing a silent fallback to an ephemeral SQLite file.
+
+### Existing SQLite data
+
+Switching from SQLite to Postgres does not magically copy the old database. If the current deployment has application records that must be preserved, export its SQLite database before replacing that deployment and run the migration utility against the export and the new `DATABASE_URL`. Do not assume the old container file will survive the deploy.
+
+## Tests
+
+```sh
+ALLOW_SQLITE=true python -m unittest discover -v
+python -m py_compile bot.py age_check.py admission.py
+``
+
+CI runs the suite against both SQLite and PostgreSQL.
