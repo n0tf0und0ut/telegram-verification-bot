@@ -1188,10 +1188,42 @@ async def admin_callback(q, context, action, parts):
         await send_ui_message(ADMIN_ID, message, admin_back())
     elif action in ("allow", "revoke"):
         save_session(uid, "admin_" + action)
-        await edit_query(q, 
+        await edit_query(q,
             ("<h2>AUTHORIZE ACCOUNT</h2><p>Enter the numeric Telegram user ID.</p>" if action == "allow"
-             else "<h2>REVOKE ACCESS</h2><p>Enter the numeric Telegram user ID.</p>"),
+             else "<h2>REVOKE ACCESS</h2><p>Enter the numeric Telegram user ID. You will review and confirm before any access is changed.</p>"),
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
+    elif action == "confirm_revoke":
+        stage, payload = get_session(uid)
+        target = payload.get("target_id") if stage == "admin_revoke_confirm" else None
+        if not isinstance(target, int) or target <= 0 or target == ADMIN_ID:
+            clear_session(uid)
+            await edit_query(q,
+                "<h2>CONFIRMATION EXPIRED</h2><p>No account was changed. Return to the dashboard and start again.</p>",
+                reply_markup=admin_menu())
+            return
+        clear_session(uid)
+        result = await revoke_account(context, target, actor_id=uid)
+        if result["status"] == "changed":
+            await edit_query(q,
+                f"<h2>ACCOUNT STATE CHANGED</h2><p>Account <code>{target}</code> changed during revocation. Review its current status before retrying.</p>",
+                reply_markup=admin_menu())
+            return
+        details = []
+        if result["removed"]:
+            details.append("The account was removed from the community.")
+        else:
+            details.append("Removal could not be confirmed; future join requests will be declined.")
+        if not result["invite_revoked"]:
+            details.append("The outstanding invitation could not be revoked; its join requests will still be declined.")
+        await edit_query(q,
+            f"<h2>ACCESS REVOKED</h2><p>Account <code>{target}</code>.</p><footer>{escape(' '.join(details))}</footer>",
+            reply_markup=admin_menu())
+    elif action == "cancel_revoke":
+        stage, _ = get_session(uid)
+        if stage == "admin_revoke_confirm":
+            clear_session(uid)
+        await edit_query(q, "<h2>REVOCATION CANCELLED</h2><p>No account access was changed.</p>",
+                         reply_markup=admin_menu())
     elif action == "approved":
         rows = db.execute("SELECT user_id,source FROM users WHERE status='approved' ORDER BY updated_at DESC LIMIT 30").fetchall()
         buttons = [[InlineKeyboardButton(f"Resend invite · {r['user_id']}", callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
@@ -1555,6 +1587,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await send_ui_message(update.effective_chat.id, "<h3>INVALID ID</h3><p>Enter a numeric Telegram user ID, or cancel.</p>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
                 return
             target = int(raw)
+            if target <= 0:
+                await send_ui_message(update.effective_chat.id,
+                    "<h3>INVALID ID</h3><p>Enter a positive numeric Telegram user ID, or cancel.</p>",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
+                return
             clear_session(uid)
             if stage == "admin_allow":
                 async with account_action_lock():
@@ -1572,25 +1609,22 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "<footer>Share this link with the authorized account.</footer>",
                     admin_menu())
             else:
-                result = await revoke_account(context, target, actor_id=uid)
-                if result["status"] == "changed":
-                    await send_ui_message(
-                        update.effective_chat.id,
-                        f"<h2>ACCOUNT STATE CHANGED</h2><p>Account <code>{target}</code> changed during revocation. Review its current status before retrying.</p>",
-                        admin_menu(),
-                    )
+                if target == ADMIN_ID:
+                    await send_ui_message(update.effective_chat.id,
+                        "<h2>ACTION BLOCKED</h2><p>The administrator account cannot revoke its own access.</p>",
+                        admin_menu())
                     return
-                details = []
-                if result["removed"]:
-                    details.append("The account was removed from the community.")
-                else:
-                    details.append("Removal could not be confirmed; future join requests will be declined.")
-                if not result["invite_revoked"]:
-                    details.append("The outstanding invitation could not be revoked; its join requests will still be declined.")
+                save_session(uid, "admin_revoke_confirm", {"target_id": target})
                 await send_ui_message(
                     update.effective_chat.id,
-                    f"<h2>ACCESS REVOKED</h2><p>Account <code>{target}</code>.</p><footer>{escape(' '.join(details))}</footer>",
-                    admin_menu(),
+                    f"<h2>CONFIRM ACCESS REVOCATION</h2><p>Target account: <code>{target}</code></p>"
+                    "<p>Confirming will revoke its authorization, invalidate its outstanding invitation where possible, "
+                    "remove it from the community, and decline future join requests.</p>"
+                    "<footer>This cannot be undone automatically. You must authorize the account again to restore access.</footer>",
+                    InlineKeyboardMarkup([
+                        [InlineKeyboardButton("Confirm revocation", callback_data="admin:confirm_revoke")],
+                        [InlineKeyboardButton("Cancel", callback_data="admin:cancel_revoke")],
+                    ]),
                 )
             return
         return
