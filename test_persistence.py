@@ -2,6 +2,9 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from types import SimpleNamespace
+
+from telegram.error import TelegramError
 
 # Isolate the bot's module-level SQLite connection from any real deployment data.
 _TEST_DIR = tempfile.TemporaryDirectory()
@@ -10,7 +13,7 @@ os.environ.setdefault("ADMIN_ID", "10001")
 os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (audit, clear_session, db, enqueue_deletion, expire_sessions, get_session, get_status, save_session, set_user)
+from bot import (audit, clear_session, db, delete_message_tracked, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, retry_deletions, save_session, set_user)
 
 
 class PersistentWorkflowTests(unittest.TestCase):
@@ -76,6 +79,54 @@ class PersistentWorkflowTests(unittest.TestCase):
             (700005,),
         ).fetchone()
         self.assertEqual(tuple(row), (10001, 700005, "trusted_authorized"))
+
+
+
+class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_message_deletion_is_retried_and_cleared(self):
+        chat_id, message_id = 10002, 987655
+
+        class FailingBot:
+            async def delete_message(self, **kwargs):
+                raise TelegramError("temporary failure")
+
+        class WorkingBot:
+            async def delete_message(self, **kwargs):
+                return True
+
+        failed_context = SimpleNamespace(bot=FailingBot())
+        success_context = SimpleNamespace(bot=WorkingBot())
+        result = await delete_message_tracked(
+            failed_context, chat_id, message_id, "test-retry"
+        )
+        self.assertFalse(result)
+        self.assertEqual(
+            db.execute(
+                "SELECT COUNT(*) n FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                (chat_id, message_id),
+            ).fetchone()["n"],
+            1,
+        )
+        await retry_deletions(success_context)
+        self.assertEqual(
+            db.execute(
+                "SELECT COUNT(*) n FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                (chat_id, message_id),
+            ).fetchone()["n"],
+            0,
+        )
+
+    async def test_stale_pending_application_expires_and_is_no_longer_admissible(self):
+        user_id = 700006
+        set_user(user_id, "pending", [])
+        db.execute(
+            "UPDATE users SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?",
+            (user_id,),
+        )
+        db.commit()
+        context = SimpleNamespace(bot=SimpleNamespace())
+        self.assertEqual(await expire_pending_applications(context, days=30), 1)
+        self.assertEqual(get_status(user_id), "expired")
 
 
 if __name__ == "__main__":
