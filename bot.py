@@ -256,6 +256,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ADMIN_ID, selfie_file_id,
             caption=f"SELFIE · Applicant {uid}", reply_markup=keyboard)
         review_ids.append(m.message_id)
+        set_keep_review(uid, False)  # New applications default to deletion.
         set_user(uid, "pending", review_ids)
         context.user_data.clear()
         await update.message.reply_text(
@@ -331,6 +332,22 @@ async def pending(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("PENDING APPLICATIONS\n\n" + body)
 
 
+async def purge(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    if len(context.args) != 1 or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /purge TELEGRAM_USER_ID")
+        return
+    uid = int(context.args[0])
+    row = get_user(uid)
+    if not row:
+        await update.message.reply_text("No application record found for that user ID.")
+        return
+    await delete_review_messages(context, uid)
+    set_user(uid, row[0])
+    await update.message.reply_text(f"Attempted to delete retained review messages for applicant {uid}.")
+
+
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
@@ -347,6 +364,7 @@ def main():
     app.add_handler(CommandHandler("access", access))
     app.add_handler(CommandHandler("pending", pending))
     app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CommandHandler("purge", purge))
     app.add_handler(CallbackQueryHandler(consent_action, pattern=r"^consent:"))
     app.add_handler(CallbackQueryHandler(admin_actions, pattern=r"^(approve|reject|retain):"))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
