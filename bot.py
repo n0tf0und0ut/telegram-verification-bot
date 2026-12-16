@@ -30,8 +30,8 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 
 API_CLIENT = None
-INVITATION_LOCK = None
-INVITATION_LOCK_LOOP = None
+ACCOUNT_ACTION_LOCK = None
+ACCOUNT_ACTION_LOCK_LOOP = None
 MAX_DELETION_ATTEMPTS = 12
 
 
@@ -856,15 +856,20 @@ async def invitation_for(context, uid):
     return link.invite_link
 
 
-async def send_invitation(context, uid, force=False):
-    # The service runs one polling process; this lock makes duplicate callback
-    # deliveries serialize around invitation creation and delivery.
-    global INVITATION_LOCK, INVITATION_LOCK_LOOP
+def account_action_lock():
+    """Return the process-wide serialization lock for admission and revocation."""
+    global ACCOUNT_ACTION_LOCK, ACCOUNT_ACTION_LOCK_LOOP
     loop = asyncio.get_running_loop()
-    if INVITATION_LOCK is None or INVITATION_LOCK_LOOP is not loop:
-        INVITATION_LOCK = asyncio.Lock()
-        INVITATION_LOCK_LOOP = loop
-    async with INVITATION_LOCK:
+    if ACCOUNT_ACTION_LOCK is None or ACCOUNT_ACTION_LOCK_LOOP is not loop:
+        ACCOUNT_ACTION_LOCK = asyncio.Lock()
+        ACCOUNT_ACTION_LOCK_LOOP = loop
+    return ACCOUNT_ACTION_LOCK
+
+
+async def send_invitation(context, uid, force=False):
+    # One polling process per token is required; this lock serializes invitation
+    # creation/delivery with revocation and join-request admission.
+    async with account_action_lock():
         return await _send_invitation_locked(context, uid, force=force)
 
 
@@ -1277,10 +1282,15 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def revoke_account(context, target_id, actor_id=ADMIN_ID):
-    """Atomically revoke authorization before any Telegram side effects."""
+    """Serialize revocation with join-request admission and invitation delivery."""
     if actor_id != ADMIN_ID:
         raise PermissionError("Only the configured administrator may revoke access.")
+    async with account_action_lock():
+        return await _revoke_account_locked(context, target_id, actor_id)
 
+
+async def _revoke_account_locked(context, target_id, actor_id):
+    """Atomically revoke authorization before any Telegram side effects."""
     row = get_user(target_id)
     if row is None:
         set_user(target_id, "revoked", [], source="revoked")
@@ -1586,16 +1596,19 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
     if request.chat.id != CHANNEL_ID:
         return
     uid = request.from_user.id
-    decision = join_request_decision(get_status(uid))
-    try:
-        if decision == "approve":
-            await context.bot.approve_chat_join_request(CHANNEL_ID, uid)
-            log.info("Approved join request for authorized account %s", uid)
-        else:
-            await context.bot.decline_chat_join_request(CHANNEL_ID, uid)
-            log.warning("Declined join request for unauthorized account %s", uid)
-    except TelegramError:
-        log.exception("Could not process join request for %s", uid)
+    async with account_action_lock():
+        # Read authorization while holding the same lock used by revocation.
+        # A request cannot pass an approved-state check concurrently with revoke.
+        decision = join_request_decision(get_status(uid))
+        try:
+            if decision == "approve":
+                await context.bot.approve_chat_join_request(CHANNEL_ID, uid)
+                log.info("Approved join request for authorized account %s", uid)
+            else:
+                await context.bot.decline_chat_join_request(CHANNEL_ID, uid)
+                log.warning("Declined join request for unauthorized account %s", uid)
+        except TelegramError:
+            log.exception("Could not process join request for %s", uid)
 
 
 def main():
