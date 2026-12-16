@@ -48,6 +48,26 @@ Open the bot's private chat and send `/start` once to open the control panel. Al
 
 Only the configured `ADMIN_ID` can use administrative callbacks. The bot cannot privately message a person who has never started it; trusted-user invitations therefore have to be shared by the administrator.
 
+## Workflow state machine
+
+The workflow uses explicit persisted states:
+
+| State | Meaning | Available applicant action |
+|---|---|---|
+| `new` | No submitted application | Start or continue |
+| `expired` | An abandoned session or stale request expired | Start again |
+| `submitting` | The final upload is being delivered to the review queue | Check status |
+| `pending` | Review materials were delivered; awaiting a decision | Check status or withdraw |
+| `approved` | Administrator approved this Telegram account | Check status; invitation is delivered separately |
+| `rejected` | Administrator rejected the application or the age gate was not met | Check status |
+| `revoked` | Administrator removed authorization | Check status |
+
+The applicant flow advances through consent, year, month, day, license, and selfie session stages. Session data contains the DOB and Telegram file identifiers only while the application is in progress. The permanent user row deliberately stores no DOB.
+
+The final upload uses a short-lived `submitting` reservation. The reservation prevents duplicate uploads from producing multiple review albums. The bot changes `submitting` to `pending` only if that reservation still exists. A concurrent withdrawal wins over a late upload completion; any late-created review messages are queued for deletion rather than restoring the application. A crashed reservation is reset after 15 minutes. Administrator approval/rejection and applicant withdrawal use compare-and-set transitions so stale or repeated taps cannot overwrite a completed decision.
+
+Telegram delivery is treated as an external side effect, not as proof that a database transition succeeded. If album controls cannot be attached, the bot attempts a separate fallback control message; the administrator queue remains the recovery path if that also fails. Admission remains fail-closed: only the exact `approved` state can pass a join request.
+
 ## Admission security
 
 The community must remain private. The bot creates join-request invitations, never unrestricted direct-entry links. Every join request is checked against the requesting Telegram account's database status. Only accounts whose status is exactly `approved` are admitted. Unknown, new, pending, rejected, expired, and revoked accounts are declined. Forwarding an invitation does not transfer approval to another Telegram account.
