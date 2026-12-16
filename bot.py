@@ -17,7 +17,7 @@ from telegram.ext import (
     Application, CallbackQueryHandler, ChatJoinRequestHandler,
     CommandHandler, ContextTypes, MessageHandler, filters,
 )
-from age_check import parse_dob_and_age
+from age_check import parse_dob_and_age, session_dob_is_eligible
 from admission import join_request_decision
 
 TOKEN = os.environ["BOT_TOKEN"]
@@ -1026,6 +1026,17 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     stage, payload = get_session(uid)
     if stage not in ("license", "selfie"):
         await send_ui_message(update.effective_chat.id, "<p>Use the buttons below to begin verification.</p>", reply_markup=main_menu(uid))
+        return
+    # Revalidate every resumed upload session against the current 21+ rule.
+    # Legacy sessions used YYYY-MM-DD and are intentionally invalidated so they
+    # cannot bypass the new age gate after an upgrade.
+    if not session_dob_is_eligible(payload.get("dob"), datetime.now(timezone.utc).date()):
+        clear_session(uid)
+        await send_ui_message(
+            uid,
+            "<h2>VERIFICATION UPDATE</h2><p>Age requirements have changed. Restart verification and select your date of birth again.</p>",
+            reply_markup=main_menu(uid),
+        )
         return
     if stage == "license":
         payload["license_file"] = file_ref
