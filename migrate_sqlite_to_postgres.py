@@ -35,7 +35,8 @@ SCHEMA = [
     )""",
     """CREATE TABLE IF NOT EXISTS community_removal_tasks (
         user_id BIGINT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
-        last_error TEXT, created_at TEXT NOT NULL, next_attempt_at TEXT NOT NULL DEFAULT ''
+        last_error TEXT, created_at TEXT NOT NULL, next_attempt_at TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL DEFAULT 'remove'
     )""",
     """CREATE TABLE IF NOT EXISTS audit_events (
         id BIGSERIAL PRIMARY KEY, actor_id BIGINT NOT NULL, target_id BIGINT NOT NULL,
@@ -65,6 +66,8 @@ def migrate(sqlite_path, database_url):
             cur.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'pending'")
             cur.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS notification_status TEXT NOT NULL DEFAULT 'pending'")
             cur.execute("ALTER TABLE deletion_tasks ADD COLUMN IF NOT EXISTS next_attempt_at TEXT NOT NULL DEFAULT ''")
+            # Upgrade existing PostgreSQL databases before importing any queued tasks.
+            cur.execute("ALTER TABLE community_removal_tasks ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'remove'")
 
             if table_exists(source, "users"):
                 cols = {r["name"] for r in source.execute("PRAGMA table_info(users)")}
