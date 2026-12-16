@@ -52,7 +52,7 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
 
     def test_applicant_home_has_direct_entry_button_and_status_control(self):
         labels = [button.text for row in main_menu(700008).inline_keyboard for button in row]
-        self.assertEqual(labels[:2], ["Begin verification", "Application status"])
+        self.assertEqual(labels[:2], ["Start verification", "Check status"])
 
 
     async def test_applicant_prompt_edits_existing_rich_message_in_place(self):
