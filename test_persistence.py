@@ -125,6 +125,10 @@ class PostgresMigrationTests(unittest.TestCase):
                     reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
                     created_at TEXT NOT NULL, UNIQUE(chat_id,message_id)
                 );
+                CREATE TABLE audit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id INTEGER NOT NULL, target_id INTEGER NOT NULL,
+                    event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL
+                );
             """)
             source.execute(
                 "INSERT INTO users VALUES(?,?,?,?,?,?,?)",
@@ -139,6 +143,10 @@ class PostgresMigrationTests(unittest.TestCase):
                 "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at) VALUES(?,?,?,?)",
                 (-100123, 456, "migration-test", "2026-12-01T00:00:00+00:00"),
             )
+            source.execute(
+                "INSERT INTO audit_events VALUES(?,?,?,?,?,?)",
+                (17, 10001, user_id, "approved", None, "2026-12-01T00:00:00+00:00"),
+            )
             source.commit()
             source.close()
 
@@ -149,15 +157,18 @@ class PostgresMigrationTests(unittest.TestCase):
                 session = target.execute("SELECT stage,payload FROM sessions WHERE user_id=%s", (user_id,)).fetchone()
                 setting = target.execute("SELECT value FROM settings WHERE key=%s", ("verification_channel_id",)).fetchone()
                 task = target.execute("SELECT reason FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456)).fetchone()
+                event = target.execute("SELECT event,target_id FROM audit_events WHERE id=%s", (17,)).fetchone()
                 self.assertEqual((user["status"], user["dob"]), ("approved", None))
                 self.assertEqual(session["stage"], "selfie")
                 self.assertEqual(setting["value"], "-100123")
                 self.assertEqual(task["reason"], "migration-test")
+                self.assertEqual((event["event"], event["target_id"]), ("approved", user_id))
             finally:
                 target.execute("DELETE FROM users WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM sessions WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM settings WHERE key=%s", ("verification_channel_id",))
                 target.execute("DELETE FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456))
+                target.execute("DELETE FROM audit_events WHERE id=%s", (17,))
                 target.commit()
                 target.close()
 
