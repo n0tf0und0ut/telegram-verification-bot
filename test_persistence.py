@@ -20,7 +20,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account)
 
 
 def open_secondary_connection():
@@ -1277,6 +1277,50 @@ class RevocationSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_status(user_id), "revoked")
         self.assertIsNotNone(db.execute("SELECT user_id FROM invite_links WHERE user_id=?", (user_id,)).fetchone())
         db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+
+class DurableCommunityRemovalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_revocation_is_durable_and_retried(self):
+        user_id = 799994001
+        set_user(user_id, "approved", [])
+
+        class FailingBot:
+            async def ban_chat_member(self, chat_id, target):
+                raise TelegramError("temporary Telegram failure")
+
+        with patch("bot.delete_review_messages", AsyncMock()):
+            result = await revoke_account(SimpleNamespace(bot=FailingBot()), user_id)
+
+        self.assertFalse(result["removed"])
+        self.assertEqual(get_status(user_id), "revoked")
+        task = db.execute(
+            "SELECT attempts,last_error FROM community_removal_tasks WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+        self.assertIsNotNone(task)
+        self.assertEqual(task["attempts"], 1)
+        self.assertEqual(task["last_error"], "TelegramError")
+
+        class RecoveringBot:
+            def __init__(self):
+                self.banned = []
+                self.unbanned = []
+
+            async def ban_chat_member(self, chat_id, target):
+                self.banned.append((chat_id, target))
+
+            async def unban_chat_member(self, chat_id, target, only_if_banned=True):
+                self.unbanned.append((chat_id, target, only_if_banned))
+
+        bot = RecoveringBot()
+        await retry_community_removals(SimpleNamespace(bot=bot))
+        self.assertEqual(bot.banned, [(CHANNEL_ID, user_id)])
+        self.assertEqual(bot.unbanned, [(CHANNEL_ID, user_id, True)])
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (user_id,)
+        ).fetchone())
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.commit()
 
