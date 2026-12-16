@@ -26,7 +26,7 @@ SCHEMA = [
     """CREATE TABLE IF NOT EXISTS deletion_tasks (
         id BIGSERIAL PRIMARY KEY, chat_id BIGINT NOT NULL, message_id BIGINT NOT NULL,
         reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
-        created_at TEXT NOT NULL, UNIQUE(chat_id,message_id)
+        created_at TEXT NOT NULL, next_attempt_at TEXT NOT NULL DEFAULT '', UNIQUE(chat_id,message_id)
     )""",
     """CREATE TABLE IF NOT EXISTS invite_links (
         user_id BIGINT PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
@@ -58,6 +58,7 @@ def migrate(sqlite_path, database_url):
             for statement in SCHEMA:
                 cur.execute(statement)
             cur.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'pending'")
+            cur.execute("ALTER TABLE deletion_tasks ADD COLUMN IF NOT EXISTS next_attempt_at TEXT NOT NULL DEFAULT ''")
 
             if table_exists(source, "users"):
                 cols = {r["name"] for r in source.execute("PRAGMA table_info(users)")}
@@ -105,12 +106,13 @@ def migrate(sqlite_path, database_url):
                 rows = source.execute("SELECT * FROM deletion_tasks").fetchall()
                 for row in rows:
                     cur.execute(
-                        """INSERT INTO deletion_tasks(chat_id,message_id,reason,attempts,last_error,created_at)
-                           VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(chat_id,message_id) DO NOTHING""",
+                        """INSERT INTO deletion_tasks(chat_id,message_id,reason,attempts,last_error,created_at,next_attempt_at)
+                           VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(chat_id,message_id) DO NOTHING""",
                         (row["chat_id"], row["message_id"], row["reason"],
                          row["attempts"] if "attempts" in cols else 0,
                          row["last_error"] if "last_error" in cols else None,
-                         row["created_at"]),
+                         row["created_at"],
+                         row["next_attempt_at"] if "next_attempt_at" in cols else ""),
                     )
                 counts["deletion_tasks"] = len(rows)
 

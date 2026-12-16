@@ -29,7 +29,7 @@ Images may be sent as photos or as image documents. Accepted document formats ar
 - DOB and Telegram file identifiers are held in the in-progress database session only. Abandoned sessions expire after **24 hours**; submitted, cancelled, and withdrawn sessions are cleared immediately.
 - Pending applications expire after **30 days**. The bot attempts to delete administrator review messages when an application expires.
 - Review messages are deleted after an approve/reject decision by default. Applicant-submitted DOB and image messages are deleted where Telegram permits.
-- Failed Telegram deletions are written to a durable retry queue. The bot retries every 15 minutes and on startup. The administrator can also trigger cleanup from the dashboard.
+- Failed Telegram deletions are written to a durable retry queue. Due tasks are retried on startup and every 15 minutes with exponential backoff, up to 12 automatic attempts. Exhausted tasks remain visible for an administrator-triggered retry from the dashboard.
 - Audit events are retained for up to **365 days**. Expired invitation records are purged. Approved/revoked account status records remain so admission enforcement continues to work.
 - Database row deletion cannot erase provider backups, Telegram copies, screenshots, downloads, or administrator-saved copies. EthioDeploy Postgres has scheduled backups; backup retention is controlled by the provider.
 - Do not collect identity documents without an appropriate legal basis, clear notice, restricted administrator access, and a documented retention policy.
@@ -65,6 +65,8 @@ The workflow uses explicit persisted states:
 The applicant flow advances through consent, year, month, day, license, and selfie session stages. Session data contains the DOB and Telegram file identifiers only while the application is in progress. The permanent user row deliberately stores no DOB.
 
 The final upload uses a short-lived `submitting` reservation. The reservation prevents duplicate uploads from producing multiple review albums. The bot changes `submitting` to `pending` only if that reservation still exists. A concurrent withdrawal wins over a late upload completion; any late-created review messages are queued for deletion rather than restoring the application. A crashed reservation is reset after 15 minutes. Administrator approval/rejection and applicant withdrawal use compare-and-set transitions so stale or repeated taps cannot overwrite a completed decision.
+
+Pending-application expiration claims `pending -> expired` and writes every review-message deletion to the durable deletion queue in one database transaction, before any Telegram API call. A process restart therefore cannot lose the cleanup work. Queue reconciliation removes only the completed message IDs from the current record, so a later resubmission keeps its own review evidence. Administrator revocation claims the `revoked` state before attempting invite revocation or community removal. If an external Telegram operation fails, the account remains unauthorized and future join requests are declined. Invitation creation/delivery, join-request admission, and revocation are serialized within the single polling process, so a join request cannot pass an approved-state check concurrently with revocation. Duplicate approval callbacks do not send duplicate invitations. The explicit administrator resend action can deliver the existing unexpired invitation again.
 
 Telegram delivery is treated as an external side effect, not as proof that a database transition succeeded. If album controls cannot be attached, the bot attempts a separate fallback control message; the administrator queue remains the recovery path if that also fails. Admission remains fail-closed: only the exact `approved` state can pass a join request.
 
@@ -126,6 +128,28 @@ The migration preserves account statuses, active sessions, outstanding deletion 
 ## Interface implementation
 
 The applicant and administrator interface keeps one tracked home/control-panel message per Telegram account and edits it in place on subsequent `/start` events. If the tracked message no longer exists, the bot attempts to delete it and creates a replacement. The applicant's active verification prompt is also edited in place. The applicant and administrator interface uses the standard Telegram Bot API `sendMessage` and `editMessageText` methods with native message entities. Existing HTML message templates are converted to plain text plus Telegram formatting entities before sending. Review submissions use one `sendMediaGroup` album with the applicant details in the caption and decision controls attached to the first media item. Inline buttons use Telegram's default neutral styling; no primary, success, or danger color styles are applied. The same restrained formatting approach is used by the Daily Bulletin bot.
+
+## Operational limits
+
+- Run exactly one polling worker for a bot token. Invitation/admission/revocation serialization is process-local; it is not a substitute for a distributed lock across multiple workers.
+- The GitHub Actions suite uses simulated Telegram interactions. A green CI run does not prove live Bot API permissions, message editing behavior, join-request admission, or EthioDeploy startup.
+- Age eligibility is calculated from the submitted DOB; identity-document authenticity and facial liveness are not independently verified.
+- The bot uses PostgreSQL for production persistence. SQLite is for local development and tests only.
+- The current application is intentionally compact, but most Telegram handlers and persistence operations remain in `bot.py`; the repository has not yet been decomposed into the full module boundaries described in the engineering brief.
+
+## Environment variables
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `BOT_TOKEN` | Yes | Telegram bot token. |
+| `ADMIN_ID` | Yes | Numeric Telegram ID authorized for administrator controls. |
+| `CHANNEL_ID` | Yes | Numeric ID of the private community. |
+| `DATABASE_URL` | Production | EthioDeploy-managed PostgreSQL connection string. |
+| `ALLOW_SQLITE` | Local/tests | Must be exactly `true` to enable SQLite. |
+| `DB_PATH` | Local/tests | Optional SQLite database file path; defaults to `verification.sqlite3`. |
+| `SQLITE_SOURCE` | Migration only | Path to the source SQLite database for the migration script. |
+
+The complete inline callback payload and authorization matrix is documented in [CALLBACK_MATRIX.md](CALLBACK_MATRIX.md).
 
 ## Tests
 

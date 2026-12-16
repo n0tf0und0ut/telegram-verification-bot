@@ -30,6 +30,9 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 
 API_CLIENT = None
+ACCOUNT_ACTION_LOCK = None
+ACCOUNT_ACTION_LOCK_LOOP = None
+MAX_DELETION_ATTEMPTS = 12
 
 
 async def telegram_api(method, payload):
@@ -185,10 +188,17 @@ async def send_review_album(chat_id, assets, caption, caption_entities, reply_ma
             info = await telegram_api("getFile", {"file_id": asset["file_id"]})
             if API_CLIENT is None:
                 API_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(20.0))
-            download = await API_CLIENT.get(
-                f"https://api.telegram.org/file/bot{TOKEN}/{info['file_path']}"
-            )
-            download.raise_for_status()
+            try:
+                download = await API_CLIENT.get(
+                    f"https://api.telegram.org/file/bot{TOKEN}/{info['file_path']}"
+                )
+                download.raise_for_status()
+            except httpx.HTTPError as exc:
+                # HTTPX exceptions include request URLs; the URL contains the
+                # bot token, so never propagate or log the original exception.
+                raise TelegramError(
+                    f"Telegram file download failed: {type(exc).__name__}"
+                ) from None
             attach_name = f"review_image_{index}"
             item["media"] = f"attach://{attach_name}"
             files[attach_name] = ("identity.jpg", download.content, "image/jpeg")
@@ -199,13 +209,19 @@ async def send_review_album(chat_id, assets, caption, caption_entities, reply_ma
     if files:
         if API_CLIENT is None:
             API_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(20.0))
-        response = await API_CLIENT.post(
-            f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup",
-            data={"chat_id": str(chat_id), "media": json.dumps(media)},
-            files=files,
-        )
-        response.raise_for_status()
-        data = response.json()
+        try:
+            response = await API_CLIENT.post(
+                f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup",
+                data={"chat_id": str(chat_id), "media": json.dumps(media)},
+                files=files,
+            )
+            response.raise_for_status()
+            data = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            # HTTPX exceptions may contain the token-bearing request URL.
+            raise TelegramError(
+                f"Telegram media-group upload failed: {type(exc).__name__}"
+            ) from None
         if not data.get("ok"):
             raise TelegramError(data.get("description", "Telegram sendMediaGroup failed"))
         messages = data.get("result", [])
@@ -259,6 +275,10 @@ class Database:
         if self.backend == "sqlite":
             self.connection.commit()
 
+    def transaction(self):
+        """Return a backend-native transaction context for multi-write invariants."""
+        return self.connection.transaction() if self.backend == "postgres" else self.connection
+
 
 if DATABASE_URL:
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
@@ -301,7 +321,7 @@ schema = [
     f"""CREATE TABLE IF NOT EXISTS deletion_tasks (
         id {ID_PRIMARY_KEY}, chat_id {BIGINT} NOT NULL, message_id {BIGINT} NOT NULL,
         reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
-        created_at TEXT NOT NULL, UNIQUE(chat_id,message_id)
+        created_at TEXT NOT NULL, next_attempt_at TEXT NOT NULL DEFAULT '', UNIQUE(chat_id,message_id)
     )""",
     f"""CREATE TABLE IF NOT EXISTS invite_links (
         user_id {BIGINT} PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
@@ -314,6 +334,7 @@ schema = [
 ]
 for statement in schema:
     db.execute(statement)
+db.execute("CREATE INDEX IF NOT EXISTS idx_users_status_updated_at ON users(status,updated_at)")
 db.commit()
 
 # Upgrade databases created by earlier bot versions.
@@ -322,6 +343,7 @@ if db.backend == "postgres":
     db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS keep_review INTEGER NOT NULL DEFAULT 0")
     db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'application'")
     db.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'pending'")
+    db.execute("ALTER TABLE deletion_tasks ADD COLUMN IF NOT EXISTS next_attempt_at TEXT NOT NULL DEFAULT ''")
 else:
     cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
     for name, declaration in (
@@ -334,6 +356,12 @@ else:
     invite_cols = {r["name"] for r in db.execute("PRAGMA table_info(invite_links)")}
     if "delivery_status" not in invite_cols:
         db.execute("ALTER TABLE invite_links ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'pending'")
+    deletion_cols = {r["name"] for r in db.execute("PRAGMA table_info(deletion_tasks)")}
+    if "next_attempt_at" not in deletion_cols:
+        db.execute("ALTER TABLE deletion_tasks ADD COLUMN next_attempt_at TEXT NOT NULL DEFAULT ''")
+
+# Create indexes only after all legacy columns have been upgraded.
+db.execute("CREATE INDEX IF NOT EXISTS idx_deletion_tasks_retry ON deletion_tasks(attempts,next_attempt_at,id)")
 
 # DOB is deliberately never retained in the permanent user record.
 db.execute("UPDATE users SET dob=NULL")
@@ -395,8 +423,9 @@ def audit(actor_id, target_id, event, detail=None):
 
 
 def enqueue_deletion(chat_id, message_id, reason):
-    db.execute("""INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at)
-                  VALUES(?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING""", (chat_id, message_id, reason, now()))
+    db.execute("""INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at)
+                  VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING""",
+               (chat_id, message_id, reason, now(), now()))
     db.commit()
 
 
@@ -413,7 +442,12 @@ async def delete_message_tracked(context, chat_id, message_id, reason):
 
 
 async def retry_deletions(context, limit=100):
-    rows = db.execute("SELECT id,chat_id,message_id,reason FROM deletion_tasks ORDER BY id LIMIT ?", (limit,)).fetchall()
+    rows = db.execute(
+        "SELECT id,chat_id,message_id,reason,attempts FROM deletion_tasks "
+        "WHERE attempts < ? AND (next_attempt_at='' OR next_attempt_at<=?) "
+        "ORDER BY id LIMIT ?",
+        (MAX_DELETION_ATTEMPTS, now(), limit),
+    ).fetchall()
     for row in rows:
         try:
             await context.bot.delete_message(chat_id=row["chat_id"], message_id=row["message_id"])
@@ -432,10 +466,23 @@ async def retry_deletions(context, limit=100):
             if "message to delete not found" in str(exc).lower() or "message not found" in str(exc).lower():
                 db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
             else:
-                db.execute("UPDATE deletion_tasks SET attempts=attempts+1,last_error=? WHERE id=?", (str(exc)[:500], row["id"]))
+                record_deletion_failure(row, exc)
         except TelegramError as exc:
-            db.execute("UPDATE deletion_tasks SET attempts=attempts+1,last_error=? WHERE id=?", (str(exc)[:500], row["id"]))
+            record_deletion_failure(row, exc)
     db.commit()
+
+
+def record_deletion_failure(row, error):
+    attempts = row["attempts"] + 1
+    delay_seconds = min(3600, 60 * (2 ** min(attempts - 1, 6)))
+    retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)).isoformat()
+    db.execute(
+        "UPDATE deletion_tasks SET attempts=?,last_error=?,next_attempt_at=? WHERE id=?",
+        (attempts, str(error)[:500], retry_at, row["id"]),
+    )
+    if attempts >= MAX_DELETION_ATTEMPTS:
+        log.error("Deletion task %s exhausted %s automatic attempts; manual retry is required.",
+                  row["id"], MAX_DELETION_ATTEMPTS)
 
 
 def expire_sessions(hours=24):
@@ -737,10 +784,51 @@ async def delete_review_messages(context, uid):
     for mid in ids:
         if not await delete_message_tracked(context, ADMIN_ID, mid, f"review:{uid}"):
             failed.append(mid)
-    db.execute("UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=?",
-               (json.dumps(failed), now(), uid))
-    db.commit()
+    # Remove only the IDs this cleanup actually owned. A new submission may
+    # have appended different review IDs while Telegram deletion was in flight.
+    current = get_user(uid)
+    if current:
+        try:
+            current_ids = json.loads(current["review_message_ids"] or "[]")
+        except (TypeError, json.JSONDecodeError):
+            current_ids = []
+        remaining = [mid for mid in current_ids if mid not in ids]
+        remaining.extend(mid for mid in failed if mid not in remaining)
+        db.execute(
+            "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=?",
+            (json.dumps(remaining), now(), uid),
+        )
+        db.commit()
     return failed
+
+
+def claim_expiration_and_queue_cleanup(uid):
+    """Atomically claim expiry and persist all review deletions before any API call."""
+    with db.transaction():
+        row = db.execute(
+            "SELECT review_message_ids FROM users WHERE user_id=? AND status='pending'",
+            (uid,),
+        ).fetchone()
+        if not row:
+            return False
+        cursor = db.execute(
+            "UPDATE users SET status='expired',dob=NULL,updated_at=? "
+            "WHERE user_id=? AND status='pending'",
+            (now(), uid),
+        )
+        if cursor.rowcount != 1:
+            return False
+        try:
+            message_ids = json.loads(row["review_message_ids"] or "[]")
+        except (TypeError, json.JSONDecodeError):
+            message_ids = []
+        for message_id in message_ids:
+            db.execute(
+                "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING",
+                (ADMIN_ID, message_id, f"review:{uid}", now(), now()),
+            )
+    return True
 
 
 async def make_request_link(context, expires_hours=24):
@@ -768,9 +856,39 @@ async def invitation_for(context, uid):
     return link.invite_link
 
 
-async def send_invitation(context, uid):
+def account_action_lock():
+    """Return the process-wide serialization lock for admission and revocation."""
+    global ACCOUNT_ACTION_LOCK, ACCOUNT_ACTION_LOCK_LOOP
+    loop = asyncio.get_running_loop()
+    if ACCOUNT_ACTION_LOCK is None or ACCOUNT_ACTION_LOCK_LOOP is not loop:
+        ACCOUNT_ACTION_LOCK = asyncio.Lock()
+        ACCOUNT_ACTION_LOCK_LOOP = loop
+    return ACCOUNT_ACTION_LOCK
+
+
+async def send_invitation(context, uid, force=False):
+    # One polling process per token is required; this lock serializes invitation
+    # creation/delivery with revocation and join-request admission.
+    async with account_action_lock():
+        return await _send_invitation_locked(context, uid, force=force)
+
+
+async def _send_invitation_locked(context, uid, force=False):
     if get_status(uid) != "approved":
         raise ValueError("Only approved accounts can receive invitations.")
+    existing = db.execute(
+        "SELECT delivery_status FROM invite_links WHERE user_id=?", (uid,)
+    ).fetchone()
+    if existing:
+        delivery_status = existing["delivery_status"]
+        if delivery_status == "sending" and not force:
+            return "in_progress"
+        if delivery_status == "sent" and not force:
+            return "already_sent"
+        if delivery_status == "manual" and not force:
+            return "manual"
+        if delivery_status == "failed" and not force:
+            return "delivery_failed"
     try:
         link = await invitation_for(context, uid)
     except TelegramError as exc:
@@ -782,6 +900,27 @@ async def send_invitation(context, uid):
             log.exception("Could not alert administrator about invite creation failure")
         audit(ADMIN_ID, uid, "invitation_creation_failed", str(exc)[:500])
         return "creation_failed"
+    # Invitation creation is an external side effect. Re-check authorization
+    # after it completes so a concurrent revocation cannot result in delivery
+    # of a still-active join-request link.
+    if get_status(uid) != "approved":
+        invite = db.execute(
+            "SELECT invite_link FROM invite_links WHERE user_id=?", (uid,)
+        ).fetchone()
+        if invite and invite["invite_link"] == link:
+            try:
+                await context.bot.revoke_chat_invite_link(CHANNEL_ID, link)
+            except TelegramError:
+                log.exception("Could not revoke invitation created during concurrent revocation for %s", uid)
+            else:
+                db.execute("DELETE FROM invite_links WHERE user_id=?", (uid,))
+                db.commit()
+        return "revoked"
+    db.execute(
+        "UPDATE invite_links SET delivery_status='sending',updated_at=? WHERE user_id=?",
+        (now(), uid),
+    )
+    db.commit()
     try:
         await send_ui_message(uid,
             "<h2>ACCESS APPROVED</h2>"
@@ -910,9 +1049,15 @@ async def admin_callback(q, context, action, parts):
         if get_status(target) != "approved":
             await edit_query(q, "<h2>ACCOUNT NOT APPROVED</h2><p>No active authorization was found.</p>", reply_markup=admin_back())
             return
-        result = await send_invitation(context, target)
+        result = await send_invitation(context, target, force=True)
         await edit_query(q, f"<h2>INVITATION DELIVERY</h2><p>Account <code>{target}</code></p><footer>{escape(result.upper())}</footer>", reply_markup=admin_back())
     elif action == "cleanup":
+        # An administrator-triggered retry explicitly bypasses automatic backoff.
+        db.execute(
+            "UPDATE deletion_tasks SET attempts=0,next_attempt_at=?",
+            (now(),),
+        )
+        db.commit()
         await retry_deletions(context)
         remaining = db.execute("SELECT COUNT(*) n FROM deletion_tasks").fetchone()["n"]
         await edit_query(q, f"<h2>PRIVACY CLEANUP</h2><p>Outstanding deletion tasks: <b>{remaining}</b></p>", reply_markup=admin_back())
@@ -1136,6 +1281,64 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.exception("Could not alert administrator about button failure")
 
 
+async def revoke_account(context, target_id, actor_id=ADMIN_ID):
+    """Serialize revocation with join-request admission and invitation delivery."""
+    if actor_id != ADMIN_ID:
+        raise PermissionError("Only the configured administrator may revoke access.")
+    async with account_action_lock():
+        return await _revoke_account_locked(context, target_id, actor_id)
+
+
+async def _revoke_account_locked(context, target_id, actor_id):
+    """Atomically revoke authorization before any Telegram side effects."""
+    row = get_user(target_id)
+    if row is None:
+        set_user(target_id, "revoked", [], source="revoked")
+    elif row["status"] != "revoked":
+        if not transition_user(target_id, row["status"], "revoked"):
+            return {"status": "changed", "removed": False, "invite_revoked": False}
+        db.execute("UPDATE users SET source='revoked' WHERE user_id=?", (target_id,))
+        db.commit()
+
+    # Join requests now fail closed even if a later Telegram operation fails.
+    await delete_review_messages(context, target_id)
+
+    invite = db.execute(
+        "SELECT invite_link FROM invite_links WHERE user_id=?", (target_id,)
+    ).fetchone()
+    invite_revoked = invite is None
+    if invite:
+        try:
+            await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
+        except TelegramError:
+            log.exception("Could not revoke outstanding invite for %s", target_id)
+            invite_revoked = False
+        else:
+            db.execute("DELETE FROM invite_links WHERE user_id=?", (target_id,))
+            db.commit()
+            invite_revoked = True
+
+    removed = False
+    try:
+        await context.bot.ban_chat_member(CHANNEL_ID, target_id)
+        await context.bot.unban_chat_member(CHANNEL_ID, target_id, only_if_banned=True)
+        removed = True
+    except TelegramError:
+        log.exception("Could not remove revoked user %s", target_id)
+
+    audit(
+        actor_id,
+        target_id,
+        "access_revoked",
+        f"removed={removed};invite_revoked={invite_revoked}",
+    )
+    return {
+        "status": "revoked",
+        "removed": removed,
+        "invite_revoked": invite_revoked,
+    }
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
         await send_ui_message(update.effective_chat.id, "<h3>PRIVATE CHAT REQUIRED</h3><p>Continue in a private chat with this bot.</p>")
@@ -1163,27 +1366,26 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "<footer>Share this link with the authorized account.</footer>",
                     admin_menu())
             else:
-                await delete_review_messages(context, target)
-                invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target,)).fetchone()
-                if invite:
-                    try:
-                        await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
-                    except TelegramError:
-                        log.exception("Could not revoke outstanding invite for %s", target)
-                set_user(target, "revoked", [], source="revoked")
-                db.execute("DELETE FROM invite_links WHERE user_id=?", (target,))
-                db.commit()
-                audit(uid, target, "access_revoked")
-                try:
-                    await context.bot.ban_chat_member(CHANNEL_ID, target)
-                    await context.bot.unban_chat_member(CHANNEL_ID, target, only_if_banned=True)
-                    detail = " They were removed from the community."
-                except TelegramError:
-                    log.exception("Could not remove revoked user %s", target)
-                    detail = " Future join requests will be declined; removal could not be confirmed."
-                await send_ui_message(update.effective_chat.id,
-                    f"<h2>ACCESS REVOKED</h2><p>Account <code>{target}</code>.</p><footer>{escape(detail.strip())}</footer>",
-                    admin_menu())
+                result = await revoke_account(context, target, actor_id=uid)
+                if result["status"] == "changed":
+                    await send_ui_message(
+                        update.effective_chat.id,
+                        f"<h2>ACCOUNT STATE CHANGED</h2><p>Account <code>{target}</code> changed during revocation. Review its current status before retrying.</p>",
+                        admin_menu(),
+                    )
+                    return
+                details = []
+                if result["removed"]:
+                    details.append("The account was removed from the community.")
+                else:
+                    details.append("Removal could not be confirmed; future join requests will be declined.")
+                if not result["invite_revoked"]:
+                    details.append("The outstanding invitation could not be revoked; its join requests will still be declined.")
+                await send_ui_message(
+                    update.effective_chat.id,
+                    f"<h2>ACCESS REVOKED</h2><p>Account <code>{target}</code>.</p><footer>{escape(' '.join(details))}</footer>",
+                    admin_menu(),
+                )
             return
         return
 
@@ -1348,13 +1550,16 @@ async def expire_pending_applications(context, days=30):
     for stale in stale_submissions:
         if transition_user(stale["user_id"], "submitting", "new"):
             audit(ADMIN_ID, stale["user_id"], "submission_reservation_expired")
+    expired_count = 0
     for row in rows:
         uid = row["user_id"]
-        await delete_review_messages(context, uid)
-        remaining = json.loads(get_user(uid)["review_message_ids"] or "[]")
-        set_user(uid, "expired", remaining)
+        # The state claim and durable deletion outbox are one transaction.
+        # A crash after commit cannot strand review evidence without a retry task.
+        if not claim_expiration_and_queue_cleanup(uid):
+            continue
         audit(ADMIN_ID, uid, "application_expired")
-    return len(rows)
+        expired_count += 1
+    return expired_count
 
 
 async def maintenance_loop(app):
@@ -1391,16 +1596,19 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
     if request.chat.id != CHANNEL_ID:
         return
     uid = request.from_user.id
-    decision = join_request_decision(get_status(uid))
-    try:
-        if decision == "approve":
-            await context.bot.approve_chat_join_request(CHANNEL_ID, uid)
-            log.info("Approved join request for authorized account %s", uid)
-        else:
-            await context.bot.decline_chat_join_request(CHANNEL_ID, uid)
-            log.warning("Declined join request for unauthorized account %s", uid)
-    except TelegramError:
-        log.exception("Could not process join request for %s", uid)
+    async with account_action_lock():
+        # Read authorization while holding the same lock used by revocation.
+        # A request cannot pass an approved-state check concurrently with revoke.
+        decision = join_request_decision(get_status(uid))
+        try:
+            if decision == "approve":
+                await context.bot.approve_chat_join_request(CHANNEL_ID, uid)
+                log.info("Approved join request for authorized account %s", uid)
+            else:
+                await context.bot.decline_chat_join_request(CHANNEL_ID, uid)
+                log.warning("Declined join request for unauthorized account %s", uid)
+        except TelegramError:
+            log.exception("Could not process join request for %s", uid)
 
 
 def main():
