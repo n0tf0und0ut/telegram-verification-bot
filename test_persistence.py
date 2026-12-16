@@ -506,14 +506,20 @@ class PostgresMigrationTests(unittest.TestCase):
                 task = target.execute("SELECT reason FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456)).fetchone()
                 event = target.execute("SELECT event,target_id FROM audit_events WHERE id=%s", (799991234,)).fetchone()
                 invite = target.execute("SELECT delivery_status,notification_status FROM invite_links WHERE user_id=%s", (user_id,)).fetchone()
-                removal = target.execute("SELECT attempts,last_error FROM community_removal_tasks WHERE user_id=%s", (user_id,)).fetchone()
+                removal = target.execute("SELECT attempts,last_error,action FROM community_removal_tasks WHERE user_id=%s", (user_id,)).fetchone()
                 self.assertEqual((user["status"], user["dob"]), ("approved", None))
                 self.assertEqual(session["stage"], "selfie")
                 self.assertIsNone(setting)
                 self.assertEqual(task["reason"], "migration-test")
                 self.assertEqual((event["event"], event["target_id"]), ("approved", user_id))
                 self.assertEqual((invite["delivery_status"], invite["notification_status"]), ("failed", "pending"))
-                self.assertEqual((removal["attempts"], removal["last_error"]), (2, "TelegramError"))
+                self.assertEqual((removal["attempts"], removal["last_error"], removal["action"]), (2, "TelegramError", "remove"))
+                # The migration also upgrades an already-existing legacy target table.
+                columns = {row["column_name"] for row in target.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name='community_removal_tasks'"
+                ).fetchall()}
+                self.assertIn("action", columns)
             finally:
                 target.execute("DELETE FROM users WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM sessions WHERE user_id=%s", (user_id,))
@@ -1661,6 +1667,65 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_status(target),"revoked")
         self.assertEqual(fake.unbanned,[(CHANNEL_ID,target,True)])
         db.execute("DELETE FROM users WHERE user_id=?",(target,)); db.commit()
+
+
+    async def test_unban_is_durable_and_retry_never_rebans(self):
+        target = 799996011
+        class FirstCallFailsBot:
+            async def unban_chat_member(self, chat_id, uid, only_if_banned=True):
+                raise TelegramError("temporary unban failure")
+            async def ban_chat_member(self, chat_id, uid):
+                raise AssertionError("unban retry must never re-ban")
+        class RecoveringBot:
+            def __init__(self): self.unbanned = []
+            async def unban_chat_member(self, chat_id, uid, only_if_banned=True):
+                self.unbanned.append((chat_id, uid, only_if_banned))
+            async def ban_chat_member(self, chat_id, uid):
+                raise AssertionError("unban retry must never re-ban")
+        set_user(target, "banned")
+        db.execute(
+            "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
+            "VALUES(?,0,?,?,'ban') ON CONFLICT(user_id) DO UPDATE SET action='ban',attempts=0,next_attempt_at=excluded.next_attempt_at",
+            (target, now(), now()),
+        )
+        db.commit()
+        self.assertTrue(await unban_account(SimpleNamespace(bot=FirstCallFailsBot()), target))
+        self.assertEqual(get_status(target), "revoked")
+        task = db.execute("SELECT action,attempts FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone()
+        self.assertEqual(task["action"], "unban")
+        db.execute("UPDATE community_removal_tasks SET next_attempt_at=? WHERE user_id=?", (now(), target))
+        db.commit()
+        fake = RecoveringBot()
+        await retry_community_removals(SimpleNamespace(bot=fake))
+        self.assertEqual(fake.unbanned, [(CHANNEL_ID, target, True)])
+        self.assertIsNone(db.execute("SELECT user_id FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone())
+        self.assertEqual(get_status(target), "revoked")
+        db.execute("DELETE FROM users WHERE user_id=?", (target,))
+        db.commit()
+
+    async def test_unban_retry_does_not_drop_task_when_invite_revocation_fails(self):
+        target = 799996012
+        class FakeBot:
+            def __init__(self): self.unbanned = []
+            async def unban_chat_member(self, chat_id, uid, only_if_banned=True):
+                self.unbanned.append(uid)
+            async def revoke_chat_invite_link(self, chat_id, invite_link):
+                raise TelegramError("invite revoke failed")
+        set_user(target, "revoked")
+        db.execute("INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at) VALUES(?,?,?,?)",
+                   (target, "https://t.me/+stale", now(), now()))
+        db.execute("INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) VALUES(?,0,?,?,'unban')",
+                   (target, now(), now()))
+        db.commit()
+        fake = FakeBot()
+        await retry_community_removals(SimpleNamespace(bot=fake))
+        self.assertEqual(fake.unbanned, [target])
+        task = db.execute("SELECT action,last_error FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone()
+        self.assertEqual((task["action"], task["last_error"]), ("unban", "InviteRevocationPending"))
+        db.execute("DELETE FROM invite_links WHERE user_id=?", (target,))
+        db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target,))
+        db.execute("DELETE FROM users WHERE user_id=?", (target,))
+        db.commit()
 
     async def test_failed_ban_is_durable_and_retry_does_not_unban(self):
         target=799996009
