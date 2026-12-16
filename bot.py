@@ -30,6 +30,7 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 
 API_CLIENT = None
+INVITATION_LOCK = asyncio.Lock()
 
 
 async def telegram_api(method, payload):
@@ -768,9 +769,29 @@ async def invitation_for(context, uid):
     return link.invite_link
 
 
-async def send_invitation(context, uid):
+async def send_invitation(context, uid, force=False):
+    # The service runs one polling process; this lock makes duplicate callback
+    # deliveries serialize around invitation creation and delivery.
+    async with INVITATION_LOCK:
+        return await _send_invitation_locked(context, uid, force=force)
+
+
+async def _send_invitation_locked(context, uid, force=False):
     if get_status(uid) != "approved":
         raise ValueError("Only approved accounts can receive invitations.")
+    existing = db.execute(
+        "SELECT delivery_status FROM invite_links WHERE user_id=?", (uid,)
+    ).fetchone()
+    if existing:
+        delivery_status = existing["delivery_status"]
+        if delivery_status == "sending" and not force:
+            return "in_progress"
+        if delivery_status == "sent" and not force:
+            return "already_sent"
+        if delivery_status == "manual" and not force:
+            return "manual"
+        if delivery_status == "failed" and not force:
+            return "delivery_failed"
     try:
         link = await invitation_for(context, uid)
     except TelegramError as exc:
@@ -798,6 +819,11 @@ async def send_invitation(context, uid):
                 db.execute("DELETE FROM invite_links WHERE user_id=?", (uid,))
                 db.commit()
         return "revoked"
+    db.execute(
+        "UPDATE invite_links SET delivery_status='sending',updated_at=? WHERE user_id=?",
+        (now(), uid),
+    )
+    db.commit()
     try:
         await send_ui_message(uid,
             "<h2>ACCESS APPROVED</h2>"
@@ -926,7 +952,7 @@ async def admin_callback(q, context, action, parts):
         if get_status(target) != "approved":
             await edit_query(q, "<h2>ACCOUNT NOT APPROVED</h2><p>No active authorization was found.</p>", reply_markup=admin_back())
             return
-        result = await send_invitation(context, target)
+        result = await send_invitation(context, target, force=True)
         await edit_query(q, f"<h2>INVITATION DELIVERY</h2><p>Account <code>{target}</code></p><footer>{escape(result.upper())}</footer>", reply_markup=admin_back())
     elif action == "cleanup":
         await retry_deletions(context)
