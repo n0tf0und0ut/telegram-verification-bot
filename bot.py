@@ -187,10 +187,17 @@ async def send_review_album(chat_id, assets, caption, caption_entities, reply_ma
             info = await telegram_api("getFile", {"file_id": asset["file_id"]})
             if API_CLIENT is None:
                 API_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(20.0))
-            download = await API_CLIENT.get(
-                f"https://api.telegram.org/file/bot{TOKEN}/{info['file_path']}"
-            )
-            download.raise_for_status()
+            try:
+                download = await API_CLIENT.get(
+                    f"https://api.telegram.org/file/bot{TOKEN}/{info['file_path']}"
+                )
+                download.raise_for_status()
+            except httpx.HTTPError as exc:
+                # HTTPX exceptions include request URLs; the URL contains the
+                # bot token, so never propagate or log the original exception.
+                raise TelegramError(
+                    f"Telegram file download failed: {type(exc).__name__}"
+                ) from None
             attach_name = f"review_image_{index}"
             item["media"] = f"attach://{attach_name}"
             files[attach_name] = ("identity.jpg", download.content, "image/jpeg")
@@ -201,13 +208,19 @@ async def send_review_album(chat_id, assets, caption, caption_entities, reply_ma
     if files:
         if API_CLIENT is None:
             API_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(20.0))
-        response = await API_CLIENT.post(
-            f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup",
-            data={"chat_id": str(chat_id), "media": json.dumps(media)},
-            files=files,
-        )
-        response.raise_for_status()
-        data = response.json()
+        try:
+            response = await API_CLIENT.post(
+                f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup",
+                data={"chat_id": str(chat_id), "media": json.dumps(media)},
+                files=files,
+            )
+            response.raise_for_status()
+            data = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            # HTTPX exceptions may contain the token-bearing request URL.
+            raise TelegramError(
+                f"Telegram media-group upload failed: {type(exc).__name__}"
+            ) from None
         if not data.get("ok"):
             raise TelegramError(data.get("description", "Telegram sendMediaGroup failed"))
         messages = data.get("result", [])
