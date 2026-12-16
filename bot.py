@@ -1002,10 +1002,10 @@ async def admin_callback(q, context, action, parts):
         result = await send_invitation(context, target, force=True)
         await edit_query(q, f"<h2>INVITATION DELIVERY</h2><p>Account <code>{target}</code></p><footer>{escape(result.upper())}</footer>", reply_markup=admin_back())
     elif action == "cleanup":
-        # An administrator-triggered retry explicitly re-queues exhausted tasks.
+        # An administrator-triggered retry explicitly bypasses automatic backoff.
         db.execute(
-            "UPDATE deletion_tasks SET attempts=0,next_attempt_at=? WHERE attempts>=?",
-            (now(), MAX_DELETION_ATTEMPTS),
+            "UPDATE deletion_tasks SET attempts=0,next_attempt_at=?",
+            (now(),),
         )
         db.commit()
         await retry_deletions(context)
