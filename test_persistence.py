@@ -69,7 +69,7 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
 
     def test_applicant_home_has_direct_entry_button_and_status_control(self):
         labels = [button.text for row in main_menu(700008).inline_keyboard for button in row]
-        self.assertEqual(labels[:2], ["Request access", "Check request"])
+        self.assertEqual(labels[:2], ["Start verification", "Application status"])
 
 
     async def test_applicant_prompt_edits_existing_native_message_in_place(self):
@@ -1676,7 +1676,7 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
             result=await ban_account(SimpleNamespace(bot=fake),target)
         self.assertTrue(result["banned"]); self.assertEqual(get_status(target),"banned")
         self.assertTrue(await unban_account(SimpleNamespace(bot=fake),target))
-        self.assertEqual(get_status(target),"revoked")
+        self.assertEqual(get_status(target),"new")
         self.assertEqual(fake.unbanned,[(CHANNEL_ID,target,True)])
         db.execute("DELETE FROM users WHERE user_id=?",(target,)); db.commit()
 
@@ -1702,7 +1702,7 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
         )
         db.commit()
         self.assertEqual(await unban_account(SimpleNamespace(bot=FirstCallFailsBot()), target), "queued")
-        self.assertEqual(get_status(target), "revoked")
+        self.assertEqual(get_status(target), "unbanning")
         task = db.execute("SELECT action,attempts FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone()
         self.assertEqual(task["action"], "unban")
         db.execute("UPDATE community_removal_tasks SET next_attempt_at=? WHERE user_id=?", (now(), target))
@@ -1711,7 +1711,7 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
         await retry_community_removals(SimpleNamespace(bot=fake))
         self.assertEqual(fake.unbanned, [(CHANNEL_ID, target, True)])
         self.assertIsNone(db.execute("SELECT user_id FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone())
-        self.assertEqual(get_status(target), "revoked")
+        self.assertEqual(get_status(target), "new")
         db.execute("DELETE FROM users WHERE user_id=?", (target,))
         db.commit()
 
@@ -1734,6 +1734,7 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.unbanned, [target])
         task = db.execute("SELECT action,last_error FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone()
         self.assertEqual((task["action"], task["last_error"]), ("unban", "InviteRevocationPending"))
+        self.assertEqual(get_status(target), "new")
         db.execute("DELETE FROM invite_links WHERE user_id=?", (target,))
         db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target,))
         db.execute("DELETE FROM users WHERE user_id=?", (target,))
