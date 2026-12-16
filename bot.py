@@ -141,7 +141,6 @@ def admin_menu():
          InlineKeyboardButton("Revoke access", callback_data="admin:revoke")],
         [InlineKeyboardButton("Approved users", callback_data="admin:approved:0"),
          InlineKeyboardButton("Statistics", callback_data="admin:stats")],
-        [InlineKeyboardButton("Verification channel invite", callback_data="admin:verifyinvite")],
     ])
 
 
@@ -161,11 +160,24 @@ def admin_back():
 
 
 async def send_home(message, uid, edit=False):
-    text = "THE BUS STOP · ADMIN" if is_admin(uid) else "THE BUS STOP · AGE VERIFICATION"
-    if edit:
-        await message.edit_message_text(text + "\n\nChoose an option.", reply_markup=main_menu(uid))
+    if is_admin(uid):
+        text = "THE BUS STOP\nADMIN DASHBOARD\n\nChoose an option."
     else:
-        await message.reply_text(text + "\n\nChoose an option.", reply_markup=main_menu(uid))
+        text = (
+            "🚏 THE BUS STOP\n\n"
+            "Welcome to The Bus Stop.\n"
+            "Access is restricted to adults aged 18 and over.\n\n"
+            "BEFORE YOU BEGIN, HAVE READY:\n"
+            "• Your date of birth\n"
+            "• The front of your driver's license\n"
+            "• A selfie\n\n"
+            "Complete the process privately through this bot. "
+            "Do not post identification or personal information in the channel."
+        )
+    if edit:
+        await message.edit_message_text(text, reply_markup=main_menu(uid))
+    else:
+        await message.reply_text(text, reply_markup=main_menu(uid))
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -307,23 +319,6 @@ async def admin_callback(q, context, action, parts):
             ("Enter the numeric Telegram user ID to authorize as a trusted exception." if action == "allow"
              else "Enter the numeric Telegram user ID whose access should be revoked."),
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
-    elif action == "verifyinvite":
-        channel_id = get_setting("verification_channel_id")
-        if not channel_id:
-            await q.edit_message_text(
-                "The verification channel is not connected yet. Add this bot as an administrator to the private verification channel. I will detect it and publish the onboarding post automatically.",
-                reply_markup=admin_back())
-            return
-        invite = get_setting("verification_channel_invite")
-        if not invite:
-            created = await context.bot.create_chat_invite_link(
-                chat_id=int(channel_id), name="The Bus Stop verification lobby")
-            invite = created.invite_link
-            set_setting("verification_channel_invite", invite)
-        await q.edit_message_text(
-            "PRIVATE VERIFICATION CHANNEL INVITE\n\n" + invite +
-            "\n\nShare this link only with people you want to enter the private verification lobby.",
-            reply_markup=admin_back())
     elif action == "approved":
         rows = db.execute("SELECT user_id,source FROM users WHERE status='approved' ORDER BY updated_at DESC LIMIT 30").fetchall()
         body = "\n".join(f"• {r['user_id']} · {r['source']}" for r in rows) or "No approved accounts."
@@ -523,40 +518,47 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def publish_verification_lobby(context, channel_id):
-    """Create or refresh the private lobby's pinned onboarding post."""
+    """Create or refresh the single-purpose, button-led verification entry post."""
     set_setting("verification_channel_id", channel_id)
-    community_link = get_setting("community_entry_link")
-    if not community_link:
-        community_link = (await make_request_link(context, expires_hours=None)).invite_link
-        set_setting("community_entry_link", community_link)
     me = await context.bot.get_me()
     body = (
-        "THE BUS STOP · PRIVATE VERIFICATION\n\n"
-        "NEW HERE?\n"
-        "Tap Start verification to complete the 18+ review privately with the bot.\n"
-        f"https://t.me/{me.username}?start=verify\n\n"
-        "ALREADY APPROVED OR TRUSTED BY AN ADMINISTRATOR?\n"
-        "Request entry to the private community here. Every request is checked against the approved Telegram account list; forwarding this link does not authorize another account.\n"
-        + community_link + "\n\n"
-        "Do not post your date of birth, identification, or selfie in this channel."
+        "🚏 THE BUS STOP\n\n"
+        "PRIVATE COMMUNITY · 18+\n\n"
+        "Welcome to The Bus Stop.\n"
+        "Access is restricted to adults aged 18 and over.\n\n"
+        "BEFORE YOU BEGIN, HAVE READY:\n"
+        "• Your date of birth\n"
+        "• The front of your driver's license\n"
+        "• A selfie\n\n"
+        "Complete the process privately through our verification bot.\n\n"
+        "Do not post identification or personal information in this channel."
     )
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            "START VERIFICATION",
+            url=f"https://t.me/{me.username}?start=verify",
+        )
+    ]])
     post_id = get_setting("verification_post_id")
     if post_id:
         try:
             try:
                 await context.bot.edit_message_text(
                     chat_id=channel_id, message_id=int(post_id), text=body,
-                    disable_web_page_preview=True)
+                    reply_markup=keyboard, disable_web_page_preview=True)
             except BadRequest as exc:
                 if "message is not modified" not in str(exc).lower():
                     raise
-            await context.bot.pin_chat_message(chat_id=channel_id, message_id=int(post_id), disable_notification=True)
+            await context.bot.pin_chat_message(
+                chat_id=channel_id, message_id=int(post_id), disable_notification=True)
             return
         except TelegramError:
             log.info("Stored verification post unavailable; publishing a replacement.")
-    message = await context.bot.send_message(channel_id, body, disable_web_page_preview=True)
+    message = await context.bot.send_message(
+        channel_id, body, reply_markup=keyboard, disable_web_page_preview=True)
     set_setting("verification_post_id", message.message_id)
-    await context.bot.pin_chat_message(chat_id=channel_id, message_id=message.message_id, disable_notification=True)
+    await context.bot.pin_chat_message(
+        chat_id=channel_id, message_id=message.message_id, disable_notification=True)
 
 
 async def handle_bot_membership(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -569,11 +571,6 @@ async def handle_bot_membership(update: Update, context: ContextTypes.DEFAULT_TY
         return
     try:
         await publish_verification_lobby(context, change.chat.id)
-        invite = get_setting("verification_channel_invite")
-        if not invite:
-            created = await context.bot.create_chat_invite_link(
-                chat_id=change.chat.id, name="The Bus Stop verification lobby")
-            set_setting("verification_channel_invite", created.invite_link)
         await context.bot.send_message(
             ADMIN_ID,
             "VERIFICATION CHANNEL CONNECTED\n\nI published and pinned the onboarding post automatically. "
