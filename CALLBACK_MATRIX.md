@@ -30,7 +30,9 @@ Every administrator callback requires the Telegram sender ID to equal `ADMIN_ID`
 | `admin:approve:{id}` | Target is pending. | Atomically claims `pending -> approved`, then creates/delivers an expiring join-request link. |
 | `admin:reject:{id}` | Target is pending. | Atomically claims `pending -> rejected`, then notifies the applicant. |
 | `admin:allow` | Configured administrator. | Opens the trusted-account numeric-ID input flow. |
-| `admin:revoke` | Configured administrator. | Opens the numeric-ID input flow; revocation claims the denied state before Telegram cleanup. |
+| `admin:revoke` | Configured administrator. | Opens the numeric-ID input flow; entering a positive ID creates a separate confirmation screen and does not change access. |
+| `admin:revoke_confirm:{id}` | Configured administrator; a matching `admin_revoke_confirm` session exists for the same target ID. | Clears the one-time confirmation state, then revokes authorization and queues community removal. Mismatched, stale, or replayed confirmations do nothing. |
+| `admin:revoke_cancel` | Configured administrator. | Clears the pending confirmation and returns to the dashboard without changing access. |
 | `admin:approved:0` | Configured administrator. | Lists approved accounts. |
 | `admin:resend:{id}` | Target remains approved. | Explicitly retries delivery of its current unexpired invitation. |
 | `admin:cleanup` | Configured administrator. | Retries queued Telegram message deletions and reports the remaining queue. |
@@ -42,6 +44,7 @@ Every administrator callback requires the Telegram sender ID to equal `ADMIN_ID`
 - Unknown actions receive a visible unavailable-action response.
 - Malformed payloads are caught at the callback boundary, logged by exception type, and receive a visible failure response. They do not authorize an operation.
 - State-sensitive callbacks validate the current persisted stage/status before changing it.
+- Access revocation requires a second explicit confirmation tied to the target ID and the administrator's pending confirmation session; cancellation and stale/replayed confirmation callbacks cannot revoke access.
 - Approval, rejection, upload reservation, withdrawal, expiration, and revocation use compare-and-set transitions. A stale or repeated state-changing callback cannot win a second transition.
 - Duplicate invitation delivery is serialized within the single polling process. An already-sent invitation is not delivered again by an ordinary approval callback; the explicit resend action is the intentional exception.
 - Telegram delivery and cleanup are external side effects. Database state is claimed first where the operation changes authorization. Failed deletion operations remain in the durable deletion queue.
