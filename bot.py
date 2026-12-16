@@ -32,6 +32,7 @@ log = logging.getLogger(__name__)
 API_CLIENT = None
 INVITATION_LOCK = None
 INVITATION_LOCK_LOOP = None
+MAX_DELETION_ATTEMPTS = 12
 
 
 async def telegram_api(method, payload):
@@ -316,7 +317,7 @@ schema = [
     f"""CREATE TABLE IF NOT EXISTS deletion_tasks (
         id {ID_PRIMARY_KEY}, chat_id {BIGINT} NOT NULL, message_id {BIGINT} NOT NULL,
         reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
-        created_at TEXT NOT NULL, UNIQUE(chat_id,message_id)
+        created_at TEXT NOT NULL, next_attempt_at TEXT NOT NULL DEFAULT '', UNIQUE(chat_id,message_id)
     )""",
     f"""CREATE TABLE IF NOT EXISTS invite_links (
         user_id {BIGINT} PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
@@ -329,6 +330,8 @@ schema = [
 ]
 for statement in schema:
     db.execute(statement)
+db.execute("CREATE INDEX IF NOT EXISTS idx_users_status_updated_at ON users(status,updated_at)")
+db.execute("CREATE INDEX IF NOT EXISTS idx_deletion_tasks_retry ON deletion_tasks(attempts,next_attempt_at,id)")
 db.commit()
 
 # Upgrade databases created by earlier bot versions.
@@ -337,6 +340,7 @@ if db.backend == "postgres":
     db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS keep_review INTEGER NOT NULL DEFAULT 0")
     db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'application'")
     db.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'pending'")
+    db.execute("ALTER TABLE deletion_tasks ADD COLUMN IF NOT EXISTS next_attempt_at TEXT NOT NULL DEFAULT ''")
 else:
     cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
     for name, declaration in (
@@ -349,6 +353,9 @@ else:
     invite_cols = {r["name"] for r in db.execute("PRAGMA table_info(invite_links)")}
     if "delivery_status" not in invite_cols:
         db.execute("ALTER TABLE invite_links ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'pending'")
+    deletion_cols = {r["name"] for r in db.execute("PRAGMA table_info(deletion_tasks)")}
+    if "next_attempt_at" not in deletion_cols:
+        db.execute("ALTER TABLE deletion_tasks ADD COLUMN next_attempt_at TEXT NOT NULL DEFAULT ''")
 
 # DOB is deliberately never retained in the permanent user record.
 db.execute("UPDATE users SET dob=NULL")
@@ -410,8 +417,9 @@ def audit(actor_id, target_id, event, detail=None):
 
 
 def enqueue_deletion(chat_id, message_id, reason):
-    db.execute("""INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at)
-                  VALUES(?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING""", (chat_id, message_id, reason, now()))
+    db.execute("""INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at)
+                  VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING""",
+               (chat_id, message_id, reason, now(), now()))
     db.commit()
 
 
@@ -428,7 +436,12 @@ async def delete_message_tracked(context, chat_id, message_id, reason):
 
 
 async def retry_deletions(context, limit=100):
-    rows = db.execute("SELECT id,chat_id,message_id,reason FROM deletion_tasks ORDER BY id LIMIT ?", (limit,)).fetchall()
+    rows = db.execute(
+        "SELECT id,chat_id,message_id,reason,attempts FROM deletion_tasks "
+        "WHERE attempts < ? AND (next_attempt_at='' OR next_attempt_at<=?) "
+        "ORDER BY id LIMIT ?",
+        (MAX_DELETION_ATTEMPTS, now(), limit),
+    ).fetchall()
     for row in rows:
         try:
             await context.bot.delete_message(chat_id=row["chat_id"], message_id=row["message_id"])
@@ -447,10 +460,23 @@ async def retry_deletions(context, limit=100):
             if "message to delete not found" in str(exc).lower() or "message not found" in str(exc).lower():
                 db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
             else:
-                db.execute("UPDATE deletion_tasks SET attempts=attempts+1,last_error=? WHERE id=?", (str(exc)[:500], row["id"]))
+                record_deletion_failure(row, exc)
         except TelegramError as exc:
-            db.execute("UPDATE deletion_tasks SET attempts=attempts+1,last_error=? WHERE id=?", (str(exc)[:500], row["id"]))
+            record_deletion_failure(row, exc)
     db.commit()
+
+
+def record_deletion_failure(row, error):
+    attempts = row["attempts"] + 1
+    delay_seconds = min(3600, 60 * (2 ** min(attempts - 1, 6)))
+    retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)).isoformat()
+    db.execute(
+        "UPDATE deletion_tasks SET attempts=?,last_error=?,next_attempt_at=? WHERE id=?",
+        (attempts, str(error)[:500], retry_at, row["id"]),
+    )
+    if attempts >= MAX_DELETION_ATTEMPTS:
+        log.error("Deletion task %s exhausted %s automatic attempts; manual retry is required.",
+                  row["id"], MAX_DELETION_ATTEMPTS)
 
 
 def expire_sessions(hours=24):
@@ -974,6 +1000,12 @@ async def admin_callback(q, context, action, parts):
         result = await send_invitation(context, target, force=True)
         await edit_query(q, f"<h2>INVITATION DELIVERY</h2><p>Account <code>{target}</code></p><footer>{escape(result.upper())}</footer>", reply_markup=admin_back())
     elif action == "cleanup":
+        # An administrator-triggered retry explicitly re-queues exhausted tasks.
+        db.execute(
+            "UPDATE deletion_tasks SET attempts=0,next_attempt_at=? WHERE attempts>=?",
+            (now(), MAX_DELETION_ATTEMPTS),
+        )
+        db.commit()
         await retry_deletions(context)
         remaining = db.execute("SELECT COUNT(*) n FROM deletion_tasks").fetchone()["n"]
         await edit_query(q, f"<h2>PRIVACY CLEANUP</h2><p>Outstanding deletion tasks: <b>{remaining}</b></p>", reply_markup=admin_back())
