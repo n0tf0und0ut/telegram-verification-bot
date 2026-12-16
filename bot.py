@@ -828,15 +828,22 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "<h2>SUBMISSION PROCESSING</h2><p>Your materials are being delivered for review.</p>",
             reply_markup=main_menu(uid))
     elif status == "approved":
-        invite = db.execute("SELECT delivery_status FROM invite_links WHERE user_id=?", (uid,)).fetchone()
+        invite = db.execute(
+            "SELECT invite_link,expires_at,delivery_status FROM invite_links WHERE user_id=?",
+            (uid,),
+        ).fetchone()
         delivery = invite["delivery_status"] if invite else "pending"
-        message = (
-            "<h2>ACCESS APPROVED</h2><p>Your private invitation has been sent.</p>"
-            if delivery == "sent" else
-            "<h2>ACCESS APPROVED</h2><p>The administrator will share your invitation.</p>"
-            if delivery == "manual" else
-            "<h2>ACCESS APPROVED</h2><p>Invitation delivery is being resolved.</p>"
-        )
+        if invite and delivery == "sent" and datetime.fromisoformat(invite["expires_at"]) > datetime.now(timezone.utc):
+            message = (
+                "<h2>ACCESS APPROVED</h2><p>Your private invitation is ready. "
+                "It expires in 24 hours.</p>"
+                f"<p><a href=\"{escape(invite['invite_link'], quote=True)}\">Request entry to The Bus Stop</a></p>"
+                "<footer>Admission is matched to the Telegram account approved by the administrator.</footer>"
+            )
+        elif delivery == "manual":
+            message = "<h2>ACCESS APPROVED</h2><p>The administrator will share your invitation.</p>"
+        else:
+            message = "<h2>ACCESS APPROVED</h2><p>Your invitation is being prepared. Please check again shortly.</p>"
         await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
     elif status in ("rejected", "revoked", "expired"):
         message = {
