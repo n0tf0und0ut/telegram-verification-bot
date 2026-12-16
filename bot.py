@@ -1,4 +1,5 @@
 import asyncio
+import calendar
 import json
 import logging
 from html import escape
@@ -16,7 +17,7 @@ from telegram.ext import (
     Application, CallbackQueryHandler, ChatJoinRequestHandler,
     CommandHandler, ContextTypes, MessageHandler, filters,
 )
-from age_check import parse_dob_and_age
+from age_check import parse_dob_and_age, session_dob_is_eligible
 from admission import join_request_decision
 
 TOKEN = os.environ["BOT_TOKEN"]
@@ -437,6 +438,64 @@ def cancel_button():
     return InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="user:cancel")]])
 
 
+def dob_year_markup(page=2):
+    current_year = datetime.now(timezone.utc).date().year
+    page = max(0, min(int(page), 12))
+    newest = current_year - page * 10
+    years = [newest - offset for offset in range(10) if newest - offset >= current_year - 120]
+    rows = [
+        [InlineKeyboardButton(str(year), callback_data=f"user:dobyear:{year}:{page}")
+         for year in years[index:index + 5]]
+        for index in range(0, len(years), 5)
+    ]
+    navigation = []
+    if page > 0:
+        navigation.append(InlineKeyboardButton("Newer", callback_data=f"user:dobyears:{page - 1}"))
+    if newest - 10 >= current_year - 120:
+        navigation.append(InlineKeyboardButton("Older", callback_data=f"user:dobyears:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([InlineKeyboardButton("Cancel", callback_data="user:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def dob_month_markup(year, page=2):
+    names = list(calendar.month_name)[1:]
+    rows = [
+        [InlineKeyboardButton(names[index], callback_data=f"user:dobmonth:{index + 1}")
+         for index in range(start, min(start + 3, 12))]
+        for start in range(0, 12, 3)
+    ]
+    rows.append([InlineKeyboardButton("Back", callback_data=f"user:dobyears:{page}"),
+                 InlineKeyboardButton("Cancel", callback_data="user:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def dob_day_markup(year, month, page=2):
+    days = calendar.monthrange(year, month)[1]
+    rows = [
+        [InlineKeyboardButton(str(day), callback_data=f"user:dobday:{day}")
+         for day in range(start, min(start + 7, days + 1))]
+        for start in range(1, days + 1, 7)
+    ]
+    rows.append([InlineKeyboardButton("Back", callback_data="user:dobbackmonth"),
+                 InlineKeyboardButton("Cancel", callback_data="user:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def dob_year_text():
+    return "<h2>01 / 03</h2><h3>DATE OF BIRTH</h3><p>Select your birth year.</p>"
+
+
+def dob_month_text(year):
+    return f"<h2>01 / 03</h2><h3>DATE OF BIRTH</h3><p>Select your birth month · <b>{year}</b></p>"
+
+
+def dob_day_text(year, month):
+    return (f"<h2>01 / 03</h2><h3>DATE OF BIRTH</h3>"
+            f"<p>Select your birth day · <b>{calendar.month_name[month]} {year}</b></p>")
+
+
 async def edit_prompt(context, uid, payload, text, reply_markup=None):
     """Keep applicant progress in one editable bot message; recreate it if Telegram removed it."""
     message_id = payload.get("prompt_message_id")
@@ -456,8 +515,8 @@ async def edit_prompt(context, uid, payload, text, reply_markup=None):
 def consent_text():
     return (
         "<h2>THE BUS STOP</h2>"
-        "<p><b>PRIVATE COMMUNITY · 18+</b></p>"
-        "<p>Access is limited to adults aged 18 or over.</p>"
+        "<p><b>PRIVATE COMMUNITY · 21+</b></p>"
+        "<p>Access is limited to adults aged 21 or over.</p>"
         "<hr/>"
         "<h3>Before you begin</h3>"
         "<ul><li>Your date of birth</li>"
@@ -494,7 +553,7 @@ async def send_home(message, uid, edit=False):
     else:
         text = (
             "<h1>THE BUS STOP</h1>"
-            "<p><b>PRIVATE COMMUNITY · 18+</b></p>"
+            "<p><b>PRIVATE COMMUNITY · 21+</b></p>"
             "<hr/>"
             "<p>Access is by approval. Complete the age check privately in this chat. "
             "An administrator reviews every request.</p>"
@@ -771,8 +830,19 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stage, _ = get_session(uid)
         if stage == "consent":
             await edit_query(q, consent_text(), reply_markup=consent_markup())
-        elif stage == "dob":
-            await edit_query(q, "<h2>01 / 03</h2><h3>DATE OF BIRTH</h3><p>Enter your date of birth as <code>YYYY-MM-DD</code>.</p>", reply_markup=cancel_button())
+        elif stage in ("dob", "dob_year"):
+            save_session(uid, "dob_year", {"prompt_message_id": q.message.message_id, "year_page": 2})
+            await edit_query(q, dob_year_text(), reply_markup=dob_year_markup(2))
+        elif stage == "dob_month":
+            stage, payload = get_session(uid)
+            year = int(payload["dob_year"])
+            page = int(payload.get("year_page", 2))
+            await edit_query(q, dob_month_text(year), reply_markup=dob_month_markup(year, page))
+        elif stage == "dob_day":
+            stage, payload = get_session(uid)
+            year, month = int(payload["dob_year"]), int(payload["dob_month"])
+            page = int(payload.get("year_page", 2))
+            await edit_query(q, dob_day_text(year, month), reply_markup=dob_day_markup(year, month, page))
         elif stage == "license":
             await edit_query(q, "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>Send a clear image of the front of your driver's license.</p>", reply_markup=cancel_button())
         elif stage == "selfie":
@@ -785,12 +855,76 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await edit_query(q, "<h2>SESSION EXPIRED</h2><p>Start again from the main screen.</p>", reply_markup=main_menu(uid))
             return
         payload["prompt_message_id"] = q.message.message_id
-        save_session(uid, "dob", payload)
-        await edit_query(q, 
-            "<h2>01 / 03</h2><h3>DATE OF BIRTH</h3><p>"
-            "Enter your date of birth as <code>YYYY-MM-DD</code>.</p>"
-            "<footer>Example: 2000-04-23</footer>",
+        payload["year_page"] = 2
+        save_session(uid, "dob_year", payload)
+        await edit_query(q, dob_year_text(), reply_markup=dob_year_markup(2))
+    elif action == "dobyears":
+        page = int(parts[2])
+        stage, payload = get_session(uid)
+        if stage not in ("dob_year", "dob", "dob_month", "dob_day"):
+            await edit_query(q, "<h2>SESSION EXPIRED</h2><p>Start again from the main screen.</p>", reply_markup=main_menu(uid))
+            return
+        payload["year_page"] = page
+        save_session(uid, "dob_year", payload)
+        await edit_query(q, dob_year_text(), reply_markup=dob_year_markup(page))
+    elif action == "dobyear":
+        year, page = int(parts[2]), int(parts[3])
+        stage, payload = get_session(uid)
+        current_year = datetime.now(timezone.utc).date().year
+        if stage not in ("dob_year", "dob", "dob_month", "dob_day") or year < current_year - 120 or year > current_year:
+            await edit_query(q, "<h2>INVALID SELECTION</h2><p>Choose a birth year from the calendar.</p>", reply_markup=main_menu(uid))
+            return
+        payload["dob_year"] = year
+        payload["year_page"] = page
+        payload.pop("dob_month", None)
+        save_session(uid, "dob_month", payload)
+        await edit_query(q, dob_month_text(year), reply_markup=dob_month_markup(year, page))
+    elif action == "dobmonth":
+        stage, payload = get_session(uid)
+        if stage != "dob_month":
+            await edit_query(q, "<h2>SESSION EXPIRED</h2><p>Choose your birth year again.</p>", reply_markup=dob_year_markup())
+            return
+        month = int(parts[2])
+        if month < 1 or month > 12:
+            await edit_query(q, "<h2>INVALID SELECTION</h2><p>Choose a valid month.</p>", reply_markup=main_menu(uid))
+            return
+        payload["dob_month"] = month
+        save_session(uid, "dob_day", payload)
+        await edit_query(q, dob_day_text(int(payload["dob_year"]), month),
+                         reply_markup=dob_day_markup(int(payload["dob_year"]), month, int(payload.get("year_page", 2))))
+    elif action == "dobbackmonth":
+        stage, payload = get_session(uid)
+        if stage not in ("dob_day", "dob_month"):
+            await edit_query(q, dob_year_text(), reply_markup=dob_year_markup())
+            return
+        year, page = int(payload["dob_year"]), int(payload.get("year_page", 2))
+        save_session(uid, "dob_month", payload)
+        await edit_query(q, dob_month_text(year), reply_markup=dob_month_markup(year, page))
+    elif action == "dobday":
+        stage, payload = get_session(uid)
+        if stage != "dob_day":
+            await edit_query(q, "<h2>SESSION EXPIRED</h2><p>Choose your birth year again.</p>", reply_markup=dob_year_markup())
+            return
+        year, month, day = int(payload["dob_year"]), int(payload["dob_month"]), int(parts[2])
+        try:
+            dob = date(year, month, day)
+            dob_text = dob.strftime("%m/%d/%Y")
+            _, age = parse_dob_and_age(dob_text, datetime.now(timezone.utc).date())
+        except (ValueError, TypeError):
+            await edit_query(q, "<h2>INVALID DATE</h2><p>Choose a valid date.</p>", reply_markup=dob_day_markup(year, month))
+            return
+        if age < 21:
+            clear_session(uid)
+            set_user(uid, "rejected")
+            await edit_query(q, "<h2>AGE REQUIREMENT NOT MET</h2><p>Access is limited to people aged 21 or over.</p>", reply_markup=main_menu(uid))
+            return
+        payload["dob"] = dob_text
+        await edit_query(q,
+            "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>"
+            "Send a clear image of the <b>front</b> of your license. "
+            "The date of birth and ID photo must be readable.</p>",
             reply_markup=cancel_button())
+        save_session(uid, "license", payload)
     elif action == "cancel":
         clear_session(uid)
         await edit_query(q, "<h2>VERIFICATION CANCELLED</h2><p>No application was submitted.</p>", reply_markup=main_menu(uid))
@@ -873,33 +1007,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     stage, payload = get_session(uid)
-    if stage != "dob":
-        await send_ui_message(update.effective_chat.id, "<p>Use the buttons below to continue.</p>", reply_markup=main_menu(uid))
+    if stage == "dob":
+        payload["year_page"] = 2
+        save_session(uid, "dob_year", payload)
+        await edit_prompt(context, uid, payload, dob_year_text(), dob_year_markup(2))
         return
-    try:
-        dob, age = parse_dob_and_age(raw, datetime.now(timezone.utc).date())
-    except ValueError:
-        await delete_message_tracked(context, uid, update.message.message_id, "applicant_dob_invalid")
-        await edit_prompt(context, uid, payload,
-                          "<h3>DATE NOT RECOGNIZED</h3><p>Enter a real date in the format <code>YYYY-MM-DD</code>.</p>",
-                          cancel_button())
-        return
-    await delete_message_tracked(context, uid, update.message.message_id, "applicant_dob")
-    if age < 18:
-        clear_session(uid)
-        set_user(uid, "rejected")
-        await edit_prompt(context, uid, payload,
-                          "<h2>AGE REQUIREMENT NOT MET</h2><p>Access is limited to people aged 18 or over.</p>",
-                          main_menu(uid))
-        return
-    payload["dob"] = raw
-    await edit_prompt(
-        context, uid, payload,
-        "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>"
-        "Send a clear image of the <b>front</b> of your license. "
-        "The date of birth and ID photo must be readable.</p>",
-        cancel_button())
-    save_session(uid, "license", payload)
+    await send_ui_message(update.effective_chat.id, "<p>Use the buttons below to continue.</p>", reply_markup=main_menu(uid))
 
 
 async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, file_ref):
@@ -913,6 +1026,17 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     stage, payload = get_session(uid)
     if stage not in ("license", "selfie"):
         await send_ui_message(update.effective_chat.id, "<p>Use the buttons below to begin verification.</p>", reply_markup=main_menu(uid))
+        return
+    # Revalidate every resumed upload session against the current 21+ rule.
+    # Legacy sessions used YYYY-MM-DD and are intentionally invalidated so they
+    # cannot bypass the new age gate after an upgrade.
+    if not session_dob_is_eligible(payload.get("dob"), datetime.now(timezone.utc).date()):
+        clear_session(uid)
+        await send_ui_message(
+            uid,
+            "<h2>VERIFICATION UPDATE</h2><p>Age requirements have changed. Restart verification and select your date of birth again.</p>",
+            reply_markup=main_menu(uid),
+        )
         return
     if stage == "license":
         payload["license_file"] = file_ref
@@ -1005,6 +1129,11 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def startup_maintenance(app):
+    # Hide the command menu; the platform's built-in Start action still bootstraps private chats.
+    try:
+        await telegram_api("setMyCommands", {"commands": []})
+    except TelegramError:
+        log.exception("Could not clear the bot command menu")
     db.execute("DELETE FROM settings WHERE key IN ('verification_channel_id','verification_post_id')")
     db.commit()
     expired = expire_sessions(24)
