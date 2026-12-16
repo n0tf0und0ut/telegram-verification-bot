@@ -173,7 +173,7 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ids, [8301, 8302, 8303])
         fallback.assert_awaited_once()
         self.assertEqual(fallback.await_args.args[0], 10001)
-        self.assertEqual(fallback.await_args.kwargs["reply_markup"], keyboard)
+        self.assertEqual(fallback.await_args.args[2], keyboard)
 
     async def test_mixed_review_uploads_are_normalized_to_document_album(self):
         class Download:
