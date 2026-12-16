@@ -283,12 +283,12 @@ async def admin_callback(q, context, action, parts):
             return
         status = "approved" if action == "approve" else "rejected"
         keep = bool(row["keep_review"])
+        if not keep:
+            await delete_review_messages(context, applicant)
         set_user(applicant, status, [] if not keep else None)
         await context.bot.send_message(
             ADMIN_ID, f"Applicant {applicant}: {status.upper()}.",
             reply_markup=admin_back())
-        if not keep:
-            await delete_review_messages(context, applicant)
         try:
             if status == "approved":
                 link = await make_request_link(context)
