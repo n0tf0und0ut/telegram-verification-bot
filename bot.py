@@ -72,7 +72,7 @@ def rich_reply_markup(markup):
 
 
 def rich_content(html):
-    return html.replace("\\r\\n", "\\n").replace("\\n", "<br/>")
+    return html.replace("\r\n", "\n").replace("\n", "<br/>")
 
 
 async def send_ui_message(chat_id, html, reply_markup=None):
