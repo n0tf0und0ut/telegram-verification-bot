@@ -25,6 +25,7 @@ db = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.execute("PRAGMA journal_mode=WAL")
 db.execute("PRAGMA foreign_keys=ON")
+db.execute("PRAGMA secure_delete=ON")
 db.executescript("""
 CREATE TABLE IF NOT EXISTS users (
  user_id INTEGER PRIMARY KEY, status TEXT NOT NULL DEFAULT 'new',
@@ -130,7 +131,10 @@ async def retry_deletions(context, limit=100):
 def expire_sessions(hours=24):
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
     cur = db.execute("DELETE FROM sessions WHERE updated_at < ?", (cutoff,))
+    db.execute("DELETE FROM invite_links WHERE expires_at < ?", (now(),))
+    db.execute("DELETE FROM audit_events WHERE created_at < ?", ((datetime.now(timezone.utc) - timedelta(days=365)).isoformat(),))
     db.commit()
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return cur.rowcount
 
 
@@ -179,7 +183,7 @@ def main_menu(uid):
     status = get_status(uid)
     stage, _ = get_session(uid)
     buttons = []
-    if status == "new":
+    if status in ("new", "expired"):
         buttons.append([InlineKeyboardButton(
             "Continue verification" if stage else "Start verification",
             callback_data="user:resume" if stage else "user:start")])
@@ -263,10 +267,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Your application is awaiting review.", reply_markup=main_menu(uid))
     elif status == "approved":
         await update.message.reply_text("Your application is approved. Your invitation was sent when the administrator approved it.", reply_markup=main_menu(uid))
-    elif status in ("rejected", "revoked"):
-        await update.message.reply_text(
-            "Your application was not approved." if status == "rejected" else "Your access authorization has been revoked.",
-            reply_markup=main_menu(uid))
+    elif status in ("rejected", "revoked", "expired"):
+        message = {"rejected": "Your application was not approved.", "revoked": "Your access authorization has been revoked.", "expired": "Your previous application expired. You can submit a new one."}[status]
+        await update.message.reply_text(message, reply_markup=main_menu(uid))
     else:
         if context.args and context.args[0] == "verify":
             clear_session(uid)
@@ -322,7 +325,17 @@ async def invitation_for(context, uid):
 async def send_invitation(context, uid):
     if get_status(uid) != "approved":
         raise ValueError("Only approved accounts can receive invitations.")
-    link = await invitation_for(context, uid)
+    try:
+        link = await invitation_for(context, uid)
+    except TelegramError as exc:
+        log.exception("Could not create invitation for approved account %s", uid)
+        try:
+            await context.bot.send_message(ADMIN_ID,
+                f"ALERT · Account {uid} is approved, but invite creation failed. Use Resend invite after fixing channel permissions.")
+        except TelegramError:
+            log.exception("Could not alert administrator about invite creation failure")
+        audit(ADMIN_ID, uid, "invitation_creation_failed", str(exc)[:500])
+        return "creation_failed"
     try:
         await context.bot.send_message(uid,
             "VERIFICATION APPROVED\\n\\nRequest entry to The Bus Stop using this private invitation within 24 hours:\\n"
@@ -331,10 +344,13 @@ async def send_invitation(context, uid):
         return "sent"
     except TelegramError as exc:
         log.exception("Could not deliver invitation to applicant %s", uid)
-        await context.bot.send_message(ADMIN_ID,
-            f"Invitation delivery to {uid} failed. Relay this controlled join-request link manually:\\n{link}")
+        try:
+            await context.bot.send_message(ADMIN_ID,
+                f"Invitation delivery to {uid} failed. Relay this controlled join-request link manually:\\n{link}")
+        except TelegramError:
+            log.exception("Could not deliver invitation fallback to administrator")
         audit(ADMIN_ID, uid, "invitation_delivery_failed", str(exc)[:500])
-        return "failed"
+        return "delivery_failed"
 
 
 async def begin_verification(q, uid):
@@ -495,6 +511,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "approved": "Your application is approved. Your invitation was sent when approved.",
             "rejected": "Your application was not approved.",
             "revoked": "Your access authorization has been revoked.",
+            "expired": "Your previous application expired. You can submit a new one.",
         }
         await q.edit_message_text("APPLICATION STATUS\n\n" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
     elif action == "delete":
