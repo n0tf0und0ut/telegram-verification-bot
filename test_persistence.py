@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 import json
 import httpx
 import os
@@ -20,7 +21,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, acquire_worker_lock, edit_ui_message)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, acquire_worker_lock, edit_ui_message)
 
 
 def open_secondary_connection():
@@ -364,11 +365,69 @@ class InvitationDeliveryTests(unittest.IsolatedAsyncioTestCase):
         with patch("bot.telegram_api", AsyncMock(return_value={"message_id": 3000})):
             result = await send_invitation(SimpleNamespace(bot=FakeBot()), user_id)
         row = db.execute(
-            "SELECT invite_link,delivery_status FROM invite_links WHERE user_id=?",
+            "SELECT invite_link,delivery_status,notification_status FROM invite_links WHERE user_id=?",
             (user_id,),
         ).fetchone()
         self.assertEqual(result, "sent")
-        self.assertEqual((row["invite_link"], row["delivery_status"]), ("https://t.me/+unit-test", "sent"))
+        self.assertEqual(
+            (row["invite_link"], row["delivery_status"], row["notification_status"]),
+            ("https://t.me/+unit-test", "sent", "sent"),
+        )
+        with patch("bot.telegram_api", AsyncMock()) as repeated_api:
+            self.assertEqual(await send_invitation(SimpleNamespace(bot=FakeBot()), user_id), "already_sent")
+            repeated_api.assert_not_awaited()
+        db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+
+
+    async def test_notification_failure_is_separate_and_explicitly_retryable(self):
+        user_id = 799991236
+        set_user(user_id, "approved", [], source="application")
+        db.execute(
+            "INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status,notification_status) "
+            "VALUES(?,?,?,?,?,?)",
+            (user_id, "https://t.me/+notify-test",
+             (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
+             now(), "sent", "pending"),
+        )
+        db.commit()
+        with patch("bot.send_ui_message", AsyncMock(side_effect=TelegramError("blocked by user"))) as failed:
+            result = await send_approval_notification(user_id)
+        row = db.execute(
+            "SELECT delivery_status,notification_status FROM invite_links WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+        self.assertEqual(result, "failed")
+        self.assertEqual((row["delivery_status"], row["notification_status"]), ("sent", "failed"))
+        failed.assert_awaited_once()
+        with patch("bot.send_ui_message", AsyncMock()) as retried:
+            self.assertEqual(await send_approval_notification(user_id, force=True), "sent")
+            retried.assert_awaited_once()
+        row = db.execute(
+            "SELECT delivery_status,notification_status FROM invite_links WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+        self.assertEqual((row["delivery_status"], row["notification_status"]), ("sent", "sent"))
+        db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+    async def test_notification_sending_state_prevents_automatic_duplicate(self):
+        user_id = 799991237
+        set_user(user_id, "approved", [], source="application")
+        db.execute(
+            "INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status,notification_status) "
+            "VALUES(?,?,?,?,?,?)",
+            (user_id, "https://t.me/+ambiguous-test",
+             (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
+             now(), "sent", "sending"),
+        )
+        db.commit()
+        with patch("bot.send_ui_message", AsyncMock()) as sender:
+            self.assertEqual(await send_approval_notification(user_id), "in_progress")
+            sender.assert_not_awaited()
         db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.commit()
