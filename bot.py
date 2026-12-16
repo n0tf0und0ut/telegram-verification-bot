@@ -1582,17 +1582,17 @@ async def admin_callback(q, context, action, parts):
             "access_revoked": "Access revoked",
             "member_banned": "Member banned",
             "member_unbanned": "Member unbanned",
-            "trusted_authorized": "Account authorized",
+            "trusted_authorized": "Legacy authorization",
             "invitation_published": "Invitation issued",
             "invitation_delivery_failed": "Invitation delivery failed",
             "application_expired": "Application expired",
         }
-        body = ("<hr/>" + "".join(
+        body = "".join(
             f"<p><b>{escape(labels.get(r['event'], r['event'].replace('_', ' ').title()))}</b>"
-            f"<br/>{member_label(r['target_id'])}"
-            f"<br/><i>{escape(r['created_at'][:16].replace('T', ' '))} UTC</i></p>"
+            f" · {member_label(r['target_id'])}"
+            f" <i>— {escape(r['created_at'][:16].replace('T', ' '))} UTC</i></p>"
             for r in rows
-        )) if rows else "<p>No activity recorded on this page.</p>"
+        ) if rows else "<p>No activity recorded on this page.</p>"
         nav = []
         if page > 0:
             nav.append(InlineKeyboardButton("Newer", callback_data=f"admin:audit:{page-1}"))
