@@ -45,3 +45,21 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m unittest discover -v
       - run: python -m py_compile bot.py age_check.py admission.py
+
+  name-ui-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      BOT_TOKEN: "123456:TEST_TOKEN"
+      ADMIN_ID: "10001"
+      CHANNEL_ID: "-1001234567890"
+      ALLOW_SQLITE: "true"
+      DB_PATH: /tmp/name-ui-tests.sqlite3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m unittest test_z_name_based_admin_and_start -v
+      - run: python -m py_compile bot.py test_z_name_based_admin_and_start.py
