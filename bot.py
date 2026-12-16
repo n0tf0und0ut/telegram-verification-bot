@@ -557,16 +557,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         dob, age = parse_dob_and_age(raw, datetime.now(timezone.utc).date())
     except ValueError:
-        try:
-            await update.message.delete()
-        except TelegramError:
-            log.warning("Could not delete invalid DOB message from user %s", uid)
+        await delete_message_tracked(context, uid, update.message.message_id, "applicant_dob_invalid")
         await update.effective_chat.send_message("Enter a valid date in YYYY-MM-DD format.", reply_markup=cancel_button())
         return
-    try:
-        await update.message.delete()
-    except TelegramError:
-        log.warning("Could not delete DOB message from user %s", uid)
+    await delete_message_tracked(context, uid, update.message.message_id, "applicant_dob")
     if age < 18:
         clear_session(uid)
         set_user(uid, "rejected")
