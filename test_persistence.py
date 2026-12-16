@@ -31,7 +31,7 @@ def secondary_execute(connection, sql, params=()):
     return connection.execute(sql, params)
 
 
-class ApplicantInterfaceTests(unittest.TestCase):
+class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
     def test_consent_screen_has_clear_hierarchy_and_minimal_disclosure(self):
         text = consent_text()
         self.assertIn("<b>AGE VERIFICATION</b>", text)
