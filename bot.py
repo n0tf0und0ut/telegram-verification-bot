@@ -167,7 +167,15 @@ async def edit_ui_message(chat_id, message_id, html, reply_markup=None):
     markup = rich_reply_markup(reply_markup)
     if markup is not None:
         payload["reply_markup"] = markup
-    return await telegram_api("editMessageText", payload)
+    try:
+        return await telegram_api("editMessageText", payload)
+    except TelegramError as exc:
+        # Telegram treats an identical edit as an error. For button-driven
+        # navigation this is an expected idempotent no-op, not a failed action.
+        if "message is not modified" in str(exc).lower():
+            log.debug("Skipped unchanged Telegram message edit for chat %s message %s", chat_id, message_id)
+            return None
+        raise
 
 
 async def edit_query(query, html, reply_markup=None):
@@ -1363,7 +1371,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await send_ui_message(ADMIN_ID,
                 f"<h3>BUTTON ACTION FAILED</h3><p><code>{escape((query.data or 'unknown')[:80])}</code></p>"
-                f"<footer>{escape(type(exc).__name__)}</footer>")
+                f"<footer>{escape(type(exc).__name__)}"
+                + (": " + escape(str(exc).replace(TOKEN, "[redacted]")[:240])
+                   if isinstance(exc, TelegramError) else "") + "</footer>")
         except Exception:
             log.exception("Could not alert administrator about button failure")
 
