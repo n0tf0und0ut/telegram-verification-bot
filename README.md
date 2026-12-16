@@ -12,7 +12,7 @@ The deep link opens the bot directly at the consent screen. The interface uses r
 
 1. Review the age requirement and submission requirements.
 2. Tap **Continue**.
-3. Enter date of birth in `MM/DD/YYYY` format.
+3. Select the birth year, month, and day using inline buttons; no date typing is required.
 4. Upload the front of the driver's license.
 5. Upload a selfie.
 6. Receive a private status update after manual review.
