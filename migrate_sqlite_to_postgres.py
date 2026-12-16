@@ -32,6 +32,10 @@ SCHEMA = [
         user_id BIGINT PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
         updated_at TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending'
     )""",
+    """CREATE TABLE IF NOT EXISTS community_removal_tasks (
+        user_id BIGINT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT, created_at TEXT NOT NULL, next_attempt_at TEXT NOT NULL DEFAULT ''
+    )""",
     """CREATE TABLE IF NOT EXISTS audit_events (
         id BIGSERIAL PRIMARY KEY, actor_id BIGINT NOT NULL, target_id BIGINT NOT NULL,
         event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL
@@ -127,6 +131,21 @@ def migrate(sqlite_path, database_url):
                         (row["user_id"], row["invite_link"], row["expires_at"], row["updated_at"], delivery_status),
                     )
                 counts["invite_links"] = len(rows)
+
+            if table_exists(source, "community_removal_tasks"):
+                cols = {r["name"] for r in source.execute("PRAGMA table_info(community_removal_tasks)")}
+                rows = source.execute("SELECT * FROM community_removal_tasks").fetchall()
+                for row in rows:
+                    cur.execute(
+                        """INSERT INTO community_removal_tasks(user_id,attempts,last_error,created_at,next_attempt_at)
+                           VALUES(%s,%s,%s,%s,%s) ON CONFLICT(user_id) DO NOTHING""",
+                        (row["user_id"],
+                         row["attempts"] if "attempts" in cols else 0,
+                         row["last_error"] if "last_error" in cols else None,
+                         row["created_at"],
+                         row["next_attempt_at"] if "next_attempt_at" in cols else ""),
+                    )
+                counts["community_removal_tasks"] = len(rows)
 
             if table_exists(source, "audit_events"):
                 cols = {r["name"] for r in source.execute("PRAGMA table_info(audit_events)")}
