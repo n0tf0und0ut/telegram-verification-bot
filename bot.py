@@ -266,9 +266,10 @@ async def admin_actions(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("This application is no longer pending.", show_alert=True)
         return
     status = "approved" if action == "approve" else "rejected"
-    set_user(uid, status)
     await q.answer("Approved" if action == "approve" else "Rejected")
+    # Delete using the persisted message IDs before set_user clears that list.
     await delete_review_messages(context, uid)
+    set_user(uid, status)
     try:
         await q.edit_message_reply_markup(reply_markup=None)
     except Exception:
