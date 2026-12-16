@@ -825,8 +825,15 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Continue verification in a private chat with the bot.")
         return
     if doc.mime_type not in {"image/jpeg", "image/png", "image/webp"} or (doc.file_size and doc.file_size > 10 * 1024 * 1024):
-        await delete_message_tracked(context, update.effective_user.id, update.message.message_id, "rejected_identity_document")
-        await update.message.reply_text("<b>FILE NOT ACCEPTED</b>\nSend a JPEG, PNG, or WEBP image up to 10 MB.", reply_markup=cancel_button())
+        uid = update.effective_user.id
+        await delete_message_tracked(context, uid, update.message.message_id, "rejected_identity_document")
+        stage, payload = get_session(uid)
+        await edit_prompt(
+            context, uid, payload,
+            "<b>FILE NOT ACCEPTED</b>\nSend a JPEG, PNG, or WEBP image up to 10 MB.",
+            cancel_button() if stage in ("license", "selfie") else main_menu(uid))
+        if stage:
+            save_session(uid, stage, payload)
         return
     await process_upload(update, context, {"kind": "document", "file_id": doc.file_id})
 
