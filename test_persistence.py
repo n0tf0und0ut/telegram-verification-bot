@@ -18,7 +18,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router, transition_user, process_upload, withdraw_application)
+from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router, transition_user, process_upload, withdraw_application, revoke_account)
 
 
 def open_secondary_connection():
@@ -813,6 +813,93 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_status(uid), "approved")
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
+
+class RevocationSafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_revocation_claims_denial_before_external_cleanup(self):
+        user_id = 799993001
+        set_user(user_id, "approved", [99101])
+        db.execute(
+            "INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status) "
+            "VALUES(?,?,?,?,?)",
+            (user_id, "https://t.me/+revocation-test", "2099-01-01T00:00:00+00:00", now(), "sent"),
+        )
+        db.commit()
+
+        class FakeBot:
+            def __init__(self):
+                self.revoked = []
+                self.banned = []
+                self.unbanned = []
+
+            async def revoke_chat_invite_link(self, chat_id, invite_link):
+                self.revoked.append((chat_id, invite_link))
+
+            async def ban_chat_member(self, chat_id, user_id):
+                self.banned.append((chat_id, user_id))
+
+            async def unban_chat_member(self, chat_id, user_id, only_if_banned=True):
+                self.unbanned.append((chat_id, user_id, only_if_banned))
+
+        fake = FakeBot()
+        context = SimpleNamespace(bot=fake)
+
+        async def verify_revoked_before_cleanup(_context, target):
+            self.assertEqual(target, user_id)
+            self.assertEqual(get_status(target), "revoked")
+
+        with patch("bot.delete_review_messages", side_effect=verify_revoked_before_cleanup):
+            result = await revoke_account(context, user_id)
+
+        self.assertEqual(result, {"status": "revoked", "removed": True, "invite_revoked": True})
+        self.assertEqual(fake.revoked, [(CHANNEL_ID, "https://t.me/+revocation-test")])
+        self.assertEqual(fake.banned, [(CHANNEL_ID, user_id)])
+        self.assertEqual(fake.unbanned, [(CHANNEL_ID, user_id, True)])
+        self.assertIsNone(db.execute("SELECT user_id FROM invite_links WHERE user_id=?", (user_id,)).fetchone())
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+    async def test_revocation_losing_state_race_does_not_start_cleanup(self):
+        user_id = 799993002
+        set_user(user_id, "approved", [99102])
+        context = SimpleNamespace(bot=SimpleNamespace())
+        with patch("bot.transition_user", return_value=False), \\
+             patch("bot.delete_review_messages", AsyncMock()) as deletion:
+            result = await revoke_account(context, user_id)
+        self.assertEqual(result["status"], "changed")
+        deletion.assert_not_awaited()
+        self.assertEqual(get_status(user_id), "approved")
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+    async def test_failed_invite_revocation_keeps_record_but_denies_admission(self):
+        user_id = 799993003
+        set_user(user_id, "approved", [])
+        db.execute(
+            "INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status) "
+            "VALUES(?,?,?,?,?)",
+            (user_id, "https://t.me/+revocation-failure", "2099-01-01T00:00:00+00:00", now(), "sent"),
+        )
+        db.commit()
+
+        class FakeBot:
+            async def revoke_chat_invite_link(self, chat_id, invite_link):
+                raise TelegramError("simulated Telegram failure")
+
+            async def ban_chat_member(self, chat_id, user_id):
+                return True
+
+            async def unban_chat_member(self, chat_id, user_id, only_if_banned=True):
+                return True
+
+        with patch("bot.delete_review_messages", AsyncMock()):
+            result = await revoke_account(SimpleNamespace(bot=FakeBot()), user_id)
+        self.assertFalse(result["invite_revoked"])
+        self.assertEqual(get_status(user_id), "revoked")
+        self.assertIsNotNone(db.execute("SELECT user_id FROM invite_links WHERE user_id=?", (user_id,)).fetchone())
+        db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
 
 if __name__ == "__main__":
     unittest.main()
