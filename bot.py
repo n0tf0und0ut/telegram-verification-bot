@@ -423,8 +423,21 @@ async def admin_callback(q, context, action, parts):
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
     elif action == "approved":
         rows = db.execute("SELECT user_id,source FROM users WHERE status='approved' ORDER BY updated_at DESC LIMIT 30").fetchall()
-        body = "\n".join(f"• {r['user_id']} · {r['source']}" for r in rows) or "No approved accounts."
-        await q.edit_message_text("APPROVED ACCOUNTS\n\n" + body, reply_markup=admin_back())
+        buttons = [[InlineKeyboardButton(f"Resend invite · {r['user_id']}", callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
+        buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
+        body = "\\n".join(f"• {r['user_id']} · {r['source']}" for r in rows) or "No approved accounts."
+        await q.edit_message_text("APPROVED ACCOUNTS\\n\\n" + body, reply_markup=InlineKeyboardMarkup(buttons))
+    elif action == "resend":
+        target = int(parts[2])
+        if get_status(target) != "approved":
+            await q.edit_message_text("That account is not currently approved.", reply_markup=admin_back())
+            return
+        result = await send_invitation(context, target)
+        await q.edit_message_text(f"Invitation delivery to {target}: {result.upper()}.", reply_markup=admin_back())
+    elif action == "cleanup":
+        await retry_deletions(context)
+        remaining = db.execute("SELECT COUNT(*) n FROM deletion_tasks").fetchone()["n"]
+        await q.edit_message_text(f"Cleanup retry finished. Outstanding deletion tasks: {remaining}.", reply_markup=admin_back())
     elif action == "stats":
         rows = db.execute("SELECT status,COUNT(*) n FROM users GROUP BY status").fetchall()
         body = "\n".join(f"{r['status']}: {r['n']}" for r in rows) or "No records."
@@ -492,10 +505,11 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await delete_review_messages(context, uid)
         clear_session(uid)
         if row:
-            set_user(uid, "new", [])
+            remaining = json.loads(get_user(uid)["review_message_ids"] or "[]")
+            set_user(uid, "new", remaining)
         await q.edit_message_text(
-            "The bot cleared your pending application state and attempted to delete administrator review messages. "
-            "Telegram or separately saved copies may remain outside the bot's control.",
+            "Your application state was cleared. Failed Telegram deletions are queued for automatic retry. "
+            "Telegram copies, screenshots, downloads, or administrator-saved copies may remain outside the bot's control.",
             reply_markup=main_menu(uid))
 
 
@@ -513,10 +527,18 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if stage == "admin_allow":
                 await delete_review_messages(context, target)
                 set_user(target, "approved", [], source="trusted_exception")
-                await update.message.reply_text(f"Account {target} is authorized as a trusted exception. They do not need to start or message the bot.", reply_markup=admin_menu())
+                audit(uid, target, "trusted_authorized")
+                link = await invitation_for(context, target)
+                await update.message.reply_text(
+                    f"Account {target} is authorized as a trusted exception. They do not need to start or message the bot. "
+                    f"Send them this controlled join-request link yourself (valid 24 hours):\\n{link}",
+                    reply_markup=admin_menu())
             else:
                 await delete_review_messages(context, target)
                 set_user(target, "revoked", [], source="revoked")
+                db.execute("DELETE FROM invite_links WHERE user_id=?", (target,))
+                db.commit()
+                audit(uid, target, "access_revoked")
                 try:
                     await context.bot.ban_chat_member(CHANNEL_ID, target)
                     await context.bot.unban_chat_member(CHANNEL_ID, target, only_if_banned=True)
@@ -557,7 +579,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Make sure the date of birth and ID photo are readable.", reply_markup=cancel_button())
 
 
-async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, file_ref):
     uid = update.effective_user.id
     if is_admin(uid):
         return
@@ -565,21 +587,20 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if stage not in ("license", "selfie"):
         await update.message.reply_text("Use the buttons below to begin verification.", reply_markup=main_menu(uid))
         return
-    file_id = update.message.photo[-1].file_id
-    try:
-        await update.message.delete()
-    except TelegramError:
-        log.warning("Could not delete submitted photo message from user %s", uid)
+    await delete_message_tracked(context, uid, update.message.message_id, "applicant_identity_upload")
     if stage == "license":
-        payload["license_file_id"] = file_id
+        payload["license_file"] = file_ref
         save_session(uid, "selfie", payload)
         await update.effective_chat.send_message(
-            "STEP 3 OF 3 · SELFIE\n\nSend a clear, recent selfie with your face fully visible. "
-            "Do not use filters or sunglasses.", reply_markup=cancel_button())
+            "STEP 3 OF 3 · SELFIE\\n\\nSend a clear, recent selfie with your face fully visible. "
+            "You may send it as a photo or as an image file to preserve original quality.",
+            reply_markup=cancel_button())
         return
-    license_id = payload.get("license_file_id")
+    license_file = payload.get("license_file")
+    if not license_file and payload.get("license_file_id"):
+        license_file = {"kind": "photo", "file_id": payload["license_file_id"]}
     dob = payload.get("dob")
-    if not license_id or not dob:
+    if not license_file or not dob:
         clear_session(uid)
         await update.effective_chat.send_message("Your submission session is incomplete. Start again from the menu.", reply_markup=main_menu(uid))
         return
@@ -588,35 +609,54 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     review_ids = []
     try:
         m = await context.bot.send_message(
-            ADMIN_ID,
-            "NEW 18+ VERIFICATION\n\n"
-            f"Name: {user.full_name}\nUsername: {username}\nTelegram ID: {uid}\n"
-            f"Date of birth entered: {dob}\n\n"
+            ADMIN_ID, "NEW 18+ VERIFICATION\\n\\n"
+            f"Name: {user.full_name}\\nUsername: {username}\\nTelegram ID: {uid}\\n"
+            f"Date of birth entered: {dob}\\n\\n"
             "Compare the DOB with the license and selfie. Manual review only; authenticity is not verified.")
         review_ids.append(m.message_id)
-        m = await context.bot.send_photo(ADMIN_ID, license_id, caption=f"LICENSE FRONT · Applicant {uid}")
-        review_ids.append(m.message_id)
+        for label, asset in (("LICENSE FRONT", license_file), ("SELFIE", file_ref)):
+            if asset["kind"] == "document":
+                m = await context.bot.send_document(ADMIN_ID, asset["file_id"], caption=f"{label} · Applicant {uid}")
+            else:
+                m = await context.bot.send_photo(ADMIN_ID, asset["file_id"], caption=f"{label} · Applicant {uid}")
+            review_ids.append(m.message_id)
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}"),
              InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
         ])
-        m = await context.bot.send_photo(ADMIN_ID, file_id, caption=f"SELFIE · Applicant {uid}", reply_markup=keyboard)
-        review_ids.append(m.message_id)
+        try:
+            await context.bot.edit_message_caption(chat_id=ADMIN_ID, message_id=review_ids[-1],
+                caption=f"SELFIE · Applicant {uid}", reply_markup=keyboard)
+        except TelegramError:
+            log.exception("Could not attach decision buttons to applicant %s selfie", uid)
+            m = await context.bot.send_message(ADMIN_ID, f"Decision controls for applicant {uid}:",
+                reply_markup=keyboard)
+            review_ids.append(m.message_id)
         set_user(uid, "pending", review_ids)
         clear_session(uid)
+        audit(uid, uid, "application_submitted")
         await update.effective_chat.send_message(
-            "APPLICATION SUBMITTED\n\nYour materials were sent privately for manual review. "
-            "You will receive a message when a decision is made.",
-            reply_markup=main_menu(uid))
+            "APPLICATION SUBMITTED\\n\\nYour materials were sent privately for manual review. "
+            "You will receive a message when a decision is made.", reply_markup=main_menu(uid))
     except TelegramError:
         log.exception("Could not submit review for applicant %s", uid)
         for mid in review_ids:
-            try:
-                await context.bot.delete_message(ADMIN_ID, mid)
-            except TelegramError:
-                pass
-        await update.effective_chat.send_message("Submission could not be delivered. Your application was not marked pending. Please retry later.", reply_markup=main_menu(uid))
+            await delete_message_tracked(context, ADMIN_ID, mid, f"failed_submission:{uid}")
+        await update.effective_chat.send_message(
+            "Submission could not be delivered. Your application was not marked pending. Please retry later.",
+            reply_markup=main_menu(uid))
 
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await process_upload(update, context, {"kind": "photo", "file_id": update.message.photo[-1].file_id})
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    doc = update.message.document
+    if doc.mime_type not in {"image/jpeg", "image/png", "image/webp"} or (doc.file_size and doc.file_size > 10 * 1024 * 1024):
+        await update.message.reply_text("Send a JPEG, PNG, or WEBP image no larger than 10 MB.", reply_markup=cancel_button())
+        return
+    await process_upload(update, context, {"kind": "document", "file_id": doc.file_id})
 
 
 async def publish_verification_lobby(context, channel_id):
@@ -686,6 +726,11 @@ async def handle_bot_membership(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def refresh_lobby_on_startup(app):
+    expired = expire_sessions(24)
+    if expired:
+        log.info("Expired %s abandoned verification sessions.", expired)
+    await retry_deletions(app)
+    app.create_task(maintenance_loop(app))
     channel_id = get_setting("verification_channel_id")
     if not channel_id:
         return
@@ -693,6 +738,31 @@ async def refresh_lobby_on_startup(app):
         await publish_verification_lobby(app, int(channel_id))
     except TelegramError:
         log.exception("Could not refresh verification lobby post at startup")
+
+
+async def maintenance_loop(app):
+    while True:
+        await asyncio.sleep(900)
+        try:
+            expired = expire_sessions(24)
+            await retry_deletions(app)
+            if expired:
+                log.info("Expired %s abandoned verification sessions.", expired)
+        except Exception:
+            log.exception("Scheduled privacy maintenance failed")
+            try:
+                await app.bot.send_message(ADMIN_ID, "ALERT · Scheduled privacy cleanup failed. Check service logs.")
+            except TelegramError:
+                pass
+
+
+async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    log.error("Unhandled bot exception", exc_info=context.error)
+    try:
+        await context.bot.send_message(ADMIN_ID,
+            f"BOT ERROR · {type(context.error).__name__}: {str(context.error)[:700]}")
+    except TelegramError:
+        log.exception("Could not deliver error alert to administrator")
 
 
 async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -720,7 +790,9 @@ def main():
     app.add_handler(ChatMemberHandler(handle_bot_membership, ChatMemberHandler.MY_CHAT_MEMBER))
     app.post_init = refresh_lobby_on_startup
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.Document.IMAGE, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_error_handler(handle_error)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
