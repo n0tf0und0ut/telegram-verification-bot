@@ -18,7 +18,7 @@ The deep link opens the bot directly at the consent screen. The interface uses r
 6. Receive a private status update after manual review.
 7. If approved, receive a 24-hour join-request invitation.
 
-The applicant flow uses one persistent, edited Telegram Rich Message with a simple text hierarchy, limited dividers, and neutral inline buttons. Applicants can resume an in-progress request from the main menu.
+The applicant flow uses ordinary Telegram messages with native formatting entities, matching the Daily Bulletin bot's formatting approach: bold section headings, selective emphasis, deliberate paragraph spacing, and neutral inline buttons. No Rich Message API or colored button styles are used. Applicants can resume an in-progress request from the main menu.
 
 Images may be sent as photos or as image documents. Accepted document formats are JPEG, PNG, and WEBP, up to 10 MB. Documents are forwarded as documents so Telegram does not recompress them.
 
@@ -105,7 +105,7 @@ The migration preserves account statuses, active sessions, outstanding deletion 
 
 ## Interface implementation
 
-The project uses the Telegram Bot API Rich Message endpoints (`sendRichMessage` and `editMessageText` with `rich_message`) for the applicant and administrator interface. The pinned `python-telegram-bot` library still handles long polling, updates, media, and chat administration; HTTPX calls the newer Rich Message endpoints directly. Inline buttons use Telegram's default neutral styling; no primary, success, or danger color styles are applied.
+The applicant and administrator interface uses the standard Telegram Bot API `sendMessage` and `editMessageText` methods with native message entities. Existing HTML message templates are converted to plain text plus Telegram formatting entities before sending. Inline buttons use Telegram's default neutral styling; no primary, success, or danger color styles are applied. The same restrained formatting approach is used by the Daily Bulletin bot.
 
 ## Tests
 
