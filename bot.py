@@ -396,7 +396,7 @@ async def invitation_for(context, uid):
             pass
     link = await make_request_link(context)
     expiry = datetime.now(timezone.utc) + timedelta(hours=24)
-    db.execute("""INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at)
+    db.execute("""INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status)
         VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET invite_link=excluded.invite_link,
         expires_at=excluded.expires_at,updated_at=excluded.updated_at,delivery_status='pending'""",
         (uid, link.invite_link, expiry.isoformat(), now(), "pending"))
