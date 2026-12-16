@@ -596,13 +596,11 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif stage == "selfie":
             await q.edit_message_text("<b>03 / 03</b>  ·  <b>SELFIE</b>\n\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
         else:
-            await q.edit_message_text("<b>NO ACTIVE SESSION</b>
-Start a new verification from the main screen.", reply_markup=main_menu(uid))
+            await q.edit_message_text("<b>NO ACTIVE SESSION</b>\nStart a new verification from the main screen.", reply_markup=main_menu(uid))
     elif action == "consent":
         stage, payload = get_session(uid)
         if stage != "consent":
-            await q.edit_message_text("<b>SESSION EXPIRED</b>
-Start again from the main screen.", reply_markup=main_menu(uid))
+            await q.edit_message_text("<b>SESSION EXPIRED</b>\nStart again from the main screen.", reply_markup=main_menu(uid))
             return
         save_session(uid, "dob", payload)
         await q.edit_message_text(
