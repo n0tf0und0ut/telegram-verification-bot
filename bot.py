@@ -784,8 +784,8 @@ def admin_menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("Review queue", callback_data="admin:pending:0"),
          InlineKeyboardButton("Member status", callback_data="admin:status")],
-        [InlineKeyboardButton("Revoke access", callback_data="admin:revoke")],
-        [InlineKeyboardButton("Approved accounts", callback_data="admin:approved:0")],
+        [InlineKeyboardButton("Approved accounts", callback_data="admin:approved:0"),
+         InlineKeyboardButton("Revoke access", callback_data="admin:revoke")],
         [InlineKeyboardButton("Ban member", callback_data="admin:ban"),
          InlineKeyboardButton("Unban member", callback_data="admin:unban")],
         [InlineKeyboardButton("Activity log", callback_data="admin:audit"),
