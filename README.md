@@ -6,16 +6,16 @@
 3. The applicant enters a date of birth. The bot checks the 18+ threshold before requesting images.
 4. The applicant sends the front of a driver's license and a selfie.
 5. The bot sends the application to the configured administrator for manual review.
-6. The administrator approves or rejects; the applicant receives a notification.
+6. The administrator can save either photo manually in Telegram, or toggle **Keep review messages** before approving/rejecting. The default is OFF, so review messages are deleted after the decision. If enabled, the review messages remain in the administrator's chat.
 
-Applicants can use /cancel before submission. Use /delete_me to withdraw a pending application and request deletion of review messages.
+Applicants can use /cancel before submission. Use /delete_me to withdraw a pending application and request deletion of review messages. Administrator: use `/purge TELEGRAM_USER_ID` to attempt deletion of retained review messages later.
 
 ## Privacy and security
 - Date of birth and images are sent to the configured administrator's private Telegram chat.
 - Telegram bot chats are not end-to-end encrypted. The administrator can view or save submissions; Telegram may retain copies outside the bot's control.
 - The bot does not download image files to disk.
 - New DOB values are not stored in SQLite. On startup, DOB values left by earlier versions are cleared.
-- The bot attempts to delete applicant-submitted DOB/photo messages from the applicant's chat after processing, and administrator review messages after a decision or a /delete_me request. Telegram may refuse deletion, and saved copies cannot be recalled.
+- The bot attempts to delete applicant-submitted DOB/photo messages from the applicant's chat after processing. Administrator review messages are deleted after a decision by default. The administrator can explicitly toggle **Keep review messages** on the review card to retain those messages in the admin chat, then use `/purge TELEGRAM_USER_ID` to attempt deletion later. The administrator can also manually save individual photos using Telegram before deciding. Telegram may refuse deletion, and separately saved copies cannot be recalled.
 - SQLite stores Telegram user ID, status, timestamps, and review message IDs for cleanup. Use persistent storage if approval records must survive restarts.
 - This is manual review, not automated identity verification, document-authenticity detection, or liveness checking.
 - One application per Telegram account does not mean one application per person.
@@ -45,4 +45,4 @@ Create a Background Worker:
 
 ## Commands
 Applicants: /start, /cancel, /delete_me, /access.
-Administrator: /pending, /stats.
+Administrator: /pending, /stats, /purge TELEGRAM_USER_ID.
