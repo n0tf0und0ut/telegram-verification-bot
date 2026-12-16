@@ -20,7 +20,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router, transition_user, process_upload, withdraw_application, revoke_account)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account)
 
 
 def open_secondary_connection():
@@ -516,6 +516,97 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.commit()
 
+
+
+class AdmissionRevocationSerializationTests(unittest.IsolatedAsyncioTestCase):
+    def update(self, user_id):
+        return SimpleNamespace(
+            chat_join_request=SimpleNamespace(
+                chat=SimpleNamespace(id=CHANNEL_ID),
+                from_user=SimpleNamespace(id=user_id),
+            )
+        )
+
+    async def test_revocation_waits_for_inflight_approved_admission(self):
+        user_id = 700010
+        set_user(user_id, "approved", [])
+        admission_started = asyncio.Event()
+        release_admission = asyncio.Event()
+        events = []
+
+        class FakeBot:
+            async def approve_chat_join_request(self, chat_id, target):
+                events.append("admit")
+                admission_started.set()
+                await release_admission.wait()
+
+            async def decline_chat_join_request(self, chat_id, target):
+                events.append("decline")
+
+            async def ban_chat_member(self, chat_id, target):
+                events.append("ban")
+
+            async def unban_chat_member(self, chat_id, target, only_if_banned=True):
+                events.append("unban")
+
+        context = SimpleNamespace(bot=FakeBot())
+        admission = asyncio.create_task(handle_join_request(self.update(user_id), context))
+        await admission_started.wait()
+        revocation = asyncio.create_task(revoke_account(context, user_id))
+        await asyncio.sleep(0)
+        self.assertFalse(revocation.done())
+        release_admission.set()
+        await admission
+        await revocation
+        self.assertEqual(events, ["admit", "ban", "unban"])
+        self.assertEqual(get_status(user_id), "revoked")
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+    async def test_join_request_waits_for_revocation_then_is_declined(self):
+        user_id = 700011
+        set_user(user_id, "approved", [])
+        db.execute(
+            "INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status) "
+            "VALUES(?,?,?,?,?)",
+            (user_id, "https://t.me/+serialized-revoke", "2099-01-01T00:00:00+00:00", now(), "sent"),
+        )
+        db.commit()
+        revocation_started = asyncio.Event()
+        release_revocation = asyncio.Event()
+        events = []
+
+        class FakeBot:
+            async def revoke_chat_invite_link(self, chat_id, invite_link):
+                events.append("revoke-link")
+                revocation_started.set()
+                await release_revocation.wait()
+
+            async def approve_chat_join_request(self, chat_id, target):
+                events.append("admit")
+
+            async def decline_chat_join_request(self, chat_id, target):
+                events.append("decline")
+
+            async def ban_chat_member(self, chat_id, target):
+                events.append("ban")
+
+            async def unban_chat_member(self, chat_id, target, only_if_banned=True):
+                events.append("unban")
+
+        context = SimpleNamespace(bot=FakeBot())
+        revocation = asyncio.create_task(revoke_account(context, user_id))
+        await revocation_started.wait()
+        admission = asyncio.create_task(handle_join_request(self.update(user_id), context))
+        await asyncio.sleep(0)
+        self.assertFalse(admission.done())
+        release_revocation.set()
+        await revocation
+        await admission
+        self.assertEqual(events, ["revoke-link", "ban", "unban", "decline"])
+        self.assertEqual(get_status(user_id), "revoked")
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
 
 
 class ExpirationRecoveryTests(unittest.IsolatedAsyncioTestCase):
