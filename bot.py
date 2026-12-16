@@ -172,6 +172,53 @@ async def edit_query(query, html, reply_markup=None):
         query.message.chat.id, query.message.message_id, html, reply_markup
     )
 
+async def send_review_album(chat_id, assets, caption, caption_entities, reply_markup):
+    """Send both identity images as one album, normalizing mixed photo/document uploads."""
+    global API_CLIENT
+    kinds = {asset["kind"] for asset in assets}
+    media = []
+    files = {}
+    mixed = len(kinds) > 1
+    for index, asset in enumerate(assets):
+        item = {"type": "document" if mixed else asset["kind"], "media": asset["file_id"]}
+        if mixed and asset["kind"] == "photo":
+            info = await telegram_api("getFile", {"file_id": asset["file_id"]})
+            if API_CLIENT is None:
+                API_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(20.0))
+            download = await API_CLIENT.get(
+                f"https://api.telegram.org/file/bot{TOKEN}/{info['file_path']}"
+            )
+            download.raise_for_status()
+            attach_name = f"review_image_{index}"
+            item["media"] = f"attach://{attach_name}"
+            files[attach_name] = ("identity.jpg", download.content, "image/jpeg")
+        if index == 0:
+            item["caption"] = caption
+            item["caption_entities"] = caption_entities
+        media.append(item)
+    if files:
+        if API_CLIENT is None:
+            API_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(20.0))
+        response = await API_CLIENT.post(
+            f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup",
+            data={"chat_id": str(chat_id), "media": json.dumps(media)},
+            files=files,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not data.get("ok"):
+            raise TelegramError(data.get("description", "Telegram sendMediaGroup failed"))
+        messages = data.get("result", [])
+    else:
+        messages = await telegram_api("sendMediaGroup", {"chat_id": chat_id, "media": media})
+    if not messages or len(messages) != len(assets):
+        raise TelegramError("Telegram returned an incomplete review album.")
+    await telegram_api("editMessageReplyMarkup", {
+        "chat_id": chat_id, "message_id": messages[0]["message_id"],
+        "reply_markup": rich_reply_markup(reply_markup),
+    })
+    return [message["message_id"] for message in messages]
+
 
 async def close_api_client(app):
     global API_CLIENT
@@ -1099,25 +1146,13 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
             + "<i>Manual review only · authenticity and liveness are not verified.</i>"
         )
         caption, caption_entities = rich_content(review_html)
-        media = []
-        for index, asset in enumerate((license_file, file_ref)):
-            item = {"type": asset["kind"], "media": asset["file_id"]}
-            if index == 0:
-                item["caption"] = caption
-                item["caption_entities"] = caption_entities
-            media.append(item)
-        messages = await telegram_api("sendMediaGroup", {
-            "chat_id": ADMIN_ID, "media": media
-        })
-        review_ids.extend(message["message_id"] for message in messages)
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}"),
              InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
         ])
-        await telegram_api("editMessageReplyMarkup", {
-            "chat_id": ADMIN_ID, "message_id": review_ids[0],
-            "reply_markup": rich_reply_markup(keyboard),
-        })
+        review_ids.extend(await send_review_album(
+            ADMIN_ID, (license_file, file_ref), caption, caption_entities, keyboard
+        ))
         set_user(uid, "pending", review_ids)
         clear_session(uid)
         audit(uid, uid, "application_submitted")
