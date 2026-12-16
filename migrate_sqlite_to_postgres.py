@@ -30,7 +30,8 @@ SCHEMA = [
     )""",
     """CREATE TABLE IF NOT EXISTS invite_links (
         user_id BIGINT PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending'
+        updated_at TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending',
+        notification_status TEXT NOT NULL DEFAULT 'pending'
     )""",
     """CREATE TABLE IF NOT EXISTS community_removal_tasks (
         user_id BIGINT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
@@ -62,6 +63,7 @@ def migrate(sqlite_path, database_url):
             for statement in SCHEMA:
                 cur.execute(statement)
             cur.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'pending'")
+            cur.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS notification_status TEXT NOT NULL DEFAULT 'pending'")
             cur.execute("ALTER TABLE deletion_tasks ADD COLUMN IF NOT EXISTS next_attempt_at TEXT NOT NULL DEFAULT ''")
 
             if table_exists(source, "users"):
@@ -125,10 +127,11 @@ def migrate(sqlite_path, database_url):
                 rows = source.execute("SELECT * FROM invite_links").fetchall()
                 for row in rows:
                     delivery_status = row["delivery_status"] if "delivery_status" in cols else "pending"
+                    notification_status = row["notification_status"] if "notification_status" in cols else "pending"
                     cur.execute(
-                        """INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status)
-                           VALUES(%s,%s,%s,%s,%s) ON CONFLICT(user_id) DO NOTHING""",
-                        (row["user_id"], row["invite_link"], row["expires_at"], row["updated_at"], delivery_status),
+                        """INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status,notification_status)
+                           VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(user_id) DO NOTHING""",
+                        (row["user_id"], row["invite_link"], row["expires_at"], row["updated_at"], delivery_status, notification_status),
                     )
                 counts["invite_links"] = len(rows)
 

@@ -352,7 +352,8 @@ schema = [
     )""",
     f"""CREATE TABLE IF NOT EXISTS invite_links (
         user_id {BIGINT} PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending'
+        updated_at TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending',
+        notification_status TEXT NOT NULL DEFAULT 'pending'
     )""",
     f"""CREATE TABLE IF NOT EXISTS community_removal_tasks (
         user_id {BIGINT} PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
@@ -374,6 +375,7 @@ if db.backend == "postgres":
     db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS keep_review INTEGER NOT NULL DEFAULT 0")
     db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'application'")
     db.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'pending'")
+    db.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS notification_status TEXT NOT NULL DEFAULT 'pending'")
     db.execute("ALTER TABLE deletion_tasks ADD COLUMN IF NOT EXISTS next_attempt_at TEXT NOT NULL DEFAULT ''")
 else:
     cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
@@ -387,6 +389,8 @@ else:
     invite_cols = {r["name"] for r in db.execute("PRAGMA table_info(invite_links)")}
     if "delivery_status" not in invite_cols:
         db.execute("ALTER TABLE invite_links ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'pending'")
+    if "notification_status" not in invite_cols:
+        db.execute("ALTER TABLE invite_links ADD COLUMN notification_status TEXT NOT NULL DEFAULT 'pending'")
     deletion_cols = {r["name"] for r in db.execute("PRAGMA table_info(deletion_tasks)")}
     if "next_attempt_at" not in deletion_cols:
         db.execute("ALTER TABLE deletion_tasks ADD COLUMN next_attempt_at TEXT NOT NULL DEFAULT ''")
@@ -824,15 +828,22 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "<h2>SUBMISSION PROCESSING</h2><p>Your materials are being delivered for review.</p>",
             reply_markup=main_menu(uid))
     elif status == "approved":
-        invite = db.execute("SELECT delivery_status FROM invite_links WHERE user_id=?", (uid,)).fetchone()
+        invite = db.execute(
+            "SELECT invite_link,expires_at,delivery_status FROM invite_links WHERE user_id=?",
+            (uid,),
+        ).fetchone()
         delivery = invite["delivery_status"] if invite else "pending"
-        message = (
-            "<h2>ACCESS APPROVED</h2><p>Your private invitation has been sent.</p>"
-            if delivery == "sent" else
-            "<h2>ACCESS APPROVED</h2><p>The administrator will share your invitation.</p>"
-            if delivery == "manual" else
-            "<h2>ACCESS APPROVED</h2><p>Invitation delivery is being resolved.</p>"
-        )
+        if invite and delivery == "sent" and datetime.fromisoformat(invite["expires_at"]) > datetime.now(timezone.utc):
+            message = (
+                "<h2>ACCESS APPROVED</h2><p>Your private invitation is ready. "
+                "It expires in 24 hours.</p>"
+                f"<p><a href=\"{escape(invite['invite_link'], quote=True)}\">Request entry to The Bus Stop</a></p>"
+                "<footer>Admission is matched to the Telegram account approved by the administrator.</footer>"
+            )
+        elif delivery == "manual":
+            message = "<h2>ACCESS APPROVED</h2><p>The administrator will share your invitation.</p>"
+        else:
+            message = "<h2>ACCESS APPROVED</h2><p>Your invitation is being prepared. Please check again shortly.</p>"
         await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
     elif status in ("rejected", "revoked", "expired"):
         message = {
@@ -955,6 +966,56 @@ def account_action_lock():
     return ACCOUNT_ACTION_LOCK
 
 
+async def send_approval_notification(uid, force=False):
+    """Send the separate push alert with durable, duplicate-resistant state.
+
+    A persisted 'sending' state is deliberately not retried automatically:
+    after a process crash Telegram may have accepted the message even though
+    the database was not updated. An administrator can explicitly retry.
+    """
+    row = db.execute(
+        "SELECT notification_status FROM invite_links WHERE user_id=?", (uid,)
+    ).fetchone()
+    if not row:
+        return "no_invitation"
+    state = row["notification_status"]
+    if state == "sent" and not force:
+        return "already_sent"
+    if state == "sending" and not force:
+        return "in_progress"
+    if state == "failed" and not force:
+        return "failed"
+    if get_status(uid) != "approved":
+        return "not_approved"
+    db.execute(
+        "UPDATE invite_links SET notification_status='sending',updated_at=? WHERE user_id=?",
+        (now(), uid),
+    )
+    db.commit()
+    try:
+        await send_ui_message(
+            uid,
+            "<b>THE BUS STOP · ACCESS APPROVED</b>"
+            "<p>Your application has been approved. Open the main message in this chat to access your private invitation.</p>",
+        )
+    except TelegramError as exc:
+        db.execute(
+            "UPDATE invite_links SET notification_status='failed',updated_at=? WHERE user_id=?",
+            (now(), uid),
+        )
+        db.commit()
+        audit(ADMIN_ID, uid, "approval_notification_failed", type(exc).__name__)
+        log.warning("Approval notification failed for applicant %s (%s)", uid, type(exc).__name__)
+        return "failed"
+    db.execute(
+        "UPDATE invite_links SET notification_status='sent',updated_at=? WHERE user_id=?",
+        (now(), uid),
+    )
+    db.commit()
+    audit(ADMIN_ID, uid, "approval_notification_sent")
+    return "sent"
+
+
 async def send_invitation(context, uid, force=False):
     # One polling process per token is required; this lock serializes invitation
     # creation/delivery with revocation and join-request admission.
@@ -1011,15 +1072,22 @@ async def _send_invitation_locked(context, uid, force=False):
     )
     db.commit()
     try:
-        await send_ui_message(uid,
+        # Keep the invitation in the single persistent home message. Send a
+        # separate, minimal DM afterward because Telegram does not reliably
+        # notify users when an existing message is edited.
+        await upsert_ui_message(uid, uid, "home",
             "<h2>ACCESS APPROVED</h2>"
             "<p>Your private invitation is ready. It expires in 24 hours.</p>"
             f"<p><a href=\"{escape(link, quote=True)}\">Request entry to The Bus Stop</a></p>"
             "<footer>Admission is matched to the Telegram account approved by the administrator.</footer>")
+        # The invitation is now published in the persistent message. Track
+        # the push notification independently so a DM failure cannot falsely
+        # mark invitation delivery as failed or disappear into a success state.
         db.execute("UPDATE invite_links SET delivery_status='sent',updated_at=? WHERE user_id=?", (now(), uid))
         db.commit()
-        audit(ADMIN_ID, uid, "invitation_sent")
-        return "sent"
+        notification = await send_approval_notification(uid, force=force)
+        audit(ADMIN_ID, uid, "invitation_published", f"notification={notification}")
+        return "sent" if notification == "sent" else f"notification_{notification}"
     except TelegramError as exc:
         log.exception("Could not deliver invitation to applicant %s", uid)
         try:
@@ -1139,7 +1207,18 @@ async def admin_callback(q, context, action, parts):
             await edit_query(q, "<h2>ACCOUNT NOT APPROVED</h2><p>No active authorization was found.</p>", reply_markup=admin_back())
             return
         result = await send_invitation(context, target, force=True)
-        await edit_query(q, f"<h2>INVITATION DELIVERY</h2><p>Account <code>{target}</code></p><footer>{escape(result.upper())}</footer>", reply_markup=admin_back())
+        invite_row = db.execute(
+            "SELECT delivery_status,notification_status FROM invite_links WHERE user_id=?",
+            (target,),
+        ).fetchone()
+        invite_state = invite_row["delivery_status"] if invite_row else "missing"
+        notify_state = invite_row["notification_status"] if invite_row else "missing"
+        await edit_query(q,
+            f"<h2>INVITATION STATUS</h2><p>Account <code>{target}</code></p>"
+            f"<p>Invitation: <b>{escape(invite_state.upper())}</b></p>"
+            f"<p>Notification: <b>{escape(notify_state.upper())}</b></p>"
+            f"<footer>Action result: {escape(result.upper())}</footer>",
+            reply_markup=admin_back())
     elif action == "cleanup":
         # An administrator-triggered retry explicitly bypasses automatic backoff.
         db.execute(

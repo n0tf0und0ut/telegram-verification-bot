@@ -16,7 +16,9 @@ The deep link opens the bot directly at the consent screen. The interface uses r
 4. Upload the front of the driver's license.
 5. Upload a selfie.
 6. Receive a private status update after manual review.
-7. If approved, receive a 24-hour join-request invitation.
+7. If approved, the existing status message is edited in place to show the 24-hour invitation, and a separate short Telegram message alerts the applicant.
+
+The invitation remains in one persistent message; the notification contains no second invitation link. Invitation publication and notification delivery are tracked independently. If the notification fails, the invitation remains usable and the administrator can use **Approved accounts → Resend invite** to retry. A notification left in the ambiguous `sending` state after a process crash is not automatically resent, because Telegram may already have accepted it; an explicit administrator retry is required to avoid accidental duplicate alerts.
 
 The applicant flow uses ordinary Telegram messages with native formatting entities, matching the Daily Bulletin bot's formatting approach: bold section headings, selective emphasis, deliberate paragraph spacing, and neutral inline buttons. No Rich Message API or colored button styles are used. Applicants can resume an in-progress request from the main menu.
 
