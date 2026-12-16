@@ -16,7 +16,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user)
+from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message)
 
 
 def open_secondary_connection():
@@ -133,6 +133,34 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("style", buttons[0][0])
         self.assertNotIn("style", buttons[1][0])
 
+
+    async def test_top_level_ui_message_is_edited_instead_of_duplicated(self):
+        set_setting = __import__("bot").set_setting
+        set_setting("ui_message:700090:home", "4321")
+        edit = AsyncMock(return_value=True)
+        send = AsyncMock()
+        with patch("bot.edit_ui_message", edit), patch("bot.send_ui_message", send):
+            result = await upsert_ui_message(700090, 700090, "home", "<h2>Updated</h2>")
+        self.assertEqual(result, 4321)
+        edit.assert_awaited_once_with(700090, 4321, "<h2>Updated</h2>", None)
+        send.assert_not_awaited()
+        db.execute("DELETE FROM settings WHERE key=?", ("ui_message:700090:home",))
+        db.commit()
+
+    async def test_top_level_ui_message_replaces_stale_message_and_tracks_new_id(self):
+        from bot import set_setting
+        set_setting("ui_message:700091:home", "4322")
+        edit = AsyncMock(side_effect=TelegramError("message to edit not found"))
+        api = AsyncMock(return_value=True)
+        send = AsyncMock(return_value={"message_id": 5432})
+        with patch("bot.edit_ui_message", edit), patch("bot.telegram_api", api), patch("bot.send_ui_message", send):
+            result = await upsert_ui_message(700091, 700091, "home", "<h2>Replacement</h2>")
+        self.assertEqual(result, 5432)
+        self.assertEqual(get_setting("ui_message:700091:home"), "5432")
+        api.assert_awaited_once_with("deleteMessage", {"chat_id": 700091, "message_id": 4322})
+        send.assert_awaited_once()
+        db.execute("DELETE FROM settings WHERE key=?", ("ui_message:700091:home",))
+        db.commit()
 
 class PersistentWorkflowTests(unittest.TestCase):
     def test_in_progress_submission_survives_database_reopen(self):
