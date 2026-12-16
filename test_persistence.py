@@ -898,8 +898,7 @@ class RevocationSafetyTests(unittest.IsolatedAsyncioTestCase):
         user_id = 799993002
         set_user(user_id, "approved", [99102])
         context = SimpleNamespace(bot=SimpleNamespace())
-        with patch("bot.transition_user", return_value=False), \\
-             patch("bot.delete_review_messages", AsyncMock()) as deletion:
+        with patch("bot.transition_user", return_value=False) as transition, patch("bot.delete_review_messages", AsyncMock()) as deletion:
             result = await revoke_account(context, user_id)
         self.assertEqual(result["status"], "changed")
         deletion.assert_not_awaited()
