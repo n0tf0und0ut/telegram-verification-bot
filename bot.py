@@ -5,7 +5,7 @@ import sqlite3
 from datetime import date, datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application, CallbackQueryHandler, ChatJoinRequestHandler, ChatMemberHandler,
     CommandHandler, ContextTypes, MessageHandler, filters,
@@ -543,16 +543,20 @@ async def publish_verification_lobby(context, channel_id):
     post_id = get_setting("verification_post_id")
     if post_id:
         try:
-            await context.bot.edit_message_text(
-                chat_id=channel_id, message_id=int(post_id), text=body,
-                disable_web_page_preview=True)
+            try:
+                await context.bot.edit_message_text(
+                    chat_id=channel_id, message_id=int(post_id), text=body,
+                    disable_web_page_preview=True)
+            except BadRequest as exc:
+                if "message is not modified" not in str(exc).lower():
+                    raise
             await context.bot.pin_chat_message(chat_id=channel_id, message_id=int(post_id), disable_notification=True)
             return
         except TelegramError:
             log.info("Stored verification post unavailable; publishing a replacement.")
     message = await context.bot.send_message(channel_id, body, disable_web_page_preview=True)
-    await context.bot.pin_chat_message(chat_id=channel_id, message_id=message.message_id, disable_notification=True)
     set_setting("verification_post_id", message.message_id)
+    await context.bot.pin_chat_message(chat_id=channel_id, message_id=message.message_id, disable_notification=True)
 
 
 async def handle_bot_membership(update: Update, context: ContextTypes.DEFAULT_TYPE):
