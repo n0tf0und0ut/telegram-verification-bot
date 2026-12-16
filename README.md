@@ -1,14 +1,14 @@
 # Telegram 18+ Manual Verification Bot
 
 ## Applicant flow
-1. The bot explains the requested information, administrator review, and privacy limitations.
-2. The applicant explicitly chooses **I agree — continue** or **Cancel**.
-3. The applicant enters a date of birth. The bot checks the 18+ threshold before requesting images.
+1. The bot displays a concise age-verification consent screen: the 18+ restriction, the date of birth/license photo/selfie required, the channel administrator as reviewer, and the privacy notice. The only buttons are **Continue** and **Cancel**.
+2. The applicant explicitly chooses **Continue** or **Cancel**.
+3. After consent, the applicant enters a date of birth. The bot checks the 18+ threshold before requesting images.
 4. The applicant sends the front of a driver's license and a selfie.
 5. The bot sends the application to the configured administrator for manual review.
 6. The administrator can save either photo manually in Telegram, or toggle **Keep review messages** before approving/rejecting. The default is OFF, so review messages are deleted after the decision. If enabled, the review messages remain in the administrator's chat.
 
-Applicants can use /cancel before submission. Use /delete_me to withdraw a pending application and request deletion of review messages. Administrator: use `/purge TELEGRAM_USER_ID` to attempt deletion of retained review messages later.
+Follow-up prompts explain the required date format, license-photo requirements, and selfie requirements. The submission confirmation provides **/delete_me** for withdrawing a pending application and requesting deletion of review messages. Applicants can use **/cancel** before submission. Administrator: use `/purge TELEGRAM_USER_ID` to attempt deletion of retained review messages later.
 
 ## Privacy and security
 - Date of birth and images are sent to the configured administrator's private Telegram chat.
