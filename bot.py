@@ -435,7 +435,13 @@ def record_profile(user):
            VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
            first_name=excluded.first_name,last_name=excluded.last_name,
            username=excluded.username,updated_at=excluded.updated_at""",
-        (user.id, user.first_name or "", user.last_name or "", user.username or "", now()),
+        (
+            user.id,
+            getattr(user, "first_name", "") or "",
+            getattr(user, "last_name", "") or "",
+            getattr(user, "username", "") or "",
+            now(),
+        ),
     )
     db.commit()
 
@@ -594,8 +600,14 @@ async def retry_community_removals(context, limit=50):
             if scheduled and datetime.fromisoformat(scheduled) > datetime.now(timezone.utc):
                 continue
             action = current["action"] or "remove"
+            current_status = get_status(uid)
             expected = "banned" if action == "ban" else "revoked"
-            if get_status(uid) != expected:
+            if action == "unban":
+                if current_status == "banned":
+                    db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+                    db.commit()
+                    continue
+            elif current_status != expected:
                 db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
                 db.commit()
                 continue
@@ -624,6 +636,12 @@ async def retry_community_removals(context, limit=50):
             except TelegramError as exc:
                 error = exc
 
+            if succeeded and invite_revoked and action == "unban" and current_status in ("unbanning", "revoked"):
+                db.execute(
+                    "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',keep_review=0,updated_at=?,source='unbanned' WHERE user_id=? AND status IN ('unbanning','revoked')",
+                    (now(), uid),
+                )
+                db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
             if succeeded and invite_revoked:
                 db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
             else:
@@ -760,9 +778,9 @@ def main_menu(uid):
     buttons = []
     if status in ("new", "expired"):
         buttons.append([InlineKeyboardButton(
-            "Continue" if stage else "Request access",
+            "Continue verification" if stage else "Start verification",
             callback_data="user:resume" if stage else "user:start")])
-    buttons.append([InlineKeyboardButton("Check request", callback_data="user:status")])
+    buttons.append([InlineKeyboardButton("Application status", callback_data="user:status")])
     if status == "pending":
         buttons.append([InlineKeyboardButton("Withdraw request", callback_data="user:delete")])
     return InlineKeyboardMarkup(buttons)
@@ -772,9 +790,8 @@ def admin_menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("Review queue", callback_data="admin:pending:0"),
          InlineKeyboardButton("Member status", callback_data="admin:status")],
-        [InlineKeyboardButton("Authorize account", callback_data="admin:allow"),
+        [InlineKeyboardButton("Approved accounts", callback_data="admin:approved:0"),
          InlineKeyboardButton("Revoke access", callback_data="admin:revoke")],
-        [InlineKeyboardButton("Approved accounts", callback_data="admin:approved:0")],
         [InlineKeyboardButton("Ban member", callback_data="admin:ban"),
          InlineKeyboardButton("Unban member", callback_data="admin:unban")],
         [InlineKeyboardButton("Activity log", callback_data="admin:audit"),
@@ -955,11 +972,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             message = "<h2>ACCESS APPROVED</h2><p>Your invitation is being prepared. Please check again shortly.</p>"
         await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
-    elif status in ("rejected", "revoked", "banned", "expired"):
+    elif status in ("rejected", "revoked", "banned", "unbanning", "expired"):
         message = {
             "rejected": "<h2>APPLICATION NOT APPROVED</h2><p>You may contact the administrator if you believe this is an error.</p>",
             "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
             "banned": "<h2>ACCOUNT BANNED</h2><p>This account is permanently blocked from joining.</p>",
+            "unbanning": "<h2>UNBAN PROCESSING</h2><p>Your Telegram ban is being removed. Try again shortly.</p>",
             "expired": "<h2>APPLICATION EXPIRED</h2><p>You can submit a new application.</p>"
         }[status]
         await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
@@ -1215,7 +1233,7 @@ async def _send_invitation_locked(context, uid, force=False):
 
 
 async def begin_verification(q, uid):
-    if get_status(uid) in ("pending", "approved", "rejected", "revoked", "banned"):
+    if get_status(uid) in ("pending", "submitting", "approved", "rejected", "revoked", "banned", "unbanning"):
         await edit_query(q, "<h2>DECISION ALREADY RECORDED</h2><p>This account cannot start another application.</p>", reply_markup=main_menu(uid))
         return
     clear_session(uid)
@@ -1259,23 +1277,34 @@ async def show_member_selector(q, context, action, page=0):
             record_profile(member.user)
         except (TelegramError, AttributeError):
             continue
+    status_filter = (
+        "AND u.status='banned'" if action == "unban"
+        else "AND COALESCE(u.status,'new')<>'banned'" if action == "ban"
+        else ""
+    )
     rows = db.execute(
-        """SELECT p.user_id,p.first_name,p.last_name,p.username,
-                  COALESCE(u.status,'new') AS status
-           FROM user_profiles p LEFT JOIN users u ON u.user_id=p.user_id
-           ORDER BY lower(trim(p.first_name || ' ' || p.last_name)),lower(p.username),p.user_id
-           LIMIT 8 OFFSET ?""", (page * 8,),
+        f"""SELECT p.user_id,p.first_name,p.last_name,p.username,
+                   COALESCE(u.status,'new') AS status
+            FROM user_profiles p LEFT JOIN users u ON u.user_id=p.user_id
+            WHERE p.user_id<>? {status_filter}
+            ORDER BY lower(trim(p.first_name || ' ' || p.last_name)),lower(p.username),p.user_id
+            LIMIT 8 OFFSET ?""", (ADMIN_ID, page * 8),
     ).fetchall()
     buttons = []
-    for row in rows:
+    for index, row in enumerate(rows):
         status = (row["status"] or "new").replace("_", " ").title()
         name = " ".join(part for part in (row["first_name"], row["last_name"]) if part).strip()
         username = f"@{row['username']}" if row["username"] else ""
-        label = name or username or "Unnamed account"
-        if username and name:
-            label += f" · {username}"
+        label = name or "Unnamed account"
+        if action == "unban" and row["status"] != "banned":
+            continue
+        if row["user_id"] == ADMIN_ID:
+            continue
+        disambiguator = username or f"Profile {chr(65 + index)}"
+        max_name = max(12, 58 - len(status) - len(disambiguator) - 6)
+        visible_name = label if len(label) <= max_name else label[:max_name - 1] + "…"
         buttons.append([InlineKeyboardButton(
-            f"{label[:38]} · {status}"[:60],
+            f"{visible_name} · {disambiguator} · {status}"[:64],
             callback_data=f"admin:select:{action}:{row['user_id']}:{page}",
         )])
     nav = []
@@ -1291,7 +1320,9 @@ async def show_member_selector(q, context, action, page=0):
         "unban":"UNBAN MEMBER", "status":"MEMBER STATUS",
     }.get(action, "SELECT MEMBER")
     body = ("<p>Select a person by name.</p>" if rows else
-            "<p>No named accounts are available. A person must first apply, start a private chat with the bot, or submit a join request.</p>")
+            "<p>No banned members to unban.</p>" if action == "unban" else
+            "<p>No eligible people to ban.</p>" if action == "ban" else
+            "<p>No eligible people are available yet. A person must first start a private chat with the bot, apply, or submit a join request.</p>")
     await edit_query(q, f"<h2>{heading}</h2>{body}", reply_markup=InlineKeyboardMarkup(buttons))
 
 
@@ -1301,6 +1332,11 @@ async def select_member(q, context, action, target, page=0):
         return
     status = get_status(target)
     label = member_label(target)
+    if action == "unban" and status != "banned":
+        await edit_query(q, "<h2>NO LONGER BANNED</h2><p>This account is not in the banned list.</p>",
+                         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="admin:unban")],
+                                                             [InlineKeyboardButton("Dashboard", callback_data="admin:home")]]))
+        return
     if action == "status":
         controls = []
         if status != "banned":
@@ -1317,27 +1353,18 @@ async def select_member(q, context, action, target, page=0):
         await edit_query(q, f"<h2>MEMBER STATUS</h2><p><b>{label}</b></p><p>Current status: <b>{escape(status.upper())}</b></p>",
                          reply_markup=InlineKeyboardMarkup(controls))
     elif action == "allow":
-        if status == "banned":
-            await edit_query(q, f"<h2>ACCOUNT IS BANNED</h2><p><b>{label}</b> must be unbanned before authorization.</p>",
-                             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="admin:members:allow:0")]]))
-            return
-        async with account_action_lock():
-            await delete_review_messages(context, target)
-            set_user(target, "approved", [], source="trusted_exception")
-            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target,))
-            db.commit()
-            audit(q.from_user.id, target, "trusted_authorized")
-            link = await invitation_for(context, target)
-            db.execute("UPDATE invite_links SET delivery_status='manual',updated_at=? WHERE user_id=?", (now(), target))
-            db.commit()
-        await edit_query(q, f"<h2>ACCOUNT AUTHORIZED</h2><p><b>{label}</b></p>"
-                            f"<p><a href=\"{escape(link, quote=True)}\">Open 24-hour join-request link</a></p>"
-                            "<footer>Share this link with the selected person.</footer>", reply_markup=admin_menu())
+        await edit_query(q, "<h2>USE APPLICATION REVIEW</h2><p>Authorize people by approving a submitted application in the review queue.</p>",
+                         reply_markup=admin_menu())
     elif action == "unban":
         changed = await unban_account(context, target, actor_id=q.from_user.id)
-        message = ("Telegram ban removed; authorization remains revoked." if changed is True else
-                   "Unban is queued for retry; authorization remains revoked." if changed == "queued" else
-                   "This account is not currently banned.")
+        if changed is True:
+            message = "Telegram ban removed. The person can start verification again as a new applicant."
+        elif changed == "queued" and get_status(target) == "new":
+            message = "Telegram ban removed. Verification is available; cleanup of the old invitation remains queued."
+        elif changed == "queued":
+            message = "Unban is queued for retry. Verification remains unavailable until Telegram confirms the unban."
+        else:
+            message = "This account is not currently banned."
         await edit_query(q, f"<h2>UNBAN RESULT</h2><p><b>{label}</b></p><p>{message}</p>", reply_markup=admin_menu())
     elif action in ("revoke", "ban"):
         is_ban = action == "ban"
@@ -1369,8 +1396,10 @@ async def admin_callback(q, context, action, parts):
         await send_home(q, uid, edit=True)
     elif action == "pending":
         await show_pending(q, int(parts[2]))
-    elif action in ("allow", "revoke", "ban", "unban", "status"):
+    elif action in ("revoke", "ban", "unban", "status"):
         await show_member_selector(q, context, action, 0)
+    elif action == "allow":
+        await edit_query(q, "<h2>USE APPLICATION REVIEW</h2><p>Approve a submitted application from the review queue.</p>", reply_markup=admin_menu())
     elif action == "members":
         await show_member_selector(q, context, parts[2], int(parts[3]))
     elif action == "select":
@@ -1482,9 +1511,9 @@ async def admin_callback(q, context, action, parts):
             pending_target = int(payload.get("target_id", 0))
         except (IndexError, TypeError, ValueError):
             target = pending_target = 0
-        if stage != "admin_ban_confirm" or target <= 0 or target != pending_target:
+        if stage != "admin_ban_confirm" or target <= 0 or target != pending_target or target == ADMIN_ID:
             clear_session(uid)
-            await edit_query(q, "<h2>CONFIRMATION EXPIRED</h2><p>No account was banned. Start the action again if needed.</p>", reply_markup=admin_menu())
+            await edit_query(q, "<h2>INVALID BAN TARGET</h2><p>The owner account is protected and cannot be banned.</p>", reply_markup=admin_menu())
             return
         clear_session(uid)
         result = await ban_account(context, target, actor_id=uid)
@@ -1500,7 +1529,7 @@ async def admin_callback(q, context, action, parts):
         buttons = [[InlineKeyboardButton(f"Resend · {member_label(r['user_id'])}"[:60], callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
         buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
         body = ("<ul>" + "".join(
-            f"<li><code>{r['user_id']}</code> · {escape(r['source'])}</li>" for r in rows
+            f"<li>{member_label(r['user_id'])} · {escape(r['source'])}</li>" for r in rows
         ) + "</ul>") if rows else "<p>No approved accounts.</p>"
         await edit_query(q, "<h2>APPROVED ACCOUNTS</h2><p>Resend an invitation when needed.</p><hr/>" + body,
                          reply_markup=InlineKeyboardMarkup(buttons))
@@ -1539,11 +1568,40 @@ async def admin_callback(q, context, action, parts):
         removals = db.execute("SELECT COUNT(*) n FROM community_removal_tasks").fetchone()["n"]
         await edit_query(q, f"<h2>PRIVACY CLEANUP</h2><p>Outstanding message deletions: <b>{remaining}</b></p><p>Outstanding community removals: <b>{removals}</b></p>", reply_markup=admin_back())
     elif action == "audit":
-        rows = db.execute("SELECT target_id,event,created_at FROM audit_events ORDER BY id DESC LIMIT 25").fetchall()
-        body = ("<ul>" + "".join(
-            f"<li>{r['created_at'][:16]} · {escape(r['event'])} · {member_label(r['target_id'])}</li>" for r in rows
-        ) + "</ul>") if rows else "<p>No recorded activity.</p>"
-        await edit_query(q, "<h2>ACTIVITY LOG</h2><hr/>" + body, reply_markup=admin_back())
+        page = max(0, min(int(parts[2]) if len(parts) > 2 else 0, 10000))
+        rows = db.execute(
+            "SELECT target_id,event,created_at FROM audit_events ORDER BY id DESC LIMIT 8 OFFSET ?",
+            (page * 8,),
+        ).fetchall()
+        labels = {
+            "application_submitted": "Application submitted",
+            "application_withdrawn": "Application withdrawn",
+            "submission_withdrawn": "Submission withdrawn",
+            "approved": "Application approved",
+            "rejected": "Application rejected",
+            "access_revoked": "Access revoked",
+            "member_banned": "Member banned",
+            "member_unbanned": "Member unbanned",
+            "trusted_authorized": "Legacy authorization",
+            "invitation_published": "Invitation issued",
+            "invitation_delivery_failed": "Invitation delivery failed",
+            "application_expired": "Application expired",
+        }
+        body = "".join(
+            f"<p><b>{escape(labels.get(r['event'], r['event'].replace('_', ' ').title()))}</b>"
+            f" · {member_label(r['target_id'])}"
+            f" <i>— {escape(r['created_at'][:16].replace('T', ' '))} UTC</i></p>"
+            for r in rows
+        ) if rows else "<p>No activity recorded on this page.</p>"
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("Newer", callback_data=f"admin:audit:{page-1}"))
+        if len(rows) == 8:
+            nav.append(InlineKeyboardButton("Older", callback_data=f"admin:audit:{page+1}"))
+        buttons = [nav] if nav else []
+        buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
+        await edit_query(q, f"<h2>RECENT ACTIVITY</h2><p>Page {page + 1} · newest first</p>{body}",
+                         reply_markup=InlineKeyboardMarkup(buttons))
     elif action == "stats":
         rows = db.execute("SELECT status,COUNT(*) n FROM users GROUP BY status").fetchall()
         body = ("<ul>" + "".join(
@@ -1593,9 +1651,10 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = q.from_user.id
     await q.answer()
     action = parts[1]
-    if get_status(uid) == "banned":
+    if get_status(uid) in ("banned", "unbanning"):
         clear_session(uid)
-        await edit_query(q, "<h2>ACCOUNT BANNED</h2><p>This account is permanently blocked from verification and admission.</p>", reply_markup=main_menu(uid))
+        message = "This account is permanently blocked from verification and admission." if get_status(uid) == "banned" else "The Telegram unban is still processing. Try again shortly."
+        await edit_query(q, "<h2>VERIFICATION UNAVAILABLE</h2><p>" + message + "</p>", reply_markup=main_menu(uid))
         return
     if action == "start":
         await begin_verification(q, uid)
@@ -1903,7 +1962,7 @@ async def ban_account(context, target_id, actor_id=ADMIN_ID):
 
 
 async def unban_account(context, target_id, actor_id=ADMIN_ID):
-    """Persist revoked state and an unban outbox task before Telegram side effects."""
+    """Persist a non-admissible unbanning state and durable unban task before side effects."""
     if actor_id != ADMIN_ID:
         raise PermissionError("Only the configured administrator may unban members.")
     if target_id <= 0 or target_id == ADMIN_ID:
@@ -1911,13 +1970,14 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
     async with account_action_lock():
         if get_status(target_id) != "banned":
             return False
-        # Replace any pending ban retry atomically. A crash after this commit can
-        # only replay the unban action; it can never reapply the permanent ban.
+        # Keep admission closed while Telegram processes the unban. Once the
+        # unban succeeds, reset the account to a clean new-applicant state.
         with db.transaction():
             db.execute(
-                "UPDATE users SET status='revoked',dob=NULL,updated_at=?,source='unbanned_not_authorized' WHERE user_id=?",
+                "UPDATE users SET status='unbanning',dob=NULL,updated_at=?,source='unbanning' WHERE user_id=? AND status='banned'",
                 (now(), target_id),
             )
+            db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
             db.execute(
                 "INSERT INTO community_removal_tasks(user_id,attempts,last_error,created_at,next_attempt_at,action) "
                 "VALUES(?,0,NULL,?,?,'unban') ON CONFLICT(user_id) DO UPDATE SET "
@@ -1927,10 +1987,26 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
         try:
             await context.bot.unban_chat_member(CHANNEL_ID, target_id, only_if_banned=True)
             invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target_id,)).fetchone()
+            invite_revoked = True
             if invite:
-                await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
-                db.execute("DELETE FROM invite_links WHERE user_id=?", (target_id,))
-            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
+                try:
+                    await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
+                    db.execute("DELETE FROM invite_links WHERE user_id=?", (target_id,))
+                except TelegramError:
+                    invite_revoked = False
+                    log.warning("Unbanned account %s still has an invitation awaiting revocation", target_id)
+            if invite_revoked:
+                db.execute(
+                    "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',keep_review=0,updated_at=?,source='unbanned' WHERE user_id=? AND status='unbanning'",
+                    (now(), target_id),
+                )
+            if invite_revoked:
+                db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
+            else:
+                db.execute(
+                    "UPDATE community_removal_tasks SET attempts=1,last_error='InviteRevocationPending',next_attempt_at=? WHERE user_id=?",
+                    ((datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(), target_id),
+                )
             db.commit()
         except TelegramError as exc:
             task = db.execute("SELECT attempts FROM community_removal_tasks WHERE user_id=?", (target_id,)).fetchone()
@@ -1942,7 +2018,7 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
             )
             db.commit()
             log.warning("Unban for account %s remains queued for retry: %s", target_id, type(exc).__name__)
-        audit(actor_id, target_id, "member_unbanned", "authorization remains revoked; unban retry is durable")
+        audit(actor_id, target_id, "member_unbanned", "account reset to new after Telegram unban; invitation cleanup retries if needed")
         return "queued" if db.execute("SELECT 1 FROM community_removal_tasks WHERE user_id=?", (target_id,)).fetchone() else True
 
 

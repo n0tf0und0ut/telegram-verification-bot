@@ -22,7 +22,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: >-
           timeout --signal=TERM --kill-after=30s 12m
-          python -c 'import faulthandler, unittest; faulthandler.dump_traceback_later(300, repeat=True); suite=unittest.defaultTestLoader.discover("."); result=unittest.TextTestRunner(verbosity=2).run(suite); raise SystemExit(not result.wasSuccessful())'
+          python -c 'import faulthandler, unittest; faulthandler.dump_traceback_later(300, repeat=True); suite=unittest.defaultTestLoader.discover("."); result=unittest.TextTestRunner(verbosity=2).run(suite); faulthandler.cancel_dump_traceback_later(); raise SystemExit(not result.wasSuccessful())'
       - run: python -m py_compile bot.py age_check.py admission.py
 
   postgres-tests:
@@ -55,7 +55,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: >-
           timeout --signal=TERM --kill-after=30s 12m
-          python -c 'import faulthandler, unittest; faulthandler.dump_traceback_later(300, repeat=True); suite=unittest.defaultTestLoader.discover("."); result=unittest.TextTestRunner(verbosity=2).run(suite); raise SystemExit(not result.wasSuccessful())'
+          python -c 'import faulthandler, unittest; faulthandler.dump_traceback_later(300, repeat=True); suite=unittest.defaultTestLoader.discover("."); result=unittest.TextTestRunner(verbosity=2).run(suite); faulthandler.cancel_dump_traceback_later(); raise SystemExit(not result.wasSuccessful())'
       - run: python -m py_compile bot.py age_check.py admission.py
 
   name-ui-tests:
@@ -73,5 +73,5 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python -m unittest test_z_name_based_admin_and_start -v
-      - run: python -m py_compile bot.py test_z_name_based_admin_and_start.py
+      - run: python -m unittest test_z_name_based_admin_and_start test_admin_regressions -v
+      - run: python -m py_compile bot.py test_z_name_based_admin_and_start.py test_admin_regressions.py
