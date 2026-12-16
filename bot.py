@@ -148,16 +148,6 @@ def rich_content(html):
     return parser.result()
 
 
-def rich_reply_markup(markup):
-    if markup is None:
-        return None
-    return {"inline_keyboard": [[
-        {"text": button.text, **(
-            {"callback_data": button.callback_data} if button.callback_data is not None else
-            {"url": button.url} if button.url is not None else {})}
-        for button in row] for row in markup.inline_keyboard]}
-
-
 async def send_ui_message(chat_id, html, reply_markup=None):
     text, entities = rich_content(html)
     payload = {"chat_id": chat_id, "text": text, "entities": entities, "link_preview_options": {"is_disabled": True}}
