@@ -46,8 +46,10 @@ Open the bot's private chat and send `/start` once to open the control panel. Al
 - **Approve / Reject**: decide from the dashboard or the controls attached to the submitted review media.
 - **Approved accounts**: view recently approved accounts and resend invitations.
 - **Authorize account**: authorize a trusted exception by Telegram numeric ID without requiring that person to start or message the bot. The bot generates a controlled join-request link for the administrator to share. This is an authorization exception, not age verification.
-- **Revoke access**: enter the target's numeric Telegram ID, review a confirmation screen showing the target ID and current status, then explicitly confirm or cancel. Confirmation revokes an outstanding invitation where possible, attempts community removal, and causes future join requests to be declined.
-- **Retry privacy cleanup**: retry outstanding Telegram message deletions and revoked-account community removals; show both remaining queue counts.
+- **Member status**: look up a Telegram numeric ID and see its persisted authorization state and available moderation actions.
+- **Revoke access**: enter the target's numeric Telegram ID, review a confirmation screen showing the target ID and current status, then explicitly confirm or cancel.
+- **Ban member / Unban member**: permanently ban an account or remove its Telegram ban. Permanent bans require a separate target-specific confirmation. Unbanning leaves the account unauthorized (`revoked`); it must be explicitly authorized again.
+- **Retry privacy cleanup**: retry outstanding Telegram message deletions and queued community removals/bans; show both remaining queue counts.
 - **Activity log / Statistics**: review recent administrative actions and account counts.
 
 Only the configured `ADMIN_ID` can use administrative callbacks. The bot cannot privately message a person who has never started it; trusted-user invitations therefore have to be shared by the administrator.
@@ -65,6 +67,7 @@ The workflow uses explicit persisted states:
 | `approved` | Administrator approved this Telegram account | Check status; invitation is delivered separately |
 | `rejected` | Administrator rejected the application or the age gate was not met | Check status |
 | `revoked` | Administrator removed authorization | Check status |
+| `banned` | Administrator permanently banned the Telegram account | Cannot reapply until explicitly unbanned |
 
 The applicant flow advances through consent, year, month, day, license, and selfie session stages. Session data contains the DOB and Telegram file identifiers only while the application is in progress. The permanent user row deliberately stores no DOB.
 
@@ -76,7 +79,7 @@ Telegram delivery is treated as an external side effect, not as proof that a dat
 
 ## Admission security
 
-The community must remain private. The bot creates join-request invitations, never unrestricted direct-entry links. Every join request is checked against the requesting Telegram account's database status. Only accounts whose status is exactly `approved` are admitted. Unknown, new, pending, rejected, expired, and revoked accounts are declined. Forwarding an invitation does not transfer approval to another Telegram account.
+The community must remain private. The bot creates join-request invitations, never unrestricted direct-entry links. Every join request is checked against the requesting Telegram account's database status. Only accounts whose status is exactly `approved` are admitted. Unknown, new, pending, rejected, expired, revoked, and banned accounts are declined. A banned account cannot restart verification or downgrade its ban through stale applicant controls. Forwarding an invitation does not transfer approval to another Telegram account.
 
 ## Telegram permissions
 
@@ -150,7 +153,7 @@ pg_restore --no-owner --no-acl --dbname="$RECOVERY_DATABASE_URL" verification-pr
 
 For a full disaster restore, stop the polling worker, restore the selected backup, verify the `users`, `sessions`, `invite_links`, `deletion_tasks`, `community_removal_tasks`, and `audit_events` tables, then restart exactly one worker. Restoring an older backup can lose decisions and queued cleanup created after that backup; reconcile those events before reopening admission.
 
-Rollback the application by redeploying the previously known-good commit in EthioDeploy. The new revocation table is additive, so the previous application version can run against the database schema, but it will not process `community_removal_tasks`. Before rolling back, ensure that queue is empty or manually complete every outstanding revocation and invite revocation. Do not drop the new table during an application rollback.
+Rollback the application by redeploying a version that understands the current moderation schema. Do not roll back to a pre-ban-aware version while any account has status `banned` or any `community_removal_tasks.action='ban'` row remains: older retry logic treats every queued action as a temporary removal (ban followed by unban), which can undo a permanent Telegram ban, and older applicant entry can overwrite the `banned` database state. Before any such rollback, reconcile every banned account and queued moderation task, and ensure no permanent-ban task can be processed by legacy code. Do not drop the action column or moderation task table during rollback.
 
 ## Live Telegram smoke test
 

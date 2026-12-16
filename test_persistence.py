@@ -21,7 +21,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, acquire_worker_lock, edit_ui_message)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message)
 
 
 def open_secondary_connection():
@@ -1530,6 +1530,158 @@ class DurableCommunityRemovalTests(unittest.IsolatedAsyncioTestCase):
         ).fetchone())
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.commit()
+
+
+
+class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
+    def make_update(self, callback_data):
+        query = SimpleNamespace(data=callback_data, from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=992), answer=AsyncMock())
+        return SimpleNamespace(callback_query=query), query
+
+    async def test_ban_confirmation_executes_only_matching_target(self):
+        target = 799996001
+        save_session(ADMIN_ID, "admin_ban_confirm", {"target_id": target})
+        update, query = self.make_update(f"admin:ban_confirm:{target}")
+        with patch("bot.ban_account", new=AsyncMock(return_value={"banned": True})) as ban, patch("bot.telegram_api", new=AsyncMock(return_value=True)):
+            await callback_router(update, SimpleNamespace())
+        self.assertEqual(ban.await_args.args[1], target)
+        self.assertEqual(ban.await_args.kwargs["actor_id"], ADMIN_ID)
+        self.assertIsNone(get_session(ADMIN_ID)[0])
+        query.answer.assert_awaited_once()
+
+    async def test_ban_confirmation_rejects_mismatched_target_and_replay(self):
+        target = 799996002
+        save_session(ADMIN_ID, "admin_ban_confirm", {"target_id": target})
+        update, _ = self.make_update(f"admin:ban_confirm:{target + 1}")
+        with patch("bot.ban_account", new=AsyncMock()) as ban, patch("bot.telegram_api", new=AsyncMock(return_value=True)):
+            await callback_router(update, SimpleNamespace())
+            replay, _ = self.make_update(f"admin:ban_confirm:{target}")
+            await callback_router(replay, SimpleNamespace())
+        ban.assert_not_awaited()
+        self.assertIsNone(get_session(ADMIN_ID)[0])
+
+    async def test_cancel_ban_leaves_account_unchanged(self):
+        target = 799996004
+        set_user(target, "approved")
+        save_session(ADMIN_ID, "admin_ban_confirm", {"target_id": target})
+        update, _ = self.make_update("admin:ban_cancel")
+        with patch("bot.ban_account", new=AsyncMock()) as ban, patch("bot.telegram_api", new=AsyncMock(return_value=True)):
+            await callback_router(update, SimpleNamespace())
+        ban.assert_not_awaited()
+        self.assertEqual(get_status(target), "approved")
+        self.assertIsNone(get_session(ADMIN_ID)[0])
+        db.execute("DELETE FROM users WHERE user_id=?", (target,)); db.commit()
+
+    async def test_banned_account_cannot_restart_verification(self):
+        from bot import begin_verification
+        target = 799996005
+        set_user(target, "banned")
+        query = SimpleNamespace(message=SimpleNamespace(message_id=993))
+        with patch("bot.edit_query", new=AsyncMock()) as edit:
+            await begin_verification(query, target)
+        self.assertEqual(get_status(target), "banned")
+        self.assertIsNone(get_session(target)[0])
+        self.assertIn("DECISION ALREADY RECORDED", edit.await_args.args[1])
+        db.execute("DELETE FROM users WHERE user_id=?", (target,)); db.commit()
+
+    async def test_start_handles_banned_status_without_reopening_application(self):
+        from bot import start
+        target = 799996008
+        set_user(target, "banned")
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(type="private", id=target),
+            effective_user=SimpleNamespace(id=target),
+            effective_message=SimpleNamespace(chat=SimpleNamespace(id=target)),
+        )
+        with patch("bot.upsert_ui_message", new=AsyncMock()) as upsert:
+            await start(update, SimpleNamespace(args=["verify"]))
+        self.assertEqual(get_status(target), "banned")
+        self.assertIn("ACCOUNT BANNED", upsert.await_args.args[3])
+        db.execute("DELETE FROM users WHERE user_id=?", (target,)); db.commit()
+
+    async def test_dashboard_preserves_approved_invite_retry_and_adds_controls(self):
+        from bot import admin_menu
+        payloads = [b.callback_data for row in admin_menu().inline_keyboard for b in row]
+        for expected in ("admin:approved:0", "admin:status", "admin:ban", "admin:unban"):
+            self.assertIn(expected, payloads)
+
+    async def test_retry_reloads_action_after_lock(self):
+        target = 799996006
+        set_user(target, "revoked")
+        db.execute("INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) VALUES(?,0,?,?,'remove')", (target, now(), now())); db.commit()
+        class SwitchingLock:
+            async def __aenter__(self):
+                set_user(target, "banned")
+                db.execute("UPDATE community_removal_tasks SET action='ban',attempts=0,next_attempt_at=? WHERE user_id=?", (now(), target)); db.commit()
+            async def __aexit__(self, exc_type, exc, tb): return False
+        class FakeBot:
+            def __init__(self): self.banned=[]; self.unbanned=[]
+            async def ban_chat_member(self, chat_id, uid): self.banned.append((chat_id,uid))
+            async def unban_chat_member(self, chat_id, uid, only_if_banned=True): self.unbanned.append((chat_id,uid))
+        fake=FakeBot()
+        with patch("bot.account_action_lock", return_value=SwitchingLock()):
+            await retry_community_removals(SimpleNamespace(bot=fake))
+        self.assertEqual(fake.banned, [(CHANNEL_ID,target)])
+        self.assertEqual(fake.unbanned, [])
+        self.assertIsNone(db.execute("SELECT user_id FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone())
+        db.execute("DELETE FROM users WHERE user_id=?", (target,)); db.commit()
+
+    async def test_retry_respects_backoff_updated_while_waiting_for_lock(self):
+        target = 799996010
+        set_user(target, "revoked")
+        db.execute("INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) VALUES(?,0,?,?,'remove')", (target, now(), now())); db.commit()
+        class SwitchingLock:
+            async def __aenter__(self):
+                future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+                db.execute("UPDATE community_removal_tasks SET next_attempt_at=? WHERE user_id=?", (future, target)); db.commit()
+            async def __aexit__(self, exc_type, exc, tb): return False
+        class FakeBot:
+            def __init__(self): self.banned=[]
+            async def ban_chat_member(self, chat_id, uid): self.banned.append((chat_id,uid))
+        fake=FakeBot()
+        with patch("bot.account_action_lock", return_value=SwitchingLock()):
+            await retry_community_removals(SimpleNamespace(bot=fake))
+        self.assertEqual(fake.banned, [])
+        self.assertIsNotNone(db.execute("SELECT user_id FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone())
+        db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target,))
+        db.execute("DELETE FROM users WHERE user_id=?", (target,)); db.commit()
+
+    async def test_permanent_ban_and_unban_never_reauthorizes(self):
+        target=799996007
+        class FakeBot:
+            def __init__(self): self.banned=[]; self.unbanned=[]
+            async def ban_chat_member(self, chat_id, uid): self.banned.append((chat_id,uid))
+            async def unban_chat_member(self, chat_id, uid, only_if_banned=True): self.unbanned.append((chat_id,uid,only_if_banned))
+        fake=FakeBot(); set_user(target,"approved")
+        with patch("bot.delete_review_messages", AsyncMock()):
+            result=await ban_account(SimpleNamespace(bot=fake),target)
+        self.assertTrue(result["banned"]); self.assertEqual(get_status(target),"banned")
+        self.assertTrue(await unban_account(SimpleNamespace(bot=fake),target))
+        self.assertEqual(get_status(target),"revoked")
+        self.assertEqual(fake.unbanned,[(CHANNEL_ID,target,True)])
+        db.execute("DELETE FROM users WHERE user_id=?",(target,)); db.commit()
+
+    async def test_failed_ban_is_durable_and_retry_does_not_unban(self):
+        target=799996009
+        class FailingBot:
+            async def ban_chat_member(self, chat_id, uid): raise TelegramError("temporary")
+        set_user(target,"approved")
+        with patch("bot.delete_review_messages", AsyncMock()):
+            result=await ban_account(SimpleNamespace(bot=FailingBot()),target)
+        self.assertFalse(result["banned"]); self.assertEqual(get_status(target),"banned")
+        task=db.execute("SELECT action,attempts FROM community_removal_tasks WHERE user_id=?",(target,)).fetchone()
+        self.assertEqual(task["action"],"ban"); self.assertEqual(task["attempts"],1)
+        db.execute("UPDATE community_removal_tasks SET next_attempt_at=? WHERE user_id=?",(now(),target)); db.commit()
+        class RecoveringBot:
+            def __init__(self): self.banned=[]; self.unbanned=[]
+            async def ban_chat_member(self, chat_id, uid): self.banned.append((chat_id,uid))
+            async def unban_chat_member(self, chat_id, uid, only_if_banned=True): self.unbanned.append((chat_id,uid))
+        fake=RecoveringBot()
+        await retry_community_removals(SimpleNamespace(bot=fake))
+        self.assertEqual(fake.banned,[(CHANNEL_ID,target)]); self.assertEqual(fake.unbanned,[])
+        db.execute("DELETE FROM users WHERE user_id=?",(target,)); db.commit()
+
 
 
 if __name__ == "__main__":
