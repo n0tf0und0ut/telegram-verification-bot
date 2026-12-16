@@ -912,7 +912,7 @@ async def withdraw_application(context, uid):
     return "withdrawn"
 
 
-async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     data = q.data or ""
     parts = data.split(":")
@@ -1053,6 +1053,34 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await edit_query(q, "<h2>BUTTON UNAVAILABLE</h2><p>Return to the dashboard and try again.</p>",
                          reply_markup=main_menu(uid))
+
+
+async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Dispatch every inline-button action and give the user a visible failure state."""
+    query = update.callback_query
+    try:
+        await dispatch_callback(update, context)
+    except Exception as exc:
+        log.exception("Button action failed (%s)", (query.data or "unknown")[:80])
+        try:
+            uid = query.from_user.id
+            if query.message:
+                await edit_query(
+                    query,
+                    "<h2>ACTION NOT COMPLETED</h2><p>The action failed. Return to the main screen and try again.</p>",
+                    reply_markup=main_menu(uid) if not is_admin(uid) else admin_menu(),
+                )
+            else:
+                await send_ui_message(uid, "<h2>ACTION NOT COMPLETED</h2><p>Return to the bot and try again.</p>",
+                                      reply_markup=main_menu(uid) if not is_admin(uid) else admin_menu())
+        except Exception:
+            log.exception("Could not display button-action failure to user %s", query.from_user.id)
+        try:
+            await send_ui_message(ADMIN_ID,
+                f"<h3>BUTTON ACTION FAILED</h3><p><code>{escape((query.data or 'unknown')[:80])}</code></p>"
+                f"<footer>{escape(type(exc).__name__)}</footer>")
+        except Exception:
+            log.exception("Could not alert administrator about button failure")
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
