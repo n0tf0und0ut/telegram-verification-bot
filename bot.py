@@ -1513,7 +1513,7 @@ async def admin_callback(q, context, action, parts):
         buttons = [[InlineKeyboardButton(f"Resend · {member_label(r['user_id'])}"[:60], callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
         buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
         body = ("<ul>" + "".join(
-            f"<li><code>{r['user_id']}</code> · {escape(r['source'])}</li>" for r in rows
+            f"<li>{member_label(r['user_id'])} · {escape(r['source'])}</li>" for r in rows
         ) + "</ul>") if rows else "<p>No approved accounts.</p>"
         await edit_query(q, "<h2>APPROVED ACCOUNTS</h2><p>Resend an invitation when needed.</p><hr/>" + body,
                          reply_markup=InlineKeyboardMarkup(buttons))
