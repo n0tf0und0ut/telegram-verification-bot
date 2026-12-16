@@ -20,7 +20,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router, transition_user, process_upload, withdraw_application, revoke_account)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router, transition_user, process_upload, withdraw_application, revoke_account)
 
 
 def open_secondary_connection():
@@ -516,6 +516,34 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.commit()
 
+
+
+class ExpirationRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_old_expiration_cleanup_cannot_erase_new_submission_review_ids(self):
+        user_id = 700009
+        set_user(user_id, "expired", [99011])
+        enqueue_deletion(ADMIN_ID, 99011, f"review:{user_id}")
+        # A later application is now active with different review evidence.
+        set_user(user_id, "pending", [99111, 99112])
+
+        class FakeBot:
+            async def delete_message(self, **kwargs):
+                return None
+
+        await retry_deletions(SimpleNamespace(bot=FakeBot()))
+        row = db.execute(
+            "SELECT review_message_ids FROM users WHERE user_id=?", (user_id,)
+        ).fetchone()
+        self.assertEqual(json.loads(row["review_message_ids"]), [99111, 99112])
+        self.assertEqual(
+            db.execute(
+                "SELECT COUNT(*) n FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                (ADMIN_ID, 99011),
+            ).fetchone()["n"],
+            0,
+        )
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
 
 
 class ButtonEndToEndTests(unittest.IsolatedAsyncioTestCase):
