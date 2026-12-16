@@ -357,7 +357,8 @@ schema = [
     )""",
     f"""CREATE TABLE IF NOT EXISTS community_removal_tasks (
         user_id {BIGINT} PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
-        last_error TEXT, created_at TEXT NOT NULL, next_attempt_at TEXT NOT NULL DEFAULT ''
+        last_error TEXT, created_at TEXT NOT NULL, next_attempt_at TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL DEFAULT 'remove'
     )""",
     f"""CREATE TABLE IF NOT EXISTS audit_events (
         id {ID_PRIMARY_KEY}, actor_id {BIGINT} NOT NULL, target_id {BIGINT} NOT NULL,
@@ -377,6 +378,7 @@ if db.backend == "postgres":
     db.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'pending'")
     db.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS notification_status TEXT NOT NULL DEFAULT 'pending'")
     db.execute("ALTER TABLE deletion_tasks ADD COLUMN IF NOT EXISTS next_attempt_at TEXT NOT NULL DEFAULT ''")
+    db.execute("ALTER TABLE community_removal_tasks ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'remove'")
 else:
     cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
     for name, declaration in (
@@ -394,6 +396,9 @@ else:
     deletion_cols = {r["name"] for r in db.execute("PRAGMA table_info(deletion_tasks)")}
     if "next_attempt_at" not in deletion_cols:
         db.execute("ALTER TABLE deletion_tasks ADD COLUMN next_attempt_at TEXT NOT NULL DEFAULT ''")
+    removal_cols = {r["name"] for r in db.execute("PRAGMA table_info(community_removal_tasks)")}
+    if "action" not in removal_cols:
+        db.execute("ALTER TABLE community_removal_tasks ADD COLUMN action TEXT NOT NULL DEFAULT 'remove'")
 
 # Create indexes only after all legacy columns have been upgraded.
 db.execute("CREATE INDEX IF NOT EXISTS idx_deletion_tasks_retry ON deletion_tasks(attempts,next_attempt_at,id)")
@@ -480,7 +485,7 @@ async def delete_message_tracked(context, chat_id, message_id, reason):
 async def retry_community_removals(context, limit=50):
     """Retry Telegram community removal from a durable outbox."""
     rows = db.execute(
-        "SELECT user_id,attempts FROM community_removal_tasks "
+        "SELECT user_id,attempts,action FROM community_removal_tasks "
         "WHERE attempts < ? AND (next_attempt_at='' OR next_attempt_at<=?) "
         "ORDER BY created_at LIMIT ?",
         (MAX_DELETION_ATTEMPTS, now(), limit),
@@ -488,8 +493,9 @@ async def retry_community_removals(context, limit=50):
     for row in rows:
         uid = row["user_id"]
         async with account_action_lock():
-            # A trusted authorization may have superseded this queued revocation.
-            if get_status(uid) != "revoked":
+            # A trusted authorization or unban may have superseded this queued action.
+            expected_status = "banned" if row["action"] == "ban" else "revoked"
+            if get_status(uid) != expected_status:
                 db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
                 db.commit()
                 continue
@@ -514,7 +520,8 @@ async def retry_community_removals(context, limit=50):
             removal_error = None
             try:
                 await context.bot.ban_chat_member(CHANNEL_ID, uid)
-                await context.bot.unban_chat_member(CHANNEL_ID, uid, only_if_banned=True)
+                if row["action"] != "ban":
+                    await context.bot.unban_chat_member(CHANNEL_ID, uid, only_if_banned=True)
                 removal_succeeded = True
             except TelegramError as exc:
                 removal_error = exc
@@ -668,11 +675,12 @@ def admin_menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("Review queue", callback_data="admin:pending:0"),
          InlineKeyboardButton("Approved accounts", callback_data="admin:approved:0")],
-        [InlineKeyboardButton("Authorize account", callback_data="admin:allow"),
+        [InlineKeyboardButton("Member status", callback_data="admin:lookup"),
          InlineKeyboardButton("Revoke access", callback_data="admin:revoke")],
-        [InlineKeyboardButton("Activity log", callback_data="admin:audit"),
-         InlineKeyboardButton("Statistics", callback_data="admin:stats")],
-        [InlineKeyboardButton("Retry privacy cleanup", callback_data="admin:cleanup")],
+        [InlineKeyboardButton("Authorize account", callback_data="admin:allow"),
+         InlineKeyboardButton("Activity log", callback_data="admin:audit")],
+        [InlineKeyboardButton("Statistics", callback_data="admin:stats"),
+         InlineKeyboardButton("Retry privacy cleanup", callback_data="admin:cleanup")],
     ])
 
 
@@ -849,6 +857,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         message = {
             "rejected": "<h2>APPLICATION NOT APPROVED</h2><p>You may contact the administrator if you believe this is an error.</p>",
             "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
+            "banned": "<h2>ACCOUNT BANNED</h2><p>This account is blocked from the community.</p>",
             "expired": "<h2>APPLICATION EXPIRED</h2><p>You can submit a new application.</p>"
         }[status]
         await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
@@ -1104,7 +1113,7 @@ async def _send_invitation_locked(context, uid, force=False):
 
 
 async def begin_verification(q, uid):
-    if get_status(uid) in ("pending", "approved", "rejected", "revoked"):
+    if get_status(uid) in ("pending", "approved", "rejected", "revoked", "banned"):
         await edit_query(q, "<h2>DECISION ALREADY RECORDED</h2><p>This account cannot start another application.</p>", reply_markup=main_menu(uid))
         return
     clear_session(uid)
@@ -1186,12 +1195,69 @@ async def admin_callback(q, context, action, parts):
                 log.warning("Could not notify rejected applicant %s: %s", applicant, exc)
             message = f"Applicant {applicant}: REJECTED."
         await send_ui_message(ADMIN_ID, message, admin_back())
-    elif action in ("allow", "revoke"):
+    elif action in ("allow", "revoke", "lookup"):
         save_session(uid, "admin_" + action)
-        await edit_query(q, 
-            ("<h2>AUTHORIZE ACCOUNT</h2><p>Enter the numeric Telegram user ID.</p>" if action == "allow"
-             else "<h2>REVOKE ACCESS</h2><p>Enter the numeric Telegram user ID.</p>"),
+        prompts = {
+            "allow": "<h2>AUTHORIZE ACCOUNT</h2><p>Enter the numeric Telegram user ID.</p>",
+            "revoke": "<h2>REVOKE ACCESS</h2><p>Enter the numeric Telegram user ID.</p>",
+            "lookup": "<h2>MEMBER STATUS</h2><p>Enter the numeric Telegram user ID.</p>",
+        }
+        await edit_query(q, prompts[action],
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
+    elif action == "member":
+        target = int(parts[2])
+        row = get_user(target)
+        status = row["status"] if row else "new (no record)"
+        buttons = []
+        if row and row["status"] == "banned":
+            buttons.append([InlineKeyboardButton("Unban", callback_data=f"admin:unban:{target}")])
+        else:
+            buttons.append([InlineKeyboardButton("Ban", callback_data=f"admin:ban_confirm:{target}")])
+            if row and row["status"] == "approved":
+                buttons.append([InlineKeyboardButton("Revoke access", callback_data=f"admin:revoke_member:{target}")])
+        buttons.append([InlineKeyboardButton("Look up another ID", callback_data="admin:lookup")])
+        buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
+        updated = row["updated_at"][:16] if row else "No account record"
+        await edit_query(q,
+            f"<h2>MEMBER STATUS</h2><p>Telegram ID: <code>{target}</code></p>"
+            f"<p>Status: <b>{escape(status.upper())}</b></p><footer>Last updated: {escape(updated)}</footer>",
+            reply_markup=InlineKeyboardMarkup(buttons))
+    elif action == "ban_confirm":
+        target = int(parts[2])
+        await edit_query(q,
+            f"<h2>PERMANENT BAN</h2><p>Ban <code>{target}</code> from the community?</p>"
+            "<p>This blocks re-entry. Unbanning later will not restore access authorization.</p>",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("Confirm ban", callback_data=f"admin:ban:{target}")],
+                [InlineKeyboardButton("Cancel", callback_data=f"admin:member:{target}")],
+            ]))
+    elif action == "ban":
+        target = int(parts[2])
+        result = await ban_account(context, target, actor_id=uid)
+        detail = "Telegram ban applied." if result["telegram_banned"] else "Ban queued for retry."
+        if not result["invite_revoked"]:
+            detail += " Invitation revocation remains queued."
+        await edit_query(q,
+            f"<h2>ACCOUNT BANNED</h2><p><code>{target}</code></p><footer>{escape(detail)}</footer>",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("View member", callback_data=f"admin:member:{target}")],
+                                               [InlineKeyboardButton("Dashboard", callback_data="admin:home")]]))
+    elif action == "unban":
+        target = int(parts[2])
+        result = await unban_account(context, target, actor_id=uid)
+        await edit_query(q,
+            f"<h2>{'ACCOUNT UNBANNED' if result['unbanned'] else 'ACCOUNT NOT BANNED'}</h2>"
+            f"<p><code>{target}</code> · {escape(result['status'].upper())}</p>"
+            "<footer>Unbanning does not restore admission. Use Authorize account to grant access again.</footer>",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("View member", callback_data=f"admin:member:{target}")],
+                                               [InlineKeyboardButton("Dashboard", callback_data="admin:home")]]))
+    elif action == "revoke_member":
+        target = int(parts[2])
+        result = await revoke_account(context, target, actor_id=uid)
+        await edit_query(q,
+            f"<h2>ACCESS REVOKED</h2><p><code>{target}</code></p>"
+            f"<footer>{'Member removed.' if result['removed'] else 'Removal queued for retry.'}</footer>",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("View member", callback_data=f"admin:member:{target}")],
+                                               [InlineKeyboardButton("Dashboard", callback_data="admin:home")]]))
     elif action == "approved":
         rows = db.execute("SELECT user_id,source FROM users WHERE status='approved' ORDER BY updated_at DESC LIMIT 30").fetchall()
         buttons = [[InlineKeyboardButton(f"Resend invite · {r['user_id']}", callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
@@ -1255,7 +1321,7 @@ async def admin_callback(q, context, action, parts):
 async def withdraw_application(context, uid):
     """Withdraw only if the current workflow state still belongs to the applicant."""
     row = get_user(uid)
-    if row and row["status"] in ("approved", "rejected", "revoked"):
+    if row and row["status"] in ("approved", "rejected", "revoked", "banned"):
         return "locked"
     if row and row["status"] == "pending":
         # Win the state transition before performing Telegram side effects.
@@ -1457,6 +1523,77 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.exception("Could not alert administrator about button failure")
 
 
+async def ban_account(context, target_id, actor_id=ADMIN_ID):
+    """Persist a permanent ban before Telegram calls; retries never unban it."""
+    if actor_id != ADMIN_ID:
+        raise PermissionError("Only the configured administrator may ban accounts.")
+    async with account_action_lock():
+        with db.transaction():
+            db.execute(
+                "INSERT INTO users(user_id,status,dob,updated_at,review_message_ids,keep_review,source) "
+                "VALUES(?,'banned',NULL,?,'[]',0,'permanent_ban') "
+                "ON CONFLICT(user_id) DO UPDATE SET status='banned',dob=NULL,updated_at=excluded.updated_at,source='permanent_ban'",
+                (target_id, now()),
+            )
+            db.execute(
+                "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
+                "VALUES(?,0,?,?,'ban') ON CONFLICT(user_id) DO UPDATE SET attempts=0,last_error=NULL,next_attempt_at=excluded.next_attempt_at,action='ban'",
+                (target_id, now(), now()),
+            )
+        await delete_review_messages(context, target_id)
+        invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target_id,)).fetchone()
+        invite_revoked = invite is None
+        if invite:
+            try:
+                await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
+                db.execute("DELETE FROM invite_links WHERE user_id=?", (target_id,))
+                db.commit()
+                invite_revoked = True
+            except TelegramError:
+                log.exception("Could not revoke invitation for permanently banned account %s", target_id)
+        banned = False
+        try:
+            await context.bot.ban_chat_member(CHANNEL_ID, target_id)
+            banned = True
+        except TelegramError as exc:
+            log.exception("Could not permanently ban account %s; durable retry remains queued", target_id)
+            task = db.execute("SELECT attempts FROM community_removal_tasks WHERE user_id=?", (target_id,)).fetchone()
+            if task:
+                attempts = task["attempts"] + 1
+                retry_at = (datetime.now(timezone.utc) + timedelta(seconds=min(3600, 60 * (2 ** min(attempts - 1, 6))))).isoformat()
+                db.execute(
+                    "UPDATE community_removal_tasks SET attempts=?,last_error=?,next_attempt_at=? WHERE user_id=?",
+                    (attempts, type(exc).__name__, retry_at, target_id),
+                )
+                db.commit()
+        else:
+            if invite_revoked:
+                db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
+            else:
+                db.execute(
+                    "UPDATE community_removal_tasks SET attempts=1,last_error='InviteRevocationPending',next_attempt_at=? WHERE user_id=?",
+                    ((datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(), target_id),
+                )
+            db.commit()
+        audit(actor_id, target_id, "member_banned", f"telegram_banned={banned};invite_revoked={invite_revoked}")
+        return {"status": "banned", "telegram_banned": banned, "invite_revoked": invite_revoked}
+
+
+async def unban_account(context, target_id, actor_id=ADMIN_ID):
+    """Lift Telegram's ban but retain revoked authorization; unban never grants entry."""
+    if actor_id != ADMIN_ID:
+        raise PermissionError("Only the configured administrator may unban accounts.")
+    async with account_action_lock():
+        if get_status(target_id) != "banned":
+            return {"status": get_status(target_id), "unbanned": False}
+        await context.bot.unban_chat_member(CHANNEL_ID, target_id, only_if_banned=True)
+        set_user(target_id, "revoked", source="unbanned_revoked")
+        db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
+        db.commit()
+        audit(actor_id, target_id, "member_unbanned", "authorization remains revoked")
+        return {"status": "revoked", "unbanned": True}
+
+
 async def revoke_account(context, target_id, actor_id=ADMIN_ID):
     """Serialize revocation with join-request admission and invitation delivery."""
     if actor_id != ADMIN_ID:
@@ -1550,13 +1687,26 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     raw = (update.message.text or "").strip()
     if is_admin(uid):
         stage, _ = get_session(uid)
-        if stage in ("admin_allow", "admin_revoke"):
+        if stage in ("admin_allow", "admin_revoke", "admin_lookup"):
             if not raw.isdigit():
                 await send_ui_message(update.effective_chat.id, "<h3>INVALID ID</h3><p>Enter a numeric Telegram user ID, or cancel.</p>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
                 return
             target = int(raw)
             clear_session(uid)
-            if stage == "admin_allow":
+            if stage == "admin_lookup":
+                await send_ui_message(
+                    update.effective_chat.id,
+                    f"<h2>MEMBER STATUS</h2><p>Telegram ID: <code>{target}</code></p>"
+                    f"<p>Status: <b>{escape((get_status(target) if get_user(target) else 'new (no record)').upper())}</b></p>",
+                    InlineKeyboardMarkup([[InlineKeyboardButton("Open controls", callback_data=f"admin:member:{target}")],
+                                           [InlineKeyboardButton("Dashboard", callback_data="admin:home")]]),
+                )
+            elif stage == "admin_allow":
+                if get_status(target) == "banned":
+                    await send_ui_message(update.effective_chat.id,
+                        "<h2>ACCOUNT IS BANNED</h2><p>Unban it before authorizing access.</p>",
+                        InlineKeyboardMarkup([[InlineKeyboardButton("Dashboard", callback_data="admin:home")]]))
+                    return
                 async with account_action_lock():
                     await delete_review_messages(context, target)
                     set_user(target, "approved", [], source="trusted_exception")
