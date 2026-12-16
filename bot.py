@@ -389,8 +389,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         if context.args and context.args[0] == "verify":
             clear_session(uid)
-            save_session(uid, "consent")
-            await update.message.reply_text(consent_text(), reply_markup=consent_markup())
+            prompt = await update.message.reply_text(consent_text(), reply_markup=consent_markup())
+            save_session(uid, "consent", {"prompt_message_id": prompt.message_id})
         else:
             await send_home(update.effective_message, uid)
 
@@ -480,7 +480,7 @@ async def begin_verification(q, uid):
         await q.edit_message_text("<b>DECISION ALREADY RECORDED</b>\nThis account cannot start another application.", reply_markup=main_menu(uid))
         return
     clear_session(uid)
-    save_session(uid, "consent")
+    save_session(uid, "consent", {"prompt_message_id": q.message.message_id})
     await q.edit_message_text(consent_text(), reply_markup=consent_markup())
 
 
@@ -622,6 +622,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if stage != "consent":
             await q.edit_message_text("<b>SESSION EXPIRED</b>\nStart again from the main screen.", reply_markup=main_menu(uid))
             return
+        payload["prompt_message_id"] = q.message.message_id
         save_session(uid, "dob", payload)
         await q.edit_message_text(
             "<b>01 / 03</b>  ·  <b>DATE OF BIRTH</b>\n\n"
@@ -714,19 +715,26 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         dob, age = parse_dob_and_age(raw, datetime.now(timezone.utc).date())
     except ValueError:
         await delete_message_tracked(context, uid, update.message.message_id, "applicant_dob_invalid")
-        await update.effective_chat.send_message("<b>DATE NOT RECOGNIZED</b>\nEnter a real date in the format <code>YYYY-MM-DD</code>.", reply_markup=cancel_button())
+        await edit_prompt(context, uid, payload,
+                          "<b>DATE NOT RECOGNIZED</b>\nEnter a real date in the format <code>YYYY-MM-DD</code>.",
+                          cancel_button())
         return
     await delete_message_tracked(context, uid, update.message.message_id, "applicant_dob")
     if age < 18:
         clear_session(uid)
         set_user(uid, "rejected")
-        await update.effective_chat.send_message("<b>AGE REQUIREMENT NOT MET</b>\nAccess is limited to people aged 18 or over.", reply_markup=main_menu(uid))
+        await edit_prompt(context, uid, payload,
+                          "<b>AGE REQUIREMENT NOT MET</b>\nAccess is limited to people aged 18 or over.",
+                          main_menu(uid))
         return
     payload["dob"] = raw
+    await edit_prompt(
+        context, uid, payload,
+        "<b>02 / 03</b>  ·  <b>DRIVER'S LICENSE</b>\n\n"
+        "Send a clear image of the <b>front</b> of your license. "
+        "The date of birth and ID photo must be readable.",
+        cancel_button())
     save_session(uid, "license", payload)
-    await update.effective_chat.send_message(
-        "<b>02 / 03</b>  ·  <b>DRIVER'S LICENSE</b>\n\nSend a clear photo of the FRONT of your driver's license. "
-        "The date of birth and ID photo must be readable.", reply_markup=cancel_button())
 
 
 async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, file_ref):
@@ -743,11 +751,13 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         return
     if stage == "license":
         payload["license_file"] = file_ref
-        save_session(uid, "selfie", payload)
-        await update.effective_chat.send_message(
-            "<b>03 / 03</b>  ·  <b>SELFIE</b>\n\nSend a clear, recent selfie with your face fully visible. "
+        await edit_prompt(
+            context, uid, payload,
+            "<b>03 / 03</b>  ·  <b>SELFIE</b>\n\n"
+            "Send a clear, recent selfie with your face fully visible. "
             "<i>Send as a photo or image file to preserve original quality.</i>",
-            reply_markup=cancel_button())
+            cancel_button())
+        save_session(uid, "selfie", payload)
         return
     license_file = payload.get("license_file")
     if not license_file and payload.get("license_file_id"):
@@ -789,17 +799,20 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         set_user(uid, "pending", review_ids)
         clear_session(uid)
         audit(uid, uid, "application_submitted")
-        await update.effective_chat.send_message(
+        await edit_prompt(
+            context, uid, payload,
             "<b>APPLICATION RECEIVED</b>\n"
             "<i>Your materials are with the administrator.</i>\n\n"
-            "You will receive a message when a decision is made.", reply_markup=main_menu(uid))
+            "You will receive a message when a decision is made.",
+            main_menu(uid))
     except TelegramError:
         log.exception("Could not submit review for applicant %s", uid)
         for mid in review_ids:
             await delete_message_tracked(context, ADMIN_ID, mid, f"failed_submission:{uid}")
-        await update.effective_chat.send_message(
+        await edit_prompt(
+            context, uid, payload,
             "<b>SUBMISSION NOT SENT</b>\nYour application was not recorded. Please try again later.",
-            reply_markup=main_menu(uid))
+            main_menu(uid))
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
