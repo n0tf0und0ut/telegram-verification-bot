@@ -1211,7 +1211,9 @@ async def admin_callback(q, context, action, parts):
             await edit_query(q, "<h2>INVALID TARGET</h2><p>This account cannot be moderated from this control.</p>", reply_markup=admin_menu())
             return
         changed = await unban_account(context, target, actor_id=uid)
-        message = "Telegram ban removed; account remains unauthorized." if changed else "Account is not currently banned."
+        message = ("Telegram ban removed; account remains unauthorized." if changed is True else
+                   "Unban/cleanup is queued for retry; account remains unauthorized and no ban retry can reverse the action." if changed == "queued" else
+                   "Account is not currently banned.")
         await edit_query(q, f"<h2>UNBAN RESULT</h2><p>Account <code>{target}</code></p><p>{escape(message)}</p>", reply_markup=admin_menu())
     elif action in ("allow", "revoke", "ban", "unban", "status"):
         save_session(uid, "admin_" + action)
@@ -1733,7 +1735,7 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
             db.commit()
             log.warning("Unban for account %s remains queued for retry: %s", target_id, type(exc).__name__)
         audit(actor_id, target_id, "member_unbanned", "authorization remains revoked; unban retry is durable")
-        return True
+        return "queued" if db.execute("SELECT 1 FROM community_removal_tasks WHERE user_id=?", (target_id,)).fetchone() else True
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1799,7 +1801,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif stage == "admin_unban":
                 changed = await unban_account(context, target, actor_id=uid)
                 await send_ui_message(update.effective_chat.id,
-                    f"<h2>UNBAN RESULT</h2><p>Account <code>{target}</code></p><p>{'Telegram ban removed; account remains unauthorized.' if changed else 'Account is not currently banned.'}</p>",
+                    f"<h2>UNBAN RESULT</h2><p>Account <code>{target}</code></p><p>{'Telegram ban removed; account remains unauthorized.' if changed is True else 'Unban/cleanup is queued for retry; account remains unauthorized and no ban retry can reverse the action.' if changed == 'queued' else 'Account is not currently banned.'}</p>",
                     admin_menu())
             return
         return
