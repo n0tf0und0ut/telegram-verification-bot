@@ -1011,11 +1011,21 @@ async def _send_invitation_locked(context, uid, force=False):
     )
     db.commit()
     try:
+        # Keep the invitation in the single persistent home message. Send a
+        # separate, minimal DM afterward because Telegram does not reliably
+        # notify users when an existing message is edited.
         await upsert_ui_message(uid, uid, "home",
             "<h2>ACCESS APPROVED</h2>"
             "<p>Your private invitation is ready. It expires in 24 hours.</p>"
             f"<p><a href=\"{escape(link, quote=True)}\">Request entry to The Bus Stop</a></p>"
             "<footer>Admission is matched to the Telegram account approved by the administrator.</footer>")
+        try:
+            await send_ui_message(uid,
+                "<b>THE BUS STOP · ACCESS APPROVED</b>"
+                "<p>Your application has been approved. Open the main message in this chat to access your private invitation.</p>")
+        except TelegramError:
+            # The persistent home message still contains the working invitation.
+            log.exception("Invitation was saved but approval notification failed for applicant %s", uid)
         db.execute("UPDATE invite_links SET delivery_status='sent',updated_at=? WHERE user_id=?", (now(), uid))
         db.commit()
         audit(ADMIN_ID, uid, "invitation_sent")
