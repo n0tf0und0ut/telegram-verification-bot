@@ -97,7 +97,7 @@ async def edit_ui_message(chat_id, message_id, html, reply_markup=None):
 
 async def edit_query(query, html, reply_markup=None):
     return await edit_ui_message(
-        query.message.chat_id, query.message.message_id, html, reply_markup
+        query.message.chat.id, query.message.message_id, html, reply_markup
     )
 
 
@@ -432,9 +432,9 @@ async def send_home(message, uid, edit=False):
         )
     if edit:
         target = message.message if hasattr(message, "message") else message
-        await edit_ui_message(target.chat_id, target.message_id, text, main_menu(uid))
+        await edit_ui_message(target.chat.id, target.message_id, text, main_menu(uid))
     else:
-        await send_ui_message(message.chat_id, text, main_menu(uid))
+        await send_ui_message(message.chat.id, text, main_menu(uid))
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
