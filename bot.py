@@ -1285,7 +1285,7 @@ async def show_member_selector(q, context, action, page=0):
             LIMIT 8 OFFSET ?""", (ADMIN_ID, page * 8),
     ).fetchall()
     buttons = []
-    for row in rows:
+    for index, row in enumerate(rows):
         status = (row["status"] or "new").replace("_", " ").title()
         name = " ".join(part for part in (row["first_name"], row["last_name"]) if part).strip()
         username = f"@{row['username']}" if row["username"] else ""
@@ -1294,7 +1294,7 @@ async def show_member_selector(q, context, action, page=0):
             continue
         if row["user_id"] == ADMIN_ID:
             continue
-        disambiguator = username or f"Account {str(row['user_id'])[-4:]}"
+        disambiguator = username or f"Profile {chr(65 + index)}"
         max_name = max(12, 58 - len(status) - len(disambiguator) - 6)
         visible_name = label if len(label) <= max_name else label[:max_name - 1] + "…"
         buttons.append([InlineKeyboardButton(
