@@ -57,6 +57,7 @@ def migrate(sqlite_path, database_url):
         with target.cursor() as cur:
             for statement in SCHEMA:
                 cur.execute(statement)
+            cur.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'pending'")
 
             if table_exists(source, "users"):
                 cols = {r["name"] for r in source.execute("PRAGMA table_info(users)")}
