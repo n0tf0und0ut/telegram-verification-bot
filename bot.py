@@ -604,6 +604,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Continue verification in a private chat with the bot.")
+        return
     uid = update.effective_user.id
     raw = (update.message.text or "").strip()
     if is_admin(uid):
@@ -673,11 +676,14 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     uid = update.effective_user.id
     if is_admin(uid):
         return
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Continue verification in a private chat with the bot.")
+        return
+    await delete_message_tracked(context, uid, update.message.message_id, "applicant_identity_upload")
     stage, payload = get_session(uid)
     if stage not in ("license", "selfie"):
         await update.message.reply_text("Use the buttons below to begin verification.", reply_markup=main_menu(uid))
         return
-    await delete_message_tracked(context, uid, update.message.message_id, "applicant_identity_upload")
     if stage == "license":
         payload["license_file"] = file_ref
         save_session(uid, "selfie", payload)
@@ -743,7 +749,11 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Continue verification in a private chat with the bot.")
+        return
     if doc.mime_type not in {"image/jpeg", "image/png", "image/webp"} or (doc.file_size and doc.file_size > 10 * 1024 * 1024):
+        await delete_message_tracked(context, update.effective_user.id, update.message.message_id, "rejected_identity_document")
         await update.message.reply_text("Send a JPEG, PNG, or WEBP image no larger than 10 MB.", reply_markup=cancel_button())
         return
     await process_upload(update, context, {"kind": "document", "file_id": doc.file_id})
