@@ -596,11 +596,13 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif stage == "selfie":
             await q.edit_message_text("<b>03 / 03</b>  ·  <b>SELFIE</b>\n\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
         else:
-            await q.edit_message_text("No verification session is in progress.", reply_markup=main_menu(uid))
+            await q.edit_message_text("<b>NO ACTIVE SESSION</b>
+Start a new verification from the main screen.", reply_markup=main_menu(uid))
     elif action == "consent":
         stage, payload = get_session(uid)
         if stage != "consent":
-            await q.edit_message_text("This session has expired. Return to the menu to start again.", reply_markup=main_menu(uid))
+            await q.edit_message_text("<b>SESSION EXPIRED</b>
+Start again from the main screen.", reply_markup=main_menu(uid))
             return
         save_session(uid, "dob", payload)
         await q.edit_message_text(
@@ -694,18 +696,18 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         dob, age = parse_dob_and_age(raw, datetime.now(timezone.utc).date())
     except ValueError:
         await delete_message_tracked(context, uid, update.message.message_id, "applicant_dob_invalid")
-        await update.effective_chat.send_message("Enter a valid date in YYYY-MM-DD format.", reply_markup=cancel_button())
+        await update.effective_chat.send_message("<b>DATE NOT RECOGNIZED</b>\nEnter a real date in the format <code>YYYY-MM-DD</code>.", reply_markup=cancel_button())
         return
     await delete_message_tracked(context, uid, update.message.message_id, "applicant_dob")
     if age < 18:
         clear_session(uid)
         set_user(uid, "rejected")
-        await update.effective_chat.send_message("You do not meet the 18+ requirement.", reply_markup=main_menu(uid))
+        await update.effective_chat.send_message("<b>AGE REQUIREMENT NOT MET</b>\nAccess is limited to people aged 18 or over.", reply_markup=main_menu(uid))
         return
     payload["dob"] = raw
     save_session(uid, "license", payload)
     await update.effective_chat.send_message(
-        "STEP 2 OF 3 · DRIVER'S LICENSE\n\nSend a clear photo of the FRONT of your driver's license. "
+        "<b>02 / 03</b>  ·  <b>DRIVER'S LICENSE</b>\n\nSend a clear photo of the FRONT of your driver's license. "
         "Make sure the date of birth and ID photo are readable.", reply_markup=cancel_button())
 
 
@@ -725,7 +727,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         payload["license_file"] = file_ref
         save_session(uid, "selfie", payload)
         await update.effective_chat.send_message(
-            "STEP 3 OF 3 · SELFIE\n\nSend a clear, recent selfie with your face fully visible. "
+            "<b>03 / 03</b>  ·  <b>SELFIE</b>\n\nSend a clear, recent selfie with your face fully visible. "
             "You may send it as a photo or as an image file to preserve original quality.",
             reply_markup=cancel_button())
         return
