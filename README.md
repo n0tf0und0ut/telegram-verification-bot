@@ -153,7 +153,7 @@ pg_restore --no-owner --no-acl --dbname="$RECOVERY_DATABASE_URL" verification-pr
 
 For a full disaster restore, stop the polling worker, restore the selected backup, verify the `users`, `sessions`, `invite_links`, `deletion_tasks`, `community_removal_tasks`, and `audit_events` tables, then restart exactly one worker. Restoring an older backup can lose decisions and queued cleanup created after that backup; reconcile those events before reopening admission.
 
-Rollback the application by redeploying the previously known-good commit in EthioDeploy. The new revocation table is additive, so the previous application version can run against the database schema, but it will not process `community_removal_tasks`. Before rolling back, ensure that queue is empty or manually complete every outstanding revocation and invite revocation. Do not drop the new table during an application rollback.
+Rollback the application by redeploying a version that understands the current moderation schema. Do not roll back to a pre-ban-aware version while any account has status `banned` or any `community_removal_tasks.action='ban'` row remains: older retry logic treats every queued action as a temporary removal (ban followed by unban), which can undo a permanent Telegram ban, and older applicant entry can overwrite the `banned` database state. Before any such rollback, reconcile every banned account and queued moderation task, and ensure no permanent-ban task can be processed by legacy code. Do not drop the action column or moderation task table during rollback.
 
 ## Live Telegram smoke test
 
