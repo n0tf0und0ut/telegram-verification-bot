@@ -497,6 +497,9 @@ class PostgresMigrationTests(unittest.TestCase):
             source.commit()
             source.close()
 
+            # Simulate an existing PostgreSQL database created before the action column existed.
+            with psycopg.connect(os.environ["DATABASE_URL"]) as legacy_target:
+                legacy_target.execute("ALTER TABLE community_removal_tasks DROP COLUMN IF EXISTS action")
             migrate(handle.name, os.environ["DATABASE_URL"])
             target = psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
             try:
@@ -1689,7 +1692,7 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
             (target, now(), now()),
         )
         db.commit()
-        self.assertTrue(await unban_account(SimpleNamespace(bot=FirstCallFailsBot()), target))
+        self.assertEqual(await unban_account(SimpleNamespace(bot=FirstCallFailsBot()), target), "queued")
         self.assertEqual(get_status(target), "revoked")
         task = db.execute("SELECT action,attempts FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone()
         self.assertEqual(task["action"], "unban")
