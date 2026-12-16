@@ -414,8 +414,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         dob, age = parse_dob_and_age(raw, datetime.now(timezone.utc).date())
     except ValueError:
+        try:
+            await update.message.delete()
+        except TelegramError:
+            log.warning("Could not delete invalid DOB message from user %s", uid)
         await update.message.reply_text("Enter a valid date in YYYY-MM-DD format.", reply_markup=cancel_button())
         return
+    try:
+        await update.message.delete()
+    except TelegramError:
+        log.warning("Could not delete DOB message from user %s", uid)
     if age < 18:
         clear_session(uid)
         set_user(uid, "rejected")
@@ -423,10 +431,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     payload["dob"] = raw
     save_session(uid, "license", payload)
-    try:
-        await update.message.delete()
-    except TelegramError:
-        log.warning("Could not delete DOB message from user %s", uid)
     await update.effective_chat.send_message(
         "STEP 2 OF 3 · DRIVER'S LICENSE\n\nSend a clear photo of the FRONT of your driver's license. "
         "Make sure the date of birth and ID photo are readable.", reply_markup=cancel_button())
