@@ -1374,7 +1374,7 @@ async def admin_callback(q, context, action, parts):
             [InlineKeyboardButton("Back to pending", callback_data="admin:pending:0")],
         ])
         await edit_query(q, 
-            f"<h2>APPLICATION · <code>{applicant}</code></h2>"
+            f"<h2>APPLICATION</h2><p><b>{member_label(applicant)}</b></p>"
             f"<p>Pending · {row['updated_at'][:16]}</p><hr/>"
             "<p>The date of birth and images were delivered to this private admin chat.</p>"
             "<footer>Use the decision controls attached to the submission.</footer>",
