@@ -43,7 +43,7 @@ Open the bot's private chat and send `/start` once to open the control panel. Al
 - **Approved accounts**: view recently approved accounts and resend invitations.
 - **Authorize account**: authorize a trusted exception by Telegram numeric ID without requiring that person to start or message the bot. The bot generates a controlled join-request link for the administrator to share. This is an authorization exception, not age verification.
 - **Revoke access**: revoke an outstanding invitation where possible, attempt to remove the user from the community, and decline future join requests.
-- **Retry privacy cleanup**: retry outstanding Telegram deletions and show the remaining queue count.
+- **Retry privacy cleanup**: retry outstanding Telegram message deletions and revoked-account community removals; show both remaining queue counts.
 - **Activity log / Statistics**: review recent administrative actions and account counts.
 
 Only the configured `ADMIN_ID` can use administrative callbacks. The bot cannot privately message a person who has never started it; trusted-user invitations therefore have to be shared by the administrator.
@@ -66,7 +66,7 @@ The applicant flow advances through consent, year, month, day, license, and self
 
 The final upload uses a short-lived `submitting` reservation. The reservation prevents duplicate uploads from producing multiple review albums. The bot changes `submitting` to `pending` only if that reservation still exists. A concurrent withdrawal wins over a late upload completion; any late-created review messages are queued for deletion rather than restoring the application. A crashed reservation is reset after 15 minutes. Administrator approval/rejection and applicant withdrawal use compare-and-set transitions so stale or repeated taps cannot overwrite a completed decision.
 
-Pending-application expiration claims `pending -> expired` and writes every review-message deletion to the durable deletion queue in one database transaction, before any Telegram API call. A process restart therefore cannot lose the cleanup work. Queue reconciliation removes only the completed message IDs from the current record, so a later resubmission keeps its own review evidence. Administrator revocation claims the `revoked` state before attempting invite revocation or community removal. If an external Telegram operation fails, the account remains unauthorized and future join requests are declined. Invitation creation/delivery, join-request admission, and revocation are serialized within the single polling process, so a join request cannot pass an approved-state check concurrently with revocation. Duplicate approval callbacks do not send duplicate invitations. The explicit administrator resend action can deliver the existing unexpired invitation again.
+Pending-application expiration claims `pending -> expired` and writes every review-message deletion to the durable deletion queue in one database transaction, before any Telegram API call. A process restart therefore cannot lose the cleanup work. Queue reconciliation removes only the completed message IDs from the current record, so a later resubmission keeps its own review evidence. Administrator revocation commits the `revoked` state and a durable community-removal task in the same database transaction before Telegram API calls. Failed invite revocations remain recorded; failed community removals remain in a bounded exponential-backoff outbox retried at startup and every 15 minutes. The administrator retry control can requeue exhausted work. A trusted-account authorization is serialized against revocation retries and clears any superseded removal task. If an external Telegram operation fails, the account remains unauthorized and future join requests are declined. Invitation creation/delivery, join-request admission, and revocation are serialized within the single polling process, so a join request cannot pass an approved-state check concurrently with revocation. Duplicate approval callbacks do not send duplicate invitations. The explicit administrator resend action can deliver the existing unexpired invitation again.
 
 Telegram delivery is treated as an external side effect, not as proof that a database transition succeeded. If album controls cannot be attached, the bot attempts a separate fallback control message; the administrator queue remains the recovery path if that also fails. Admission remains fail-closed: only the exact `approved` state can pass a join request.
 
@@ -123,15 +123,49 @@ DATABASE_URL='postgresql://...' \
 python migrate_sqlite_to_postgres.py
 ```
 
-The migration preserves account statuses, active sessions, outstanding deletion tasks, invite records, and audit records. It intentionally clears legacy DOB values stored in the permanent users table and discards obsolete verification-channel settings. After migration, turn external database access off again. If no SQLite export exists, the old records cannot be migrated by this script.
+The migration preserves account statuses, active sessions, outstanding message-deletion tasks, revoked-account community-removal tasks, invite records, and audit records. It intentionally clears legacy DOB values stored in the permanent users table and discards obsolete verification-channel settings. After migration, turn external database access off again. If no SQLite export exists, the old records cannot be migrated by this script.
 
 ## Interface implementation
 
 The applicant and administrator interface keeps one tracked home/control-panel message per Telegram account and edits it in place on subsequent `/start` events. If the tracked message no longer exists, the bot attempts to delete it and creates a replacement. The applicant's active verification prompt is also edited in place. The applicant and administrator interface uses the standard Telegram Bot API `sendMessage` and `editMessageText` methods with native message entities. Existing HTML message templates are converted to plain text plus Telegram formatting entities before sending. Review submissions use one `sendMediaGroup` album with the applicant details in the caption and decision controls attached to the first media item. Inline buttons use Telegram's default neutral styling; no primary, success, or danger color styles are applied. The same restrained formatting approach is used by the Daily Bulletin bot.
 
+## Backup, restore, and rollback
+
+Use the managed PostgreSQL provider's backup feature as the primary production backup. Before a release that changes persistence behavior, take an additional logical backup from an authorized operator workstation:
+
+```sh
+pg_dump --format=custom --no-owner --no-acl --file=verification-pre-release.dump "$DATABASE_URL"
+```
+
+Restore into a separate, empty recovery database first; validate row counts and application startup before considering a production restore:
+
+```sh
+createdb verification_recovery
+pg_restore --no-owner --no-acl --dbname="$RECOVERY_DATABASE_URL" verification-pre-release.dump
+```
+
+For a full disaster restore, stop the polling worker, restore the selected backup, verify the `users`, `sessions`, `invite_links`, `deletion_tasks`, `community_removal_tasks`, and `audit_events` tables, then restart exactly one worker. Restoring an older backup can lose decisions and queued cleanup created after that backup; reconcile those events before reopening admission.
+
+Rollback the application by redeploying the previously known-good commit in EthioDeploy. The new revocation table is additive, so the previous application version can run against the database schema, but it will not process `community_removal_tasks`. Before rolling back, ensure that queue is empty or manually complete every outstanding revocation and invite revocation. Do not drop the new table during an application rollback.
+
+## Live Telegram smoke test
+
+Run this against a private test group and a non-production test bot before switching the community to the new build:
+
+1. Confirm the bot is an administrator with invite-link, join-request approval, and ban-member permissions.
+2. Open the direct `?start=verify` link as a fresh test account. Confirm the screen says **21+**, and DOB selection is button-only.
+3. Complete a test submission. Confirm the administrator receives one consolidated review album with the expected controls.
+4. Withdraw a pending test request. Confirm the status changes and review images are deleted or appear in the cleanup queue.
+5. Submit again, approve the account, and confirm the invitation expires after 24 hours and requires a join request.
+6. Submit a join request from the approved test account and confirm admission. Forward the invite to an unapproved test account and confirm it is declined.
+7. Revoke the approved test account. Confirm it is removed, its invitation is revoked, and a subsequent join request is declined.
+8. Temporarily simulate a Telegram API failure in a test environment. Confirm cleanup remains queued and succeeds after recovery.
+
+Do not use real applicant identity documents for this smoke test. The bot checks the submitted DOB and account authorization; it does not authenticate document authenticity or face liveness.
+
 ## Operational limits
 
-- Run exactly one polling worker for a bot token. Invitation/admission/revocation serialization is process-local; it is not a substitute for a distributed lock across multiple workers.
+- Run exactly one polling worker for a bot token. Production PostgreSQL startup acquires a session-level advisory lock and exits if another worker already owns it; the lock is released on graceful shutdown and automatically on database disconnect. SQLite development mode does not provide cross-process worker exclusion. The in-process account lock serializes admission, invitation, revocation, trusted authorization, and removal retries.
 - The GitHub Actions suite uses simulated Telegram interactions. A green CI run does not prove live Bot API permissions, message editing behavior, join-request admission, or EthioDeploy startup.
 - Age eligibility is calculated from the submitted DOB; identity-document authenticity and facial liveness are not independently verified.
 - The bot uses PostgreSQL for production persistence. SQLite is for local development and tests only.

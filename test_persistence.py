@@ -20,7 +20,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, acquire_worker_lock)
 
 
 def open_secondary_connection():
@@ -373,6 +373,10 @@ class PostgresMigrationTests(unittest.TestCase):
                     user_id INTEGER PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending'
                 );
+                CREATE TABLE community_removal_tasks (
+                    user_id INTEGER PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT, created_at TEXT NOT NULL, next_attempt_at TEXT NOT NULL DEFAULT ''
+                );
             """)
             source.execute(
                 "INSERT INTO users VALUES(?,?,?,?,?,?,?)",
@@ -395,6 +399,10 @@ class PostgresMigrationTests(unittest.TestCase):
                 "INSERT INTO invite_links VALUES(?,?,?,?,?)",
                 (user_id, "https://t.me/+migration", "2026-12-02T00:00:00+00:00", "2026-12-01T00:00:00+00:00", "failed"),
             )
+            source.execute(
+                "INSERT INTO community_removal_tasks VALUES(?,?,?,?,?)",
+                (user_id, 2, "TelegramError", "2026-12-01T00:00:00+00:00", "2026-12-01T00:10:00+00:00"),
+            )
             source.commit()
             source.close()
 
@@ -407,12 +415,14 @@ class PostgresMigrationTests(unittest.TestCase):
                 task = target.execute("SELECT reason FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456)).fetchone()
                 event = target.execute("SELECT event,target_id FROM audit_events WHERE id=%s", (17,)).fetchone()
                 invite = target.execute("SELECT delivery_status FROM invite_links WHERE user_id=%s", (user_id,)).fetchone()
+                removal = target.execute("SELECT attempts,last_error FROM community_removal_tasks WHERE user_id=%s", (user_id,)).fetchone()
                 self.assertEqual((user["status"], user["dob"]), ("approved", None))
                 self.assertEqual(session["stage"], "selfie")
                 self.assertIsNone(setting)
                 self.assertEqual(task["reason"], "migration-test")
                 self.assertEqual((event["event"], event["target_id"]), ("approved", user_id))
                 self.assertEqual(invite["delivery_status"], "failed")
+                self.assertEqual((removal["attempts"], removal["last_error"]), (2, "TelegramError"))
             finally:
                 target.execute("DELETE FROM users WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM sessions WHERE user_id=%s", (user_id,))
@@ -420,6 +430,7 @@ class PostgresMigrationTests(unittest.TestCase):
                 target.execute("DELETE FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456))
                 target.execute("DELETE FROM audit_events WHERE id=%s", (17,))
                 target.execute("DELETE FROM invite_links WHERE user_id=%s", (user_id,))
+                target.execute("DELETE FROM community_removal_tasks WHERE user_id=%s", (user_id,))
                 target.commit()
                 target.close()
 
@@ -1239,15 +1250,25 @@ class RevocationSafetyTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.commit()
 
-    async def test_revocation_losing_state_race_does_not_start_cleanup(self):
+    async def test_revocation_claims_denial_and_queues_removal_atomically(self):
         user_id = 799993002
         set_user(user_id, "approved", [99102])
-        context = SimpleNamespace(bot=SimpleNamespace())
-        with patch("bot.transition_user", return_value=False) as transition, patch("bot.delete_review_messages", AsyncMock()) as deletion:
-            result = await revoke_account(context, user_id)
-        self.assertEqual(result["status"], "changed")
-        deletion.assert_not_awaited()
-        self.assertEqual(get_status(user_id), "approved")
+
+        class FailingBot:
+            async def ban_chat_member(self, chat_id, target):
+                raise TelegramError("temporary failure")
+
+        with patch("bot.delete_review_messages", AsyncMock()) as deletion:
+            result = await revoke_account(SimpleNamespace(bot=FailingBot()), user_id)
+        self.assertEqual(result["status"], "revoked")
+        self.assertFalse(result["removed"])
+        deletion.assert_awaited_once()
+        self.assertEqual(get_status(user_id), "revoked")
+        task = db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (user_id,)
+        ).fetchone()
+        self.assertIsNotNone(task)
+        db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (user_id,))
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.commit()
 
@@ -1274,9 +1295,100 @@ class RevocationSafetyTests(unittest.IsolatedAsyncioTestCase):
         with patch("bot.delete_review_messages", AsyncMock()):
             result = await revoke_account(SimpleNamespace(bot=FakeBot()), user_id)
         self.assertFalse(result["invite_revoked"])
+        self.assertTrue(result["removed"])
         self.assertEqual(get_status(user_id), "revoked")
         self.assertIsNotNone(db.execute("SELECT user_id FROM invite_links WHERE user_id=?", (user_id,)).fetchone())
-        db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
+        self.assertIsNotNone(db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (user_id,)
+        ).fetchone())
+        db.execute(
+            "UPDATE community_removal_tasks SET next_attempt_at=? WHERE user_id=?",
+            (now(), user_id),
+        )
+        db.commit()
+
+        class RecoveringBot:
+            async def revoke_chat_invite_link(self, chat_id, invite_link):
+                return True
+
+            async def ban_chat_member(self, chat_id, target):
+                return True
+
+            async def unban_chat_member(self, chat_id, target, only_if_banned=True):
+                return True
+
+        await retry_community_removals(SimpleNamespace(bot=RecoveringBot()))
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM invite_links WHERE user_id=?", (user_id,)
+        ).fetchone())
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (user_id,)
+        ).fetchone())
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+
+class SingleWorkerGuardTests(unittest.TestCase):
+    def test_postgres_lock_allows_first_worker(self):
+        with patch.object(db, "backend", "postgres"), patch("bot.db.execute") as execute:
+            execute.return_value.fetchone.return_value = {"acquired": True}
+            acquire_worker_lock()
+            execute.assert_called_once_with(
+                "SELECT pg_try_advisory_lock(?) AS acquired", (731942680114,)
+            )
+
+    def test_postgres_lock_rejects_second_worker(self):
+        with patch.object(db, "backend", "postgres"), patch("bot.db.execute") as execute:
+            execute.return_value.fetchone.return_value = {"acquired": False}
+            with self.assertRaisesRegex(RuntimeError, "Another production worker"):
+                acquire_worker_lock()
+
+
+class DurableCommunityRemovalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_revocation_is_durable_and_retried(self):
+        user_id = 799994001
+        set_user(user_id, "approved", [])
+
+        class FailingBot:
+            async def ban_chat_member(self, chat_id, target):
+                raise TelegramError("temporary Telegram failure")
+
+        with patch("bot.delete_review_messages", AsyncMock()):
+            result = await revoke_account(SimpleNamespace(bot=FailingBot()), user_id)
+
+        self.assertFalse(result["removed"])
+        self.assertEqual(get_status(user_id), "revoked")
+        task = db.execute(
+            "SELECT attempts,last_error FROM community_removal_tasks WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+        self.assertIsNotNone(task)
+        self.assertEqual(task["attempts"], 1)
+        self.assertEqual(task["last_error"], "TelegramError")
+        db.execute(
+            "UPDATE community_removal_tasks SET next_attempt_at=? WHERE user_id=?",
+            (now(), user_id),
+        )
+        db.commit()
+
+        class RecoveringBot:
+            def __init__(self):
+                self.banned = []
+                self.unbanned = []
+
+            async def ban_chat_member(self, chat_id, target):
+                self.banned.append((chat_id, target))
+
+            async def unban_chat_member(self, chat_id, target, only_if_banned=True):
+                self.unbanned.append((chat_id, target, only_if_banned))
+
+        bot = RecoveringBot()
+        await retry_community_removals(SimpleNamespace(bot=bot))
+        self.assertEqual(bot.banned, [(CHANNEL_ID, user_id)])
+        self.assertEqual(bot.unbanned, [(CHANNEL_ID, user_id, True)])
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (user_id,)
+        ).fetchone())
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.commit()
 
