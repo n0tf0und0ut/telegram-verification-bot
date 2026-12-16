@@ -20,7 +20,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, acquire_worker_lock)
 
 
 def open_secondary_connection():
@@ -1289,6 +1289,22 @@ class RevocationSafetyTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.commit()
+
+
+class SingleWorkerGuardTests(unittest.TestCase):
+    def test_postgres_lock_allows_first_worker(self):
+        with patch.object(db, "backend", "postgres"), patch("bot.db.execute") as execute:
+            execute.return_value.fetchone.return_value = {"acquired": True}
+            acquire_worker_lock()
+            execute.assert_called_once_with(
+                "SELECT pg_try_advisory_lock(?) AS acquired", (731942680114,)
+            )
+
+    def test_postgres_lock_rejects_second_worker(self):
+        with patch.object(db, "backend", "postgres"), patch("bot.db.execute") as execute:
+            execute.return_value.fetchone.return_value = {"acquired": False}
+            with self.assertRaisesRegex(RuntimeError, "Another production worker"):
+                acquire_worker_lock()
 
 
 class DurableCommunityRemovalTests(unittest.IsolatedAsyncioTestCase):
