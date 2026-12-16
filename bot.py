@@ -40,6 +40,7 @@ class Database:
 
 
 if DATABASE_URL:
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
     import psycopg
     from psycopg.rows import dict_row
 
