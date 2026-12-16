@@ -2,11 +2,20 @@ import json
 import logging
 import os
 import sqlite3
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    ChatJoinRequestHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 from age_check import parse_dob_and_age
+from admission import join_request_decision
 
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
@@ -29,7 +38,7 @@ if "review_message_ids" not in columns:
     db.execute("ALTER TABLE users ADD COLUMN review_message_ids TEXT")
 if "keep_review" not in columns:
     db.execute("ALTER TABLE users ADD COLUMN keep_review INTEGER NOT NULL DEFAULT 0")
-# Remove DOB values persisted by earlier versions. New submissions are not stored in SQLite.
+# Remove DOB values persisted by earlier versions. New DOB values are not stored in SQLite.
 db.execute("UPDATE users SET dob=NULL")
 db.commit()
 
@@ -81,7 +90,6 @@ async def try_delete_applicant_message(message, uid):
     try:
         await message.delete()
     except Exception:
-        # Best effort only: Telegram may reject deletion or the message may be too old.
         log.warning("Could not delete applicant message %s for user %s", message.message_id, uid)
 
 
@@ -92,6 +100,14 @@ def consent_markup(uid):
     ]])
 
 
+async def make_request_link(context, expires_hours=24):
+    """Create a join-request link; admission is authorized against the applicant's Telegram ID."""
+    kwargs = {"chat_id": CHANNEL_ID, "creates_join_request": True}
+    if expires_hours is not None:
+        kwargs["expire_date"] = datetime.now(timezone.utc) + timedelta(hours=expires_hours)
+    return await context.bot.create_chat_invite_link(**kwargs)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
         await update.effective_message.reply_text("Open a private chat with me to complete verification.")
@@ -99,13 +115,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     status = get_status(uid)
     if status == "approved":
-        await update.message.reply_text("Your verification is approved. Use /access for a channel invitation.")
+        await update.message.reply_text("Your verification is approved. Use /access to receive your community invitation.")
         return
     if status == "pending":
         await update.message.reply_text("Your application is already submitted and awaiting review.")
         return
     if status == "rejected":
         await update.message.reply_text("Your application was not approved. Contact the channel administrator.")
+        return
+    if status == "revoked":
+        await update.message.reply_text("Your access authorization has been revoked. Contact the channel administrator.")
         return
     context.user_data.clear()
     context.user_data["stage"] = "consent"
@@ -154,7 +173,7 @@ async def delete_me(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     status = get_status(uid)
     await delete_review_messages(context, uid)
-    set_user(uid, status if status in ("approved", "rejected") else "new")
+    set_user(uid, status if status in ("approved", "rejected", "revoked") else "new")
     context.user_data.clear()
     await update.message.reply_text(
         "The bot has attempted to delete administrator review messages and cleared bot-held "
@@ -163,16 +182,17 @@ async def delete_me(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def access(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if get_status(update.effective_user.id) != "approved":
+    uid = update.effective_user.id
+    if get_status(uid) != "approved":
         await update.message.reply_text("You must be approved before requesting access.")
         return
     try:
-        link = await context.bot.create_chat_invite_link(
-            chat_id=CHANNEL_ID, member_limit=1,
-            expire_date=datetime.now(timezone.utc) + timedelta(hours=24))
-        await update.message.reply_text("Your one-use invitation (expires in 24 hours):\n" + link.invite_link)
+        link = await make_request_link(context, expires_hours=24)
+        await update.message.reply_text(
+            "Your community invitation (valid for 24 hours):\n" + link.invite_link +
+            "\n\nOnly your approved Telegram account will be admitted.")
     except Exception:
-        log.exception("Could not create invite link")
+        log.exception("Could not create invite link for applicant %s", uid)
         await update.message.reply_text("I couldn't create an invitation. Contact the administrator.")
 
 
@@ -247,8 +267,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ADMIN_ID, selfie_file_id,
             caption=f"SELFIE · Applicant {uid}", reply_markup=keyboard)
         review_ids.append(m.message_id)
-        set_keep_review(uid, False)  # New applications default to deletion.
         set_user(uid, "pending", review_ids)
+        set_keep_review(uid, False)
         context.user_data.clear()
         await update.message.reply_text(
             "APPLICATION SUBMITTED\n\nYour information has been sent to the channel administrator "
@@ -294,26 +314,104 @@ async def admin_actions(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("This application is no longer pending.", show_alert=True)
         return
     status = "approved" if action == "approve" else "rejected"
-    await q.answer("Approved" if action == "approve" else "Rejected")
-    # Retention is an explicit administrator choice. Default is deletion.
     row = get_user(uid)
     keep_review = bool(row[2]) if row else False
-    if keep_review:
-        set_user(uid, status, json.loads(row[1] or "[]"))
-    else:
+    review_ids = json.loads(row[1] or "[]") if row and row[1] else []
+    if not keep_review:
         await delete_review_messages(context, uid)
-        set_user(uid, status)
+        review_ids = []
+    set_user(uid, status, review_ids)
+    await q.answer("Approved" if action == "approve" else "Rejected")
     try:
         await q.edit_message_reply_markup(reply_markup=None)
     except Exception:
         log.info("Review keyboard unavailable for applicant %s", uid)
-    try:
-        if status == "approved":
-            await context.bot.send_message(uid, "VERIFICATION APPROVED\n\nSend /access to receive your one-use channel invitation.")
-        else:
+    if status == "approved":
+        try:
+            link = await make_request_link(context, expires_hours=24)
+            await context.bot.send_message(
+                uid,
+                "VERIFICATION APPROVED\n\n"
+                "Your application has been approved. Use this invitation to request entry to The Bus Stop "
+                "within 24 hours:\n" + link.invite_link +
+                "\n\nAdmission is checked against your Telegram account; forwarding the link will not authorize another account.")
+        except Exception:
+            log.exception("Could not deliver approved invitation to applicant %s", uid)
+            try:
+                await context.bot.send_message(
+                    ADMIN_ID,
+                    f"Applicant {uid} was approved, but I could not deliver the invitation. "
+                    "They must start the bot before I can message them; use /access after they do.")
+            except Exception:
+                log.exception("Could not alert administrator about failed invite delivery")
+    else:
+        try:
             await context.bot.send_message(uid, "VERIFICATION NOT APPROVED\n\nContact the channel administrator if you believe this is an error.")
+        except Exception:
+            log.exception("Could not notify applicant %s", uid)
+
+
+async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    request = update.chat_join_request
+    if request.chat.id != CHANNEL_ID:
+        return
+    uid = request.from_user.id
+    status = get_status(uid)
+    decision = join_request_decision(status)
+    try:
+        if decision == "approve":
+            await context.bot.approve_chat_join_request(chat_id=CHANNEL_ID, user_id=uid)
+            log.info("Approved community join request for authorized user %s", uid)
+        else:
+            await context.bot.decline_chat_join_request(chat_id=CHANNEL_ID, user_id=uid)
+            log.warning("Declined community join request for unauthorized user %s (status=%s)", uid, status)
     except Exception:
-        log.exception("Could not notify applicant %s", uid)
+        log.exception("Could not process community join request for user %s", uid)
+
+
+async def allow_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    if len(context.args) != 1 or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /allow TELEGRAM_USER_ID")
+        return
+    uid = int(context.args[0])
+    set_user(uid, "approved")
+    await update.message.reply_text(
+        f"Telegram account {uid} is now authorized. They can use the community entry-request link. "
+        "They do not need to start or interact with this bot.")
+
+
+async def revoke_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    if len(context.args) != 1 or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /revoke TELEGRAM_USER_ID")
+        return
+    uid = int(context.args[0])
+    set_user(uid, "revoked")
+    try:
+        await context.bot.ban_chat_member(chat_id=CHANNEL_ID, user_id=uid)
+        await context.bot.unban_chat_member(chat_id=CHANNEL_ID, user_id=uid, only_if_banned=True)
+        detail = " They have also been removed from the community if they were a member."
+    except Exception:
+        log.exception("Could not remove revoked user %s from the channel", uid)
+        detail = " Their future join requests will be declined; I could not confirm removal from the channel."
+    await update.message.reply_text(f"Authorization revoked for {uid}.{detail}")
+
+
+async def entry_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    try:
+        link = await make_request_link(context, expires_hours=None)
+        await update.message.reply_text(
+            "COMMUNITY ENTRY-REQUEST LINK\n\n" + link.invite_link +
+            "\n\nYou can pin this in the verification channel or share it directly. "
+            "The bot admits only Telegram accounts already marked approved; everyone else is declined.")
+    except Exception:
+        log.exception("Could not create community entry-request link")
+        await update.message.reply_text("Could not create the entry link. Check the bot's channel permissions.")
 
 
 async def pending(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -354,14 +452,18 @@ def main():
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CommandHandler("delete_me", delete_me))
     app.add_handler(CommandHandler("access", access))
+    app.add_handler(CommandHandler("allow", allow_user))
+    app.add_handler(CommandHandler("revoke", revoke_user))
+    app.add_handler(CommandHandler("entry_link", entry_link))
     app.add_handler(CommandHandler("pending", pending))
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(CommandHandler("purge", purge))
     app.add_handler(CallbackQueryHandler(consent_action, pattern=r"^consent:"))
     app.add_handler(CallbackQueryHandler(admin_actions, pattern=r"^(approve|reject|retain):"))
+    app.add_handler(ChatJoinRequestHandler(handle_join_request))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    app.run_polling()
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
