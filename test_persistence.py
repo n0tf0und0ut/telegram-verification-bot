@@ -1612,7 +1612,7 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
         update = SimpleNamespace(
             effective_chat=SimpleNamespace(type="private", id=target),
             effective_user=SimpleNamespace(id=target),
-            effective_message=SimpleNamespace(chat=SimpleNamespace(id=target)),
+            effective_message=SimpleNamespace(chat=SimpleNamespace(id=target), message_id=9931),
         )
         with patch("bot.upsert_ui_message", new=AsyncMock()) as upsert:
             await start(update, SimpleNamespace(args=["verify"]))
@@ -1736,7 +1736,7 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.unbanned, [target])
         task = db.execute("SELECT action,last_error FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone()
         self.assertEqual((task["action"], task["last_error"]), ("unban", "InviteRevocationPending"))
-        self.assertEqual(get_status(target), "unbanning")
+        self.assertEqual(get_status(target), "revoked")
         db.execute("DELETE FROM invite_links WHERE user_id=?", (target,))
         db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target,))
         db.execute("DELETE FROM users WHERE user_id=?", (target,))
