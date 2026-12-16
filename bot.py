@@ -782,6 +782,22 @@ async def send_invitation(context, uid):
             log.exception("Could not alert administrator about invite creation failure")
         audit(ADMIN_ID, uid, "invitation_creation_failed", str(exc)[:500])
         return "creation_failed"
+    # Invitation creation is an external side effect. Re-check authorization
+    # after it completes so a concurrent revocation cannot result in delivery
+    # of a still-active join-request link.
+    if get_status(uid) != "approved":
+        invite = db.execute(
+            "SELECT invite_link FROM invite_links WHERE user_id=?", (uid,)
+        ).fetchone()
+        if invite and invite["invite_link"] == link:
+            try:
+                await context.bot.revoke_chat_invite_link(CHANNEL_ID, link)
+            except TelegramError:
+                log.exception("Could not revoke invitation created during concurrent revocation for %s", uid)
+            else:
+                db.execute("DELETE FROM invite_links WHERE user_id=?", (uid,))
+                db.commit()
+        return "revoked"
     try:
         await send_ui_message(uid,
             "<h2>ACCESS APPROVED</h2>"
