@@ -504,8 +504,7 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(real_transition(target, "pending", "approved"))
             return real_transition(target, expected, new_status, review_ids)
 
-        with patch("bot.transition_user", side_effect=approval_wins), \\
-             patch("bot.delete_review_messages", AsyncMock()) as deletion:
+        with patch("bot.transition_user", side_effect=approval_wins) as transition, patch("bot.delete_review_messages", AsyncMock()) as deletion:
             self.assertEqual(await expire_pending_applications(context, days=30), 0)
         self.assertEqual(get_status(user_id), "approved")
         deletion.assert_not_awaited()
