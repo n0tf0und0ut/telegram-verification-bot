@@ -133,6 +133,11 @@ async def retry_deletions(context, limit=100):
                         db.execute("UPDATE users SET review_message_ids=? WHERE user_id=?", (json.dumps(refs), applicant))
                 except (ValueError, TypeError, json.JSONDecodeError):
                     log.exception("Could not reconcile deleted review message %s", row["message_id"])
+        except BadRequest as exc:
+            if "message to delete not found" in str(exc).lower() or "message not found" in str(exc).lower():
+                db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+            else:
+                db.execute("UPDATE deletion_tasks SET attempts=attempts+1,last_error=? WHERE id=?", (str(exc)[:500], row["id"]))
         except TelegramError as exc:
             db.execute("UPDATE deletion_tasks SET attempts=attempts+1,last_error=? WHERE id=?", (str(exc)[:500], row["id"]))
     db.commit()
@@ -210,7 +215,8 @@ def admin_menu():
          InlineKeyboardButton("Revoke access", callback_data="admin:revoke")],
         [InlineKeyboardButton("Approved users", callback_data="admin:approved:0"),
          InlineKeyboardButton("Statistics", callback_data="admin:stats")],
-        [InlineKeyboardButton("Retry document cleanup", callback_data="admin:cleanup")],
+        [InlineKeyboardButton("Retry document cleanup", callback_data="admin:cleanup"),
+         InlineKeyboardButton("Recent activity", callback_data="admin:audit")],
     ])
 
 
@@ -464,6 +470,10 @@ async def admin_callback(q, context, action, parts):
         await retry_deletions(context)
         remaining = db.execute("SELECT COUNT(*) n FROM deletion_tasks").fetchone()["n"]
         await q.edit_message_text(f"Cleanup retry finished. Outstanding deletion tasks: {remaining}.", reply_markup=admin_back())
+    elif action == "audit":
+        rows = db.execute("SELECT target_id,event,created_at FROM audit_events ORDER BY id DESC LIMIT 25").fetchall()
+        body = "\\n".join(f"{r['created_at'][:16]} · {r['event']} · {r['target_id']}" for r in rows) or "No recorded activity."
+        await q.edit_message_text("RECENT ADMINISTRATIVE ACTIVITY\\n\\n" + body, reply_markup=admin_back())
     elif action == "stats":
         rows = db.execute("SELECT status,COUNT(*) n FROM users GROUP BY status").fetchall()
         body = "\n".join(f"{r['status']}: {r['n']}" for r in rows) or "No records."
@@ -562,6 +572,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     reply_markup=admin_menu())
             else:
                 await delete_review_messages(context, target)
+                invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target,)).fetchone()
+                if invite:
+                    try:
+                        await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
+                    except TelegramError:
+                        log.exception("Could not revoke outstanding invite for %s", target)
                 set_user(target, "revoked", [], source="revoked")
                 db.execute("DELETE FROM invite_links WHERE user_id=?", (target,))
                 db.commit()
@@ -794,10 +810,11 @@ async def maintenance_loop(app):
 
 
 async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE):
-    log.error("Unhandled bot exception", exc_info=context.error)
+    error = context.error
+    log.error("Unhandled bot exception: %s", type(error).__name__, exc_info=(type(error), error, error.__traceback__))
     try:
         await context.bot.send_message(ADMIN_ID,
-            f"BOT ERROR · {type(context.error).__name__}: {str(context.error)[:700]}")
+            f"BOT ERROR · {type(error).__name__}. Check service logs for details.")
     except TelegramError:
         log.exception("Could not deliver error alert to administrator")
 
