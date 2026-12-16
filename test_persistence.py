@@ -1419,6 +1419,54 @@ class RevocationSafetyTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
 
 
+class AdminRevocationConfirmationTests(unittest.IsolatedAsyncioTestCase):
+    def make_update(self, callback_data):
+        query = SimpleNamespace(
+            data=callback_data,
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=991),
+            answer=AsyncMock(),
+        )
+        return SimpleNamespace(callback_query=query), query
+
+    async def test_revoke_confirmation_executes_only_matching_pending_target(self):
+        target = 799995001
+        save_session(ADMIN_ID, "admin_revoke_confirm", {"target_id": target})
+        update, query = self.make_update(f"admin:revoke_confirm:{target}")
+        result = {"status": "revoked", "removed": True, "invite_revoked": True}
+        with patch("bot.revoke_account", new=AsyncMock(return_value=result)) as revoke, \
+             patch("bot.telegram_api", new=AsyncMock(return_value=True)):
+            await callback_router(update, SimpleNamespace())
+        revoke.assert_awaited_once()
+        self.assertEqual(revoke.await_args.args[1], target)
+        self.assertEqual(revoke.await_args.kwargs["actor_id"], ADMIN_ID)
+        self.assertIsNone(get_session(ADMIN_ID)[0])
+        query.answer.assert_awaited_once()
+
+    async def test_revoke_confirmation_rejects_mismatched_target(self):
+        save_session(ADMIN_ID, "admin_revoke_confirm", {"target_id": 799995002})
+        update, _ = self.make_update("admin:revoke_confirm:799995003")
+        with patch("bot.revoke_account", new=AsyncMock()) as revoke, \
+             patch("bot.telegram_api", new=AsyncMock(return_value=True)):
+            await callback_router(update, SimpleNamespace())
+        revoke.assert_not_awaited()
+        self.assertIsNone(get_session(ADMIN_ID)[0])
+
+    async def test_cancel_revocation_does_not_change_account(self):
+        target = 799995004
+        set_user(target, "approved")
+        save_session(ADMIN_ID, "admin_revoke_confirm", {"target_id": target})
+        update, _ = self.make_update("admin:revoke_cancel")
+        with patch("bot.revoke_account", new=AsyncMock()) as revoke, \
+             patch("bot.telegram_api", new=AsyncMock(return_value=True)):
+            await callback_router(update, SimpleNamespace())
+        revoke.assert_not_awaited()
+        self.assertEqual(get_status(target), "approved")
+        self.assertIsNone(get_session(ADMIN_ID)[0])
+        db.execute("DELETE FROM users WHERE user_id=?", (target,))
+        db.commit()
+
+
 class SingleWorkerGuardTests(unittest.TestCase):
     def test_postgres_lock_allows_first_worker(self):
         with patch.object(db, "backend", "postgres"), patch("bot.db.execute") as execute:
