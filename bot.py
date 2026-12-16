@@ -485,6 +485,19 @@ async def reset_private_chat(context, uid, command_message_id=None):
         pass
     if command_message_id:
         known.add(int(command_message_id))
+    # Pending review albums are the only deliberately retained admin-chat
+    # messages: deleting them on /start would destroy evidence awaiting review.
+    protected = set()
+    if uid == ADMIN_ID:
+        pending = db.execute(
+            "SELECT review_message_ids FROM users WHERE status IN ('pending','submitting')"
+        ).fetchall()
+        for row in pending:
+            try:
+                protected.update(int(mid) for mid in json.loads(row["review_message_ids"] or "[]"))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+    known.difference_update(protected)
     for message_id in sorted(known, reverse=True):
         await delete_message_tracked(context, uid, message_id, "start_chat_reset")
     db.execute("DELETE FROM settings WHERE key LIKE ?", (f"ui_message:{uid}:%",))
