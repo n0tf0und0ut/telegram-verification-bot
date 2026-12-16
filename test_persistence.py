@@ -520,7 +520,7 @@ class ButtonEndToEndTests(unittest.IsolatedAsyncioTestCase):
         ))
         re = __import__("re")
         handled = set(re.findall(r"""(?:if|elif) action == ['"]([a-z_]+)['"]""", source))
-        for group in re.findall(r"""action in \\(([^)]*)\\)""", source):
+        for group in re.findall(r"""action in \(([^)]*)\)""", source):
             handled.update(re.findall(r"""['"]([a-z_]+)['"]""", group))
         self.assertTrue(declared, "No inline callback buttons were discovered")
         self.assertEqual(declared - handled, set(), f"Buttons without handlers: {sorted(declared - handled)}")
