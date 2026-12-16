@@ -2,6 +2,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 
 from telegram.error import TelegramError
@@ -14,7 +15,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, main_menu, retry_deletions, save_session, send_invitation, set_user)
+from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, main_menu, rich_reply_markup, retry_deletions, save_session, send_invitation, set_user)
 
 
 def open_secondary_connection():
@@ -53,42 +54,43 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(labels[:2], ["Begin verification", "Application status"])
 
 
-    async def test_applicant_prompt_edits_existing_message_in_place(self):
-        class FakeBot:
-            def __init__(self):
-                self.edited = None
-                self.sent = False
-
-            async def edit_message_text(self, **kwargs):
-                self.edited = kwargs
-
-            async def send_message(self, **kwargs):
-                self.sent = True
-                return SimpleNamespace(message_id=999)
-
-        bot = FakeBot()
+    async def test_applicant_prompt_edits_existing_rich_message_in_place(self):
+        api = AsyncMock(return_value=True)
         payload = {"prompt_message_id": 123}
-        result = await edit_prompt(
-            SimpleNamespace(bot=bot), 700009, payload, "<b>02 / 03</b>"
-        )
+        with patch("bot.telegram_api", api):
+            result = await edit_prompt(
+                SimpleNamespace(), 700009, payload, "<h2>02 / 03</h2>"
+            )
         self.assertEqual(result, 123)
-        self.assertEqual(bot.edited["message_id"], 123)
-        self.assertFalse(bot.sent)
-
-    async def test_applicant_prompt_recreates_missing_message_and_remembers_id(self):
-        class FakeBot:
-            async def edit_message_text(self, **kwargs):
-                raise TelegramError("message to edit not found")
-
-            async def send_message(self, **kwargs):
-                return SimpleNamespace(message_id=1000)
-
-        payload = {"prompt_message_id": 456}
-        result = await edit_prompt(
-            SimpleNamespace(bot=FakeBot()), 700010, payload, "<b>Continue</b>"
+        self.assertEqual(api.await_args.args[0], "editMessageText")
+        self.assertEqual(api.await_args.args[1]["message_id"], 123)
+        self.assertEqual(
+            api.await_args.args[1]["rich_message"]["html"], "<h2>02 / 03</h2>"
         )
+
+    async def test_applicant_prompt_recreates_missing_rich_message(self):
+        api = AsyncMock(side_effect=[
+            TelegramError("message to edit not found"),
+            {"message_id": 1000},
+        ])
+        payload = {"prompt_message_id": 456}
+        with patch("bot.telegram_api", api):
+            result = await edit_prompt(
+                SimpleNamespace(), 700010, payload, "<h2>Continue</h2>"
+            )
         self.assertEqual(result, 1000)
         self.assertEqual(payload["prompt_message_id"], 1000)
+        self.assertEqual(api.await_args_list[0].args[0], "editMessageText")
+        self.assertEqual(api.await_args_list[1].args[0], "sendRichMessage")
+
+    def test_rich_keyboard_uses_semantic_button_styles(self):
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Continue", callback_data="user:consent")],
+            [InlineKeyboardButton("Cancel", callback_data="user:cancel")],
+        ])
+        rows = rich_reply_markup(markup)["inline_keyboard"]
+        self.assertEqual(rows[0][0]["style"], "primary")
+        self.assertEqual(rows[1][0]["style"], "danger")
 
 
 class PersistentWorkflowTests(unittest.TestCase):
