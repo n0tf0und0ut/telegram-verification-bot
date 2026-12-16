@@ -275,6 +275,10 @@ class Database:
         if self.backend == "sqlite":
             self.connection.commit()
 
+    def transaction(self):
+        """Return a backend-native transaction context for multi-write invariants."""
+        return self.connection.transaction() if self.backend == "postgres" else self.connection
+
 
 if DATABASE_URL:
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
@@ -780,10 +784,51 @@ async def delete_review_messages(context, uid):
     for mid in ids:
         if not await delete_message_tracked(context, ADMIN_ID, mid, f"review:{uid}"):
             failed.append(mid)
-    db.execute("UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=?",
-               (json.dumps(failed), now(), uid))
-    db.commit()
+    # Remove only the IDs this cleanup actually owned. A new submission may
+    # have appended different review IDs while Telegram deletion was in flight.
+    current = get_user(uid)
+    if current:
+        try:
+            current_ids = json.loads(current["review_message_ids"] or "[]")
+        except (TypeError, json.JSONDecodeError):
+            current_ids = []
+        remaining = [mid for mid in current_ids if mid not in ids]
+        remaining.extend(mid for mid in failed if mid not in remaining)
+        db.execute(
+            "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=?",
+            (json.dumps(remaining), now(), uid),
+        )
+        db.commit()
     return failed
+
+
+def claim_expiration_and_queue_cleanup(uid):
+    """Atomically claim expiry and persist all review deletions before any API call."""
+    with db.transaction():
+        row = db.execute(
+            "SELECT review_message_ids FROM users WHERE user_id=? AND status='pending'",
+            (uid,),
+        ).fetchone()
+        if not row:
+            return False
+        cursor = db.execute(
+            "UPDATE users SET status='expired',dob=NULL,updated_at=? "
+            "WHERE user_id=? AND status='pending'",
+            (now(), uid),
+        )
+        if cursor.rowcount != 1:
+            return False
+        try:
+            message_ids = json.loads(row["review_message_ids"] or "[]")
+        except (TypeError, json.JSONDecodeError):
+            message_ids = []
+        for message_id in message_ids:
+            db.execute(
+                "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING",
+                (ADMIN_ID, message_id, f"review:{uid}", now(), now()),
+            )
+    return True
 
 
 async def make_request_link(context, expires_hours=24):
@@ -1498,12 +1543,10 @@ async def expire_pending_applications(context, days=30):
     expired_count = 0
     for row in rows:
         uid = row["user_id"]
-        # Claim the pending state before touching administrator evidence.
-        # Approval, rejection, withdrawal, and expiration therefore compete
-        # through the same atomic compare-and-set; a losing expiry is inert.
-        if not transition_user(uid, "pending", "expired"):
+        # The state claim and durable deletion outbox are one transaction.
+        # A crash after commit cannot strand review evidence without a retry task.
+        if not claim_expiration_and_queue_cleanup(uid):
             continue
-        await delete_review_messages(context, uid)
         audit(ADMIN_ID, uid, "application_expired")
         expired_count += 1
     return expired_count
