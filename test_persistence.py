@@ -494,6 +494,12 @@ class PostgresMigrationTests(unittest.TestCase):
                 "INSERT INTO community_removal_tasks VALUES(?,?,?,?,?)",
                 (user_id, 2, "TelegramError", "2026-12-01T00:00:00+00:00", "2026-12-01T00:10:00+00:00"),
             )
+            source.execute("ALTER TABLE community_removal_tasks ADD COLUMN action TEXT NOT NULL DEFAULT 'remove'")
+            source.execute("UPDATE community_removal_tasks SET action='ban' WHERE user_id=?", (user_id,))
+            source.execute(
+                "INSERT INTO community_removal_tasks VALUES(?,?,?,?,?,?)",
+                (user_id + 1, 1, None, "2026-12-01T00:00:00+00:00", "", "unban"),
+            )
             source.commit()
             source.close()
 
@@ -516,7 +522,9 @@ class PostgresMigrationTests(unittest.TestCase):
                 self.assertEqual(task["reason"], "migration-test")
                 self.assertEqual((event["event"], event["target_id"]), ("approved", user_id))
                 self.assertEqual((invite["delivery_status"], invite["notification_status"]), ("failed", "pending"))
-                self.assertEqual((removal["attempts"], removal["last_error"], removal["action"]), (2, "TelegramError", "remove"))
+                self.assertEqual((removal["attempts"], removal["last_error"], removal["action"]), (2, "TelegramError", "ban"))
+                imported_unban = target.execute("SELECT action FROM community_removal_tasks WHERE user_id=%s", (user_id + 1,)).fetchone()
+                self.assertEqual(imported_unban["action"], "unban")
                 # The migration also upgrades an already-existing legacy target table.
                 columns = {row["column_name"] for row in target.execute(
                     "SELECT column_name FROM information_schema.columns "
@@ -531,6 +539,7 @@ class PostgresMigrationTests(unittest.TestCase):
                 target.execute("DELETE FROM audit_events WHERE id=%s", (799991234,))
                 target.execute("DELETE FROM invite_links WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM community_removal_tasks WHERE user_id=%s", (user_id,))
+                target.execute("DELETE FROM community_removal_tasks WHERE user_id=%s", (user_id + 1,))
                 target.commit()
                 target.close()
 
