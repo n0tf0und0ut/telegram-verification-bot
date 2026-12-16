@@ -46,7 +46,7 @@ Open the bot's private chat and send `/start` once to open the control panel. Al
 - **Approve / Reject**: decide from the dashboard or the controls attached to the submitted review media.
 - **Approved accounts**: view recently approved accounts and resend invitations.
 - **Authorize account**: authorize a trusted exception by Telegram numeric ID without requiring that person to start or message the bot. The bot generates a controlled join-request link for the administrator to share. This is an authorization exception, not age verification.
-- **Revoke access**: revoke an outstanding invitation where possible, attempt to remove the user from the community, and decline future join requests.
+- **Revoke access**: enter the target's numeric Telegram ID, review a confirmation screen showing the target ID and current status, then explicitly confirm or cancel. Confirmation revokes an outstanding invitation where possible, attempts community removal, and causes future join requests to be declined.
 - **Retry privacy cleanup**: retry outstanding Telegram message deletions and revoked-account community removals; show both remaining queue counts.
 - **Activity log / Statistics**: review recent administrative actions and account counts.
 
