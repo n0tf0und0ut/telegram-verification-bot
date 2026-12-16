@@ -605,7 +605,7 @@ class ApplicantUploadFlowTests(unittest.IsolatedAsyncioTestCase):
             await process_upload(self.update(uid, 7303), context, {"kind": "photo", "file_id": "selfie-file"})
         self.assertEqual(get_status(uid), "new")
         self.assertEqual(get_session(uid), (None, {}))
-        self.assertEqual(deletion.await_count, 2)
+        self.assertEqual(deletion.await_count, 3)
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
         db.commit()
@@ -618,7 +618,7 @@ class ApplicantUploadFlowTests(unittest.IsolatedAsyncioTestCase):
             "license_file": {"kind": "photo", "file_id": "license-file"},
         })
         album = AsyncMock(return_value=[7203, 7204])
-        with patch("bot.delete_message_tracked", AsyncMock()), patch("bot.send_review_album", album):
+        with patch("bot.delete_message_tracked", AsyncMock()), patch("bot.send_review_album", album), patch("bot.send_ui_message", AsyncMock()):
             await process_upload(
                 self.update(uid, 7205),
                 SimpleNamespace(bot=SimpleNamespace()),
