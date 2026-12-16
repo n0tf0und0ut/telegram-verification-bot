@@ -1037,7 +1037,7 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_session(admin_id), ("admin_revoke_confirm", {"target_id": target}))
         self.assertIn("CONFIRM ACCESS REVOCATION", send.await_args.args[1])
         self.assertEqual(
-            [button.callback_data for row in send.await_args.kwargs["reply_markup"].inline_keyboard for button in row],
+            [button.callback_data for row in send.await_args.args[2].inline_keyboard for button in row],
             ["admin:confirm_revoke", "admin:cancel_revoke"],
         )
 
