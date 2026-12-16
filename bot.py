@@ -294,7 +294,7 @@ async def admin_callback(q, context, action, parts):
                 await context.bot.send_message(applicant, "Your verification was not approved. Contact the administrator if you believe this is an error.")
         except TelegramError:
             log.exception("Could not notify applicant %s after %s", applicant, status)
-            await context.bot.send_message(ADMIN_ID, f"Applicant {applicant} was marked {status}, but I could not deliver their notification/invitation. They must open the bot first for Telegram to allow a private message.")
+            await context.bot.send_message(ADMIN_ID, f"Applicant {applicant} was marked {status}, but I could not deliver their notification/invitation. They may have blocked the bot or Telegram rejected delivery. The approval status is saved; resolve delivery separately.")
     elif action in ("allow", "revoke"):
         save_session(uid, "admin_" + action)
         await q.edit_message_text(
@@ -392,10 +392,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             target = int(raw)
             clear_session(uid)
             if stage == "admin_allow":
-                set_user(target, "approved", source="trusted_exception")
+                await delete_review_messages(context, target)
+                set_user(target, "approved", [], source="trusted_exception")
                 await update.message.reply_text(f"Account {target} is authorized as a trusted exception. They do not need to start or message the bot.", reply_markup=admin_menu())
             else:
-                set_user(target, "revoked", source="revoked")
+                await delete_review_messages(context, target)
+                set_user(target, "revoked", [], source="revoked")
                 try:
                     await context.bot.ban_chat_member(CHANNEL_ID, target)
                     await context.bot.unban_chat_member(CHANNEL_ID, target, only_if_banned=True)
