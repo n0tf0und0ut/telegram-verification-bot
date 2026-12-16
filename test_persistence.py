@@ -21,7 +21,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, acquire_worker_lock, edit_ui_message)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, handle_text, transition_user, process_upload, withdraw_application, revoke_account, acquire_worker_lock, edit_ui_message)
 
 
 def open_secondary_connection():
@@ -1016,6 +1016,53 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
             db.execute("DELETE FROM invite_links WHERE user_id=?", (target,))
             db.execute("DELETE FROM users WHERE user_id=?", (target,))
         db.commit()
+
+    async def test_revocation_requires_session_bound_confirmation_and_can_be_cancelled(self):
+        admin_id = ADMIN_ID
+        target = 799992199
+        context = SimpleNamespace(bot=SimpleNamespace())
+
+        # Opening the revoke flow and entering an ID only creates a confirmation.
+        start_query = self.query("admin:revoke", admin_id, admin_id)
+        with patch("bot.edit_query", AsyncMock()):
+            await callback_router(SimpleNamespace(callback_query=start_query), context)
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=admin_id),
+            effective_chat=SimpleNamespace(id=admin_id, type="private"),
+            effective_message=SimpleNamespace(),
+            message=SimpleNamespace(text=str(target)),
+        )
+        with patch("bot.send_ui_message", AsyncMock()) as send:
+            await handle_text(update, context)
+        self.assertEqual(get_session(admin_id), ("admin_revoke_confirm", {"target_id": target}))
+        self.assertIn("CONFIRM ACCESS REVOCATION", send.await_args.args[1])
+        self.assertEqual(
+            [button.callback_data for row in send.await_args.kwargs["reply_markup"].inline_keyboard for button in row],
+            ["admin:confirm_revoke", "admin:cancel_revoke"],
+        )
+
+        # A valid confirmation consumes the session and invokes revocation once.
+        result = {"status": "revoked", "removed": True, "invite_revoked": True}
+        confirm_query = self.query("admin:confirm_revoke", admin_id, admin_id)
+        with patch("bot.revoke_account", AsyncMock(return_value=result)) as revoke, patch("bot.edit_query", AsyncMock()):
+            await callback_router(SimpleNamespace(callback_query=confirm_query), context)
+        revoke.assert_awaited_once_with(context, target, actor_id=admin_id)
+        self.assertEqual(get_session(admin_id), (None, {}))
+
+        # A stale confirmation callback cannot reuse the consumed target.
+        stale_query = self.query("admin:confirm_revoke", admin_id, admin_id)
+        with patch("bot.revoke_account", AsyncMock()) as revoke, patch("bot.edit_query", AsyncMock()):
+            await callback_router(SimpleNamespace(callback_query=stale_query), context)
+        revoke.assert_not_awaited()
+
+        # Cancellation clears a pending confirmation without executing it.
+        save_session(admin_id, "admin_revoke_confirm", {"target_id": target + 1})
+        cancel_query = self.query("admin:cancel_revoke", admin_id, admin_id)
+        with patch("bot.revoke_account", AsyncMock()) as revoke, patch("bot.edit_query", AsyncMock()):
+            await callback_router(SimpleNamespace(callback_query=cancel_query), context)
+        revoke.assert_not_awaited()
+        self.assertEqual(get_session(admin_id), (None, {}))
+
 
     async def test_non_admin_cannot_execute_admin_callbacks(self):
         uid = 799992200
