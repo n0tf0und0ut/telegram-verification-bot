@@ -1295,9 +1295,35 @@ class RevocationSafetyTests(unittest.IsolatedAsyncioTestCase):
         with patch("bot.delete_review_messages", AsyncMock()):
             result = await revoke_account(SimpleNamespace(bot=FakeBot()), user_id)
         self.assertFalse(result["invite_revoked"])
+        self.assertTrue(result["removed"])
         self.assertEqual(get_status(user_id), "revoked")
         self.assertIsNotNone(db.execute("SELECT user_id FROM invite_links WHERE user_id=?", (user_id,)).fetchone())
-        db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
+        self.assertIsNotNone(db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (user_id,)
+        ).fetchone())
+        db.execute(
+            "UPDATE community_removal_tasks SET next_attempt_at=? WHERE user_id=?",
+            (now(), user_id),
+        )
+        db.commit()
+
+        class RecoveringBot:
+            async def revoke_chat_invite_link(self, chat_id, invite_link):
+                return True
+
+            async def ban_chat_member(self, chat_id, target):
+                return True
+
+            async def unban_chat_member(self, chat_id, target, only_if_banned=True):
+                return True
+
+        await retry_community_removals(SimpleNamespace(bot=RecoveringBot()))
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM invite_links WHERE user_id=?", (user_id,)
+        ).fetchone())
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (user_id,)
+        ).fetchone())
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.commit()
 
