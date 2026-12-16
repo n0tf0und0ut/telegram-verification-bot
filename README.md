@@ -18,7 +18,7 @@ The deep link opens the bot directly at the consent screen.
 6. Receive a private status update after manual review.
 7. If approved, receive a 24-hour join-request invitation.
 
-The applicant flow uses one edited message with inline buttons wherever possible. The bot formats messages with Telegram HTML for clear headings, emphasis, labels, and progress markers. Applicants can resume an in-progress session from the main menu.
+The applicant flow uses one persistent, edited message. It is rendered with Telegram Bot API Rich Messages: structured headings, paragraphs, lists, dividers, footers, theme-aware button styling, and clear progress markers. The main action is styled as primary, approval as success, and destructive actions as danger. Applicants can resume an in-progress session from the main menu.
 
 Images may be sent as photos or as image documents. Accepted document formats are JPEG, PNG, and WEBP, up to 10 MB. Documents are forwarded as documents so Telegram does not recompress them.
 
@@ -102,6 +102,10 @@ python migrate_sqlite_to_postgres.py
 ```
 
 The migration preserves account statuses, active sessions, outstanding deletion tasks, invite records, and audit records. It intentionally clears legacy DOB values stored in the permanent users table and discards obsolete verification-channel settings. After migration, turn external database access off again. If no SQLite export exists, the old records cannot be migrated by this script.
+
+## Interface implementation
+
+The project uses the Telegram Bot API Rich Message endpoints (`sendRichMessage` and `editMessageText` with `rich_message`) for the applicant and administrator interface. The pinned `python-telegram-bot` library still handles long polling, updates, media, and chat administration; HTTPX calls the newer Rich Message endpoints directly. Inline keyboard callback data remains compatible with the existing callback router.
 
 ## Tests
 
