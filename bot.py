@@ -483,7 +483,7 @@ async def delete_message_tracked(context, chat_id, message_id, reason):
 
 
 async def retry_community_removals(context, limit=50):
-    """Retry durable removals/bans using the latest queued action under the moderation lock."""
+    """Retry durable removals, permanent bans, and unbans from the latest locked task."""
     rows = db.execute(
         "SELECT user_id FROM community_removal_tasks "
         "WHERE attempts < ? AND (next_attempt_at='' OR next_attempt_at<=?) "
@@ -493,7 +493,6 @@ async def retry_community_removals(context, limit=50):
     for row in rows:
         uid = row["user_id"]
         async with account_action_lock():
-            # Read current task and status after acquiring the moderation lock.
             current = db.execute(
                 "SELECT attempts,action,next_attempt_at FROM community_removal_tasks WHERE user_id=?", (uid,)
             ).fetchone()
@@ -508,6 +507,7 @@ async def retry_community_removals(context, limit=50):
                 db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
                 db.commit()
                 continue
+
             invite_revoked = True
             invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (uid,)).fetchone()
             if invite:
@@ -517,27 +517,34 @@ async def retry_community_removals(context, limit=50):
                 except TelegramError as exc:
                     invite_revoked = False
                     log.warning("Outstanding invite for %s account %s still needs revocation: %s", action, uid, type(exc).__name__)
+
             succeeded = False
             error = None
             try:
-                await context.bot.ban_chat_member(CHANNEL_ID, uid)
-                if action != "ban":
+                if action == "unban":
+                    # An unban retry must never call ban_chat_member.
                     await context.bot.unban_chat_member(CHANNEL_ID, uid, only_if_banned=True)
+                else:
+                    await context.bot.ban_chat_member(CHANNEL_ID, uid)
+                    if action != "ban":
+                        await context.bot.unban_chat_member(CHANNEL_ID, uid, only_if_banned=True)
                 succeeded = True
             except TelegramError as exc:
                 error = exc
+
             if succeeded and invite_revoked:
                 db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
             else:
                 attempts = current["attempts"] + 1
                 delay = min(3600, 60 * (2 ** min(attempts - 1, 6)))
                 retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+                reason = type(error).__name__ if error else "InviteRevocationPending"
                 db.execute(
                     "UPDATE community_removal_tasks SET attempts=?,last_error=?,next_attempt_at=? WHERE user_id=?",
-                    (attempts, type(error).__name__ if error else "InviteRevocationPending", retry_at, uid),
+                    (attempts, reason, retry_at, uid),
                 )
                 log.error("%s cleanup for %s remains queued; retry %s/%s scheduled.", action, uid, attempts, MAX_DELETION_ATTEMPTS)
-    db.commit()
+            db.commit()
 
 async def retry_deletions(context, limit=100):
     rows = db.execute(
@@ -1686,7 +1693,7 @@ async def ban_account(context, target_id, actor_id=ADMIN_ID):
 
 
 async def unban_account(context, target_id, actor_id=ADMIN_ID):
-    """Remove Telegram's ban without restoring application authorization."""
+    """Persist revoked state and an unban outbox task before Telegram side effects."""
     if actor_id != ADMIN_ID:
         raise PermissionError("Only the configured administrator may unban members.")
     if target_id <= 0 or target_id == ADMIN_ID:
@@ -1694,11 +1701,38 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
     async with account_action_lock():
         if get_status(target_id) != "banned":
             return False
-        await context.bot.unban_chat_member(CHANNEL_ID, target_id, only_if_banned=True)
-        set_user(target_id, "revoked", source="unbanned_not_authorized")
-        db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
-        db.commit()
-        audit(actor_id, target_id, "member_unbanned", "authorization remains revoked")
+        # Replace any pending ban retry atomically. A crash after this commit can
+        # only replay the unban action; it can never reapply the permanent ban.
+        with db.transaction():
+            db.execute(
+                "UPDATE users SET status='revoked',dob=NULL,updated_at=?,source='unbanned_not_authorized' WHERE user_id=?",
+                (now(), target_id),
+            )
+            db.execute(
+                "INSERT INTO community_removal_tasks(user_id,attempts,last_error,created_at,next_attempt_at,action) "
+                "VALUES(?,0,NULL,?,?,'unban') ON CONFLICT(user_id) DO UPDATE SET "
+                "attempts=0,last_error=NULL,created_at=excluded.created_at,next_attempt_at=excluded.next_attempt_at,action='unban'",
+                (target_id, now(), now()),
+            )
+        try:
+            await context.bot.unban_chat_member(CHANNEL_ID, target_id, only_if_banned=True)
+            invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target_id,)).fetchone()
+            if invite:
+                await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
+                db.execute("DELETE FROM invite_links WHERE user_id=?", (target_id,))
+            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
+            db.commit()
+        except TelegramError as exc:
+            task = db.execute("SELECT attempts FROM community_removal_tasks WHERE user_id=?", (target_id,)).fetchone()
+            attempts = (task["attempts"] if task else 0) + 1
+            retry_at = (datetime.now(timezone.utc) + timedelta(seconds=min(3600, 60 * (2 ** min(attempts - 1, 6))))).isoformat()
+            db.execute(
+                "UPDATE community_removal_tasks SET attempts=?,last_error=?,next_attempt_at=?,action='unban' WHERE user_id=?",
+                (attempts, type(exc).__name__, retry_at, target_id),
+            )
+            db.commit()
+            log.warning("Unban for account %s remains queued for retry: %s", target_id, type(exc).__name__)
+        audit(actor_id, target_id, "member_unbanned", "authorization remains revoked; unban retry is durable")
         return True
 
 
