@@ -14,7 +14,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (audit, clear_session, db, delete_message_tracked, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, retry_deletions, save_session, send_invitation, set_user)
+from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, main_menu, retry_deletions, save_session, send_invitation, set_user)
 
 
 def open_secondary_connection():
@@ -29,6 +29,28 @@ def secondary_execute(connection, sql, params=()):
     if os.environ.get("DATABASE_URL"):
         sql = sql.replace("?", "%s")
     return connection.execute(sql, params)
+
+
+class ApplicantInterfaceTests(unittest.TestCase):
+    def test_consent_screen_has_clear_hierarchy_and_minimal_disclosure(self):
+        text = consent_text()
+        self.assertIn("<b>AGE VERIFICATION</b>", text)
+        self.assertIn("<code>18+</code>", text)
+        self.assertIn("date of birth", text)
+        self.assertIn("driver's license", text)
+        self.assertIn("selfie", text)
+        self.assertIn("manual review", text)
+        self.assertIn("not end-to-end encrypted", text)
+        self.assertNotIn("authenticity", text)
+        self.assertNotIn("liveness", text)
+
+    def test_consent_actions_are_button_driven_and_concise(self):
+        labels = [button.text for row in consent_markup().inline_keyboard for button in row]
+        self.assertEqual(labels, ["Continue", "Cancel"])
+
+    def test_applicant_home_has_direct_entry_button_and_status_control(self):
+        labels = [button.text for row in main_menu(700008).inline_keyboard for button in row]
+        self.assertEqual(labels[:2], ["Begin verification", "Application status"])
 
 
 class PersistentWorkflowTests(unittest.TestCase):
@@ -194,7 +216,7 @@ class PostgresMigrationTests(unittest.TestCase):
                 invite = target.execute("SELECT delivery_status FROM invite_links WHERE user_id=%s", (user_id,)).fetchone()
                 self.assertEqual((user["status"], user["dob"]), ("approved", None))
                 self.assertEqual(session["stage"], "selfie")
-                self.assertEqual(setting["value"], "-100123")
+                self.assertIsNone(setting)
                 self.assertEqual(task["reason"], "migration-test")
                 self.assertEqual((event["event"], event["target_id"]), ("approved", user_id))
                 self.assertEqual(invite["delivery_status"], "failed")
