@@ -194,7 +194,8 @@ class InvitationDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 return True
 
         set_user(user_id, "approved", [], source="application")
-        result = await send_invitation(SimpleNamespace(bot=FakeBot()), user_id)
+        with patch("bot.telegram_api", AsyncMock(return_value={"message_id": 3000})):
+            result = await send_invitation(SimpleNamespace(bot=FakeBot()), user_id)
         row = db.execute(
             "SELECT invite_link,delivery_status FROM invite_links WHERE user_id=?",
             (user_id,),
