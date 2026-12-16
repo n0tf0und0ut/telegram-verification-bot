@@ -606,7 +606,7 @@ async def admin_callback(q, context, action, parts):
         applicant = int(parts[2])
         row = get_user(applicant)
         if not row or row["status"] != "pending":
-            await edit_query(q, "<b>APPLICATION UPDATED</b>\nThis application is no longer pending.", reply_markup=admin_back())
+            await edit_query(q, "<h2>APPLICATION UPDATED</h2><p>This application is no longer pending.</p>", reply_markup=admin_back())
             return
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{applicant}"),
@@ -623,7 +623,7 @@ async def admin_callback(q, context, action, parts):
         applicant = int(parts[2])
         row = get_user(applicant)
         if not row or row["status"] != "pending":
-            await edit_query(q, "<b>DECISION ALREADY RECORDED</b>\nNo further action is available.", reply_markup=admin_back())
+            await edit_query(q, "<h2>DECISION ALREADY RECORDED</h2><p>No further action is available.</p>", reply_markup=admin_back())
             return
         status = "approved" if action == "approve" else "rejected"
         keep = bool(row["keep_review"])
@@ -645,8 +645,8 @@ async def admin_callback(q, context, action, parts):
     elif action in ("allow", "revoke"):
         save_session(uid, "admin_" + action)
         await edit_query(q, 
-            ("<b>AUTHORIZE ACCOUNT</b>\nEnter the numeric Telegram user ID." if action == "allow"
-             else "<b>REVOKE ACCESS</b>\nEnter the numeric Telegram user ID."),
+            ("<h2>AUTHORIZE ACCOUNT</h2><p>Enter the numeric Telegram user ID.</p>" if action == "allow"
+             else "<h2>REVOKE ACCESS</h2><p>Enter the numeric Telegram user ID.</p>"),
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
     elif action == "approved":
         rows = db.execute("SELECT user_id,source FROM users WHERE status='approved' ORDER BY updated_at DESC LIMIT 30").fetchall()
@@ -660,14 +660,14 @@ async def admin_callback(q, context, action, parts):
     elif action == "resend":
         target = int(parts[2])
         if get_status(target) != "approved":
-            await edit_query(q, "<b>ACCOUNT NOT APPROVED</b>\nNo active authorization was found.", reply_markup=admin_back())
+            await edit_query(q, "<h2>ACCOUNT NOT APPROVED</h2><p>No active authorization was found.</p>", reply_markup=admin_back())
             return
         result = await send_invitation(context, target)
-        await edit_query(q, f"<b>INVITATION DELIVERY</b>\nAccount <code>{target}</code> · <code>{result.upper()}</code>.", reply_markup=admin_back())
+        await edit_query(q, f"<h2>INVITATION DELIVERY</h2><p>Account <code>{target}</code></p><footer>{escape(result.upper())}</footer>", reply_markup=admin_back())
     elif action == "cleanup":
         await retry_deletions(context)
         remaining = db.execute("SELECT COUNT(*) n FROM deletion_tasks").fetchone()["n"]
-        await edit_query(q, f"<b>PRIVACY CLEANUP</b>\nOutstanding deletion tasks: <code>{remaining}</code>.", reply_markup=admin_back())
+        await edit_query(q, f"<h2>PRIVACY CLEANUP</h2><p>Outstanding deletion tasks: <b>{remaining}</b></p>", reply_markup=admin_back())
     elif action == "audit":
         rows = db.execute("SELECT target_id,event,created_at FROM audit_events ORDER BY id DESC LIMIT 25").fetchall()
         body = ("<ul>" + "".join(
@@ -702,17 +702,17 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if stage == "consent":
             await edit_query(q, consent_text(), reply_markup=consent_markup())
         elif stage == "dob":
-            await edit_query(q, "<b>01 / 03</b>  ·  <b>DATE OF BIRTH</b>\n\nEnter your date of birth as <code>YYYY-MM-DD</code>.", reply_markup=cancel_button())
+            await edit_query(q, "<h2>01 / 03</h2><h3>DATE OF BIRTH</h3><p>Enter your date of birth as <code>YYYY-MM-DD</code>.</p>", reply_markup=cancel_button())
         elif stage == "license":
             await edit_query(q, "<h2>02 / 03</h2><h3>DRIVER'S LICENSE</h3><p>Send a clear image of the <b>front</b> of your license.</p>", reply_markup=cancel_button())
         elif stage == "selfie":
             await edit_query(q, "<h2>03 / 03</h2><h3>SELFIE</h3><p>Send a clear, recent selfie with your face fully visible.</p>", reply_markup=cancel_button())
         else:
-            await edit_query(q, "<b>NO ACTIVE SESSION</b>\nStart a new verification from the main screen.", reply_markup=main_menu(uid))
+            await edit_query(q, "<h2>NO ACTIVE SESSION</h2><p>Start a new verification from the main screen.</p>", reply_markup=main_menu(uid))
     elif action == "consent":
         stage, payload = get_session(uid)
         if stage != "consent":
-            await edit_query(q, "<b>SESSION EXPIRED</b>\nStart again from the main screen.", reply_markup=main_menu(uid))
+            await edit_query(q, "<h2>SESSION EXPIRED</h2><p>Start again from the main screen.</p>", reply_markup=main_menu(uid))
             return
         payload["prompt_message_id"] = q.message.message_id
         save_session(uid, "dob", payload)
@@ -728,17 +728,17 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         status = get_status(uid)
         messages = {
             "new": "<i>No application has been submitted.</i>",
-            "pending": "<b>IN REVIEW</b>\nYour application is awaiting an administrator decision.",
-            "approved": "<b>APPROVED</b>\nCheck your invitation message.",
-            "rejected": "<b>NOT APPROVED</b>\nContact the administrator if you believe this is an error.",
+            "pending": "<h3>IN REVIEW</h3><p>Your application is awaiting an administrator decision.</p>",
+            "approved": "<h3>APPROVED</h3><p>Check your invitation message.</p>",
+            "rejected": "<h3>NOT APPROVED</h3><p>Contact the administrator if you believe this is an error.</p>",
             "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
-            "expired": "<b>EXPIRED</b>\nYou can submit a new application.",
+            "expired": "<h3>EXPIRED</h3><p>You can submit a new application.</p>",
         }
         await edit_query(q, "<h2>APPLICATION STATUS</h2><hr/>" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
     elif action == "delete":
         row = get_user(uid)
         if row and row["status"] in ("approved", "rejected", "revoked"):
-            await edit_query(q, "<b>RECORD RETAINED</b>\nThe decision record remains to enforce admission. No pending application data remains.", reply_markup=main_menu(uid))
+            await edit_query(q, "<h2>RECORD RETAINED</h2><p>The decision record remains to enforce admission. No pending application data remains.</p>", reply_markup=main_menu(uid))
             return
         await delete_review_messages(context, uid)
         clear_session(uid)
