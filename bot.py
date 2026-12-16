@@ -443,7 +443,7 @@ async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
             try:
                 await telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": int(existing)})
             except TelegramError:
-                pass
+                enqueue_deletion(chat_id, int(existing), f"ui:{uid}:{purpose}")
     sent = await send_ui_message(chat_id, html, reply_markup)
     set_setting(key, sent["message_id"])
     return sent["message_id"]
@@ -574,6 +574,7 @@ async def edit_prompt(context, uid, payload, text, reply_markup=None):
             if "message is not modified" in str(exc).lower():
                 return message_id
             log.info("Applicant prompt %s could not be edited; sending a replacement.", message_id)
+            await delete_message_tracked(context, uid, int(message_id), "replaced_applicant_prompt")
     message = await send_ui_message(uid, text, reply_markup)
     payload["prompt_message_id"] = message["message_id"]
     return message["message_id"]
@@ -675,6 +676,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await edit_ui_message(uid, int(old_prompt), consent_text(), consent_markup())
                     prompt_id = int(old_prompt)
                 except TelegramError:
+                    await delete_message_tracked(context, uid, int(old_prompt), "replaced_applicant_prompt")
                     prompt = await send_ui_message(uid, consent_text(), consent_markup())
                     prompt_id = prompt["message_id"]
             else:
