@@ -555,6 +555,19 @@ class ButtonEndToEndTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
 
 
+    async def test_withdrawal_losing_race_does_not_delete_review_evidence(self):
+        user_id = 799991240
+        set_user(user_id, "pending", [88401, 88402])
+        deletion = AsyncMock()
+        with patch("bot.transition_user", return_value=False), patch("bot.delete_review_messages", deletion):
+            result = await withdraw_application(SimpleNamespace(), user_id)
+        self.assertEqual(result, "locked")
+        deletion.assert_not_awaited()
+        self.assertEqual(get_status(user_id), "pending")
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+
 class ApplicantUploadFlowTests(unittest.IsolatedAsyncioTestCase):
     def update(self, uid, message_id):
         user = SimpleNamespace(id=uid, username="applicant", full_name="Test Applicant")
@@ -606,6 +619,40 @@ class ApplicantUploadFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_status(uid), "new")
         self.assertEqual(get_session(uid), (None, {}))
         self.assertEqual(deletion.await_count, 3)
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+        db.commit()
+
+
+    async def test_upload_reservation_cannot_overwrite_a_concurrent_pending_state(self):
+        uid = 799992303
+        set_user(uid, "new", [])
+        save_session(uid, "selfie", {
+            "dob": "01/01/2000",
+            "license_file": {"kind": "photo", "file_id": "license-file"},
+        })
+        real_transition = transition_user
+        first = True
+
+        def race_into_pending(user_id, expected, target, review_ids=None):
+            nonlocal first
+            if first:
+                first = False
+                set_user(user_id, "pending", [7351, 7352])
+            return real_transition(user_id, expected, target, review_ids)
+
+        album = AsyncMock(return_value=[7353, 7354])
+        with patch("bot.delete_message_tracked", AsyncMock()), \
+             patch("bot.transition_user", side_effect=race_into_pending), \
+             patch("bot.send_review_album", album), \
+             patch("bot.send_ui_message", AsyncMock()):
+            await process_upload(
+                self.update(uid, 7355),
+                SimpleNamespace(bot=SimpleNamespace()),
+                {"kind": "photo", "file_id": "selfie-file"},
+            )
+        self.assertEqual(get_status(uid), "pending")
+        album.assert_not_awaited()
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
         db.commit()

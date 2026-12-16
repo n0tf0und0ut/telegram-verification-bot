@@ -939,14 +939,16 @@ async def withdraw_application(context, uid):
     if row and row["status"] in ("approved", "rejected", "revoked"):
         return "locked"
     if row and row["status"] == "pending":
-        await delete_review_messages(context, uid)
-        remaining_row = get_user(uid)
+        # Win the state transition before performing Telegram side effects.
+        # If an administrator approves/rejects concurrently, exactly one CAS
+        # wins; a losing withdrawal must not delete the administrator's evidence.
         try:
-            remaining = json.loads(remaining_row["review_message_ids"] or "[]") if remaining_row else []
+            review_ids = json.loads(row["review_message_ids"] or "[]")
         except (TypeError, json.JSONDecodeError):
-            remaining = []
-        if not transition_user(uid, "pending", "new", remaining):
+            review_ids = []
+        if not transition_user(uid, "pending", "new", review_ids):
             return "locked"
+        await delete_review_messages(context, uid)
         audit(uid, uid, "application_withdrawn")
     elif row and row["status"] == "submitting":
         if not transition_user(uid, "submitting", "new"):
@@ -1243,7 +1245,13 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         set_user(uid, "new")
     # Reserve submission before the external album send. A repeated final upload
     # cannot create a second review record while Telegram is processing.
-    if not transition_user(uid, get_status(uid), "submitting"):
+    # Only an account that is still new/expired may reserve submission.
+    # Never derive the expected state from a fresh read: that can turn a
+    # concurrent approval/pending state into an unintended submitting state.
+    reserved = transition_user(uid, "new", "submitting")
+    if not reserved:
+        reserved = transition_user(uid, "expired", "submitting")
+    if not reserved:
         await send_ui_message(uid, "<h2>REQUEST ALREADY RECORDED</h2><p>Your submission is already being processed.</p>", reply_markup=main_menu(uid))
         return
     user = update.effective_user
