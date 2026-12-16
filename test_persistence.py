@@ -2,15 +2,112 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import TelegramError
 
 # Isolate the bot's module-level SQLite connection from any real deployment data.
 _TEST_DIR = tempfile.TemporaryDirectory()
 os.environ.setdefault("BOT_TOKEN", "123456:TEST_TOKEN")
 os.environ.setdefault("ADMIN_ID", "10001")
 os.environ.setdefault("CHANNEL_ID", "-1001234567890")
+os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import clear_session, get_session, get_status, save_session, set_user
+from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user)
+
+
+def open_secondary_connection():
+    if os.environ.get("DATABASE_URL"):
+        import psycopg
+        from psycopg.rows import dict_row
+        return psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
+    return sqlite3.connect(os.environ["DB_PATH"])
+
+
+def secondary_execute(connection, sql, params=()):
+    if os.environ.get("DATABASE_URL"):
+        sql = sql.replace("?", "%s")
+    return connection.execute(sql, params)
+
+
+class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
+    def test_consent_screen_has_clear_hierarchy_and_minimal_disclosure(self):
+        text = consent_text()
+        self.assertIn("<h2>AGE VERIFICATION</h2>", text)
+        self.assertIn("<b>18+</b>", text)
+        self.assertIn("date of birth", text)
+        self.assertIn("driver's license", text)
+        self.assertIn("selfie", text)
+        self.assertIn("manual review", text)
+        self.assertIn("not end-to-end encrypted", text)
+        self.assertNotIn("authenticity", text)
+        self.assertNotIn("liveness", text)
+
+    def test_consent_actions_are_button_driven_and_concise(self):
+        labels = [button.text for row in consent_markup().inline_keyboard for button in row]
+        self.assertEqual(labels, ["Continue", "Cancel"])
+
+    def test_applicant_home_has_direct_entry_button_and_status_control(self):
+        labels = [button.text for row in main_menu(700008).inline_keyboard for button in row]
+        self.assertEqual(labels[:2], ["Start verification", "Check status"])
+
+
+    async def test_applicant_prompt_edits_existing_rich_message_in_place(self):
+        api = AsyncMock(return_value=True)
+        payload = {"prompt_message_id": 123}
+        with patch("bot.telegram_api", api):
+            result = await edit_prompt(
+                SimpleNamespace(), 700009, payload, "<h2>02 / 03</h2>"
+            )
+        self.assertEqual(result, 123)
+        self.assertEqual(api.await_args.args[0], "editMessageText")
+        self.assertEqual(api.await_args.args[1]["message_id"], 123)
+        self.assertEqual(
+            api.await_args.args[1]["rich_message"]["html"], "<h2>02 / 03</h2>"
+        )
+
+    async def test_applicant_prompt_recreates_missing_rich_message(self):
+        api = AsyncMock(side_effect=[
+            TelegramError("message to edit not found"),
+            {"message_id": 1000},
+        ])
+        payload = {"prompt_message_id": 456}
+        with patch("bot.telegram_api", api):
+            result = await edit_prompt(
+                SimpleNamespace(), 700010, payload, "<h2>Continue</h2>"
+            )
+        self.assertEqual(result, 1000)
+        self.assertEqual(payload["prompt_message_id"], 1000)
+        self.assertEqual(api.await_args_list[0].args[0], "editMessageText")
+        self.assertEqual(api.await_args_list[1].args[0], "sendRichMessage")
+
+    def test_rich_keyboard_uses_semantic_button_styles(self):
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Continue", callback_data="user:consent")],
+            [InlineKeyboardButton("Cancel", callback_data="user:cancel")],
+        ])
+        rows = rich_reply_markup(markup)["inline_keyboard"]
+        self.assertEqual(rows[0][0]["style"], "primary")
+        self.assertEqual(rows[1][0]["style"], "danger")
+
+
+    def test_rich_content_preserves_line_breaks(self):
+        self.assertEqual(rich_content("First line\nSecond line"), "First line<br/>Second line")
+
+    async def test_send_ui_message_calls_rich_message_api(self):
+        api = AsyncMock(return_value={"message_id": 2000})
+        with patch("bot.telegram_api", api):
+            result = await send_ui_message(700011, "<h2>Welcome</h2>", consent_markup())
+        self.assertEqual(result["message_id"], 2000)
+        self.assertEqual(api.await_args.args[0], "sendRichMessage")
+        payload = api.await_args.args[1]
+        self.assertEqual(payload["rich_message"]["html"], "<h2>Welcome</h2>")
+        buttons = payload["reply_markup"]["inline_keyboard"]
+        self.assertEqual(buttons[0][0]["style"], "primary")
+        self.assertEqual(buttons[1][0]["style"], "danger")
 
 
 class PersistentWorkflowTests(unittest.TestCase):
@@ -20,15 +117,16 @@ class PersistentWorkflowTests(unittest.TestCase):
         save_session(user_id, "selfie", payload)
 
         # A second SQLite connection simulates a process restart.
-        conn = sqlite3.connect(os.environ["DB_PATH"])
-        row = conn.execute(
-            "SELECT stage,payload FROM sessions WHERE user_id=?", (user_id,)
+        conn = open_secondary_connection()
+        row = secondary_execute(
+            conn, "SELECT stage,payload FROM sessions WHERE user_id=?", (user_id,)
         ).fetchone()
         conn.close()
 
-        self.assertEqual(row[0], "selfie")
-        self.assertIn('"dob": "2000-01-02"', row[1])
-        self.assertIn('"license_file_id": "file-id"', row[1])
+        stage, payload = (row["stage"], row["payload"]) if isinstance(row, dict) else row
+        self.assertEqual(stage, "selfie")
+        self.assertIn('"dob": "2000-01-02"', payload)
+        self.assertIn('"license_file_id": "file-id"', payload)
         clear_session(user_id)
 
     def test_clearing_session_removes_temporary_data(self):
@@ -40,13 +138,202 @@ class PersistentWorkflowTests(unittest.TestCase):
     def test_approval_status_survives_database_reopen(self):
         user_id = 700003
         set_user(user_id, "approved", source="trusted_exception")
-        conn = sqlite3.connect(os.environ["DB_PATH"])
-        row = conn.execute(
-            "SELECT status,source FROM users WHERE user_id=?", (user_id,)
+        conn = open_secondary_connection()
+        row = secondary_execute(
+            conn, "SELECT status,source FROM users WHERE user_id=?", (user_id,)
         ).fetchone()
         conn.close()
-        self.assertEqual(row, ("approved", "trusted_exception"))
+        if isinstance(row, dict):
+            self.assertEqual((row["status"], row["source"]), ("approved", "trusted_exception"))
+        else:
+            self.assertEqual(row, ("approved", "trusted_exception"))
         self.assertEqual(get_status(user_id), "approved")
+
+    def test_abandoned_sessions_expire_after_retention_window(self):
+        user_id = 700004
+        save_session(user_id, "selfie", {"dob": "2000-01-02", "license_file_id": "secret"})
+        db.execute("UPDATE sessions SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?", (user_id,))
+        db.commit()
+        self.assertEqual(expire_sessions(hours=24), 1)
+        self.assertEqual(get_session(user_id), (None, {}))
+
+    def test_failed_deletion_is_durable_until_retried(self):
+        chat_id, message_id = 10001, 987654
+        enqueue_deletion(chat_id, message_id, "test-sensitive-message")
+        conn = open_secondary_connection()
+        row = secondary_execute(
+            conn, "SELECT chat_id,message_id,reason FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone()
+        conn.close()
+        values = (row["chat_id"], row["message_id"], row["reason"]) if isinstance(row, dict) else row
+        self.assertEqual(values, (chat_id, message_id, "test-sensitive-message"))
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        db.commit()
+
+    def test_audit_events_are_persisted(self):
+        audit(10001, 700005, "trusted_authorized")
+        row = db.execute(
+            "SELECT actor_id,target_id,event FROM audit_events WHERE target_id=? ORDER BY id DESC LIMIT 1",
+            (700005,),
+        ).fetchone()
+        values = (row["actor_id"], row["target_id"], row["event"]) if isinstance(row, dict) else tuple(row)
+        self.assertEqual(values, (10001, 700005, "trusted_authorized"))
+
+
+
+class InvitationDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invitation_is_persisted_and_delivery_status_is_updated(self):
+        user_id = 799991235
+
+        class FakeBot:
+            async def create_chat_invite_link(self, **kwargs):
+                return SimpleNamespace(invite_link="https://t.me/+unit-test")
+
+            async def send_message(self, *args, **kwargs):
+                return True
+
+        set_user(user_id, "approved", [], source="application")
+        with patch("bot.telegram_api", AsyncMock(return_value={"message_id": 3000})):
+            result = await send_invitation(SimpleNamespace(bot=FakeBot()), user_id)
+        row = db.execute(
+            "SELECT invite_link,delivery_status FROM invite_links WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+        self.assertEqual(result, "sent")
+        self.assertEqual((row["invite_link"], row["delivery_status"]), ("https://t.me/+unit-test", "sent"))
+        db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.commit()
+
+
+class PostgresMigrationTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("DATABASE_URL"), "requires PostgreSQL integration job")
+    def test_sqlite_import_preserves_state_but_discards_legacy_dob(self):
+        from migrate_sqlite_to_postgres import migrate
+        import psycopg
+        from psycopg.rows import dict_row
+
+        user_id = 799991234
+        with tempfile.NamedTemporaryFile(suffix=".sqlite3") as handle:
+            source = sqlite3.connect(handle.name)
+            source.executescript("""
+                CREATE TABLE users (
+                    user_id INTEGER PRIMARY KEY, status TEXT NOT NULL, dob TEXT,
+                    updated_at TEXT NOT NULL, review_message_ids TEXT,
+                    keep_review INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'application'
+                );
+                CREATE TABLE sessions (user_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE deletion_tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                    reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+                    created_at TEXT NOT NULL, UNIQUE(chat_id,message_id)
+                );
+                CREATE TABLE audit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id INTEGER NOT NULL, target_id INTEGER NOT NULL,
+                    event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL
+                );
+                CREATE TABLE invite_links (
+                    user_id INTEGER PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending'
+                );
+            """)
+            source.execute(
+                "INSERT INTO users VALUES(?,?,?,?,?,?,?)",
+                (user_id, "approved", "1990-01-01", "2026-12-01T00:00:00+00:00", "[]", 0, "application"),
+            )
+            source.execute(
+                "INSERT INTO sessions VALUES(?,?,?,?)",
+                (user_id, "selfie", '{"dob":"1990-01-01","license_file_id":"abc"}', "2026-12-01T00:00:00+00:00"),
+            )
+            source.execute("INSERT INTO settings VALUES(?,?)", ("verification_channel_id", "-100123"))
+            source.execute(
+                "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at) VALUES(?,?,?,?)",
+                (-100123, 456, "migration-test", "2026-12-01T00:00:00+00:00"),
+            )
+            source.execute(
+                "INSERT INTO audit_events VALUES(?,?,?,?,?,?)",
+                (17, 10001, user_id, "approved", None, "2026-12-01T00:00:00+00:00"),
+            )
+            source.execute(
+                "INSERT INTO invite_links VALUES(?,?,?,?,?)",
+                (user_id, "https://t.me/+migration", "2026-12-02T00:00:00+00:00", "2026-12-01T00:00:00+00:00", "failed"),
+            )
+            source.commit()
+            source.close()
+
+            migrate(handle.name, os.environ["DATABASE_URL"])
+            target = psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
+            try:
+                user = target.execute("SELECT status,dob FROM users WHERE user_id=%s", (user_id,)).fetchone()
+                session = target.execute("SELECT stage,payload FROM sessions WHERE user_id=%s", (user_id,)).fetchone()
+                setting = target.execute("SELECT value FROM settings WHERE key=%s", ("verification_channel_id",)).fetchone()
+                task = target.execute("SELECT reason FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456)).fetchone()
+                event = target.execute("SELECT event,target_id FROM audit_events WHERE id=%s", (17,)).fetchone()
+                invite = target.execute("SELECT delivery_status FROM invite_links WHERE user_id=%s", (user_id,)).fetchone()
+                self.assertEqual((user["status"], user["dob"]), ("approved", None))
+                self.assertEqual(session["stage"], "selfie")
+                self.assertIsNone(setting)
+                self.assertEqual(task["reason"], "migration-test")
+                self.assertEqual((event["event"], event["target_id"]), ("approved", user_id))
+                self.assertEqual(invite["delivery_status"], "failed")
+            finally:
+                target.execute("DELETE FROM users WHERE user_id=%s", (user_id,))
+                target.execute("DELETE FROM sessions WHERE user_id=%s", (user_id,))
+                target.execute("DELETE FROM settings WHERE key=%s", ("verification_channel_id",))
+                target.execute("DELETE FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456))
+                target.execute("DELETE FROM audit_events WHERE id=%s", (17,))
+                target.execute("DELETE FROM invite_links WHERE user_id=%s", (user_id,))
+                target.commit()
+                target.close()
+
+
+class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_message_deletion_is_retried_and_cleared(self):
+        chat_id, message_id = 10002, 987655
+
+        class FailingBot:
+            async def delete_message(self, **kwargs):
+                raise TelegramError("temporary failure")
+
+        class WorkingBot:
+            async def delete_message(self, **kwargs):
+                return True
+
+        failed_context = SimpleNamespace(bot=FailingBot())
+        success_context = SimpleNamespace(bot=WorkingBot())
+        result = await delete_message_tracked(
+            failed_context, chat_id, message_id, "test-retry"
+        )
+        self.assertFalse(result)
+        self.assertEqual(
+            db.execute(
+                "SELECT COUNT(*) n FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                (chat_id, message_id),
+            ).fetchone()["n"],
+            1,
+        )
+        await retry_deletions(success_context)
+        self.assertEqual(
+            db.execute(
+                "SELECT COUNT(*) n FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                (chat_id, message_id),
+            ).fetchone()["n"],
+            0,
+        )
+
+    async def test_stale_pending_application_expires_and_is_no_longer_admissible(self):
+        user_id = 700006
+        set_user(user_id, "pending", [])
+        db.execute(
+            "UPDATE users SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?",
+            (user_id,),
+        )
+        db.commit()
+        context = SimpleNamespace(bot=SimpleNamespace())
+        self.assertEqual(await expire_pending_applications(context, days=30), 1)
+        self.assertEqual(get_status(user_id), "expired")
 
 
 if __name__ == "__main__":

@@ -6,13 +6,42 @@ on:
     branches: ["main", "feat/**"]
 
 jobs:
-  unit-tests:
+  sqlite-tests:
     runs-on: ubuntu-latest
+    env:
+      ALLOW_SQLITE: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -v
+      - run: python -m py_compile bot.py age_check.py admission.py
+
+  postgres-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: verification
+          POSTGRES_PASSWORD: verification
+          POSTGRES_DB: verification
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U verification -d verification"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://verification:verification@localhost:5432/verification
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: python -m unittest discover -v
       - run: python -m py_compile bot.py age_check.py admission.py

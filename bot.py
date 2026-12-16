@@ -1,13 +1,18 @@
+import asyncio
 import json
 import logging
+from html import escape
 import os
 import sqlite3
+import httpx
 from datetime import date, datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.ext import Defaults
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
-    Application, CallbackQueryHandler, ChatJoinRequestHandler, ChatMemberHandler,
+    Application, CallbackQueryHandler, ChatJoinRequestHandler,
     CommandHandler, ContextTypes, MessageHandler, filters,
 )
 from age_check import parse_dob_and_age
@@ -16,35 +21,185 @@ from admission import join_request_decision
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
 CHANNEL_ID = int(os.environ["CHANNEL_ID"])
+DATABASE_URL = os.environ.get("DATABASE_URL")
 DB_PATH = os.environ.get("DB_PATH", "verification.sqlite3")
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
-db.row_factory = sqlite3.Row
-db.execute("PRAGMA journal_mode=WAL")
-db.execute("PRAGMA foreign_keys=ON")
-db.executescript("""
-CREATE TABLE IF NOT EXISTS users (
- user_id INTEGER PRIMARY KEY, status TEXT NOT NULL DEFAULT 'new',
- dob TEXT, updated_at TEXT NOT NULL, review_message_ids TEXT,
- keep_review INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'application'
-);
-CREATE TABLE IF NOT EXISTS sessions (
- user_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
- updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-""")
-cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
-for name, declaration in (
-    ("review_message_ids", "TEXT"),
-    ("keep_review", "INTEGER NOT NULL DEFAULT 0"),
-    ("source", "TEXT NOT NULL DEFAULT 'application'"),
-):
-    if name not in cols:
-        db.execute(f"ALTER TABLE users ADD COLUMN {name} {declaration}")
-# DOB is deliberately never retained. Old values from previous releases are cleared.
+
+API_CLIENT = None
+
+
+async def telegram_api(method, payload):
+    """Call Bot API methods added after the pinned PTB model, including Rich Messages."""
+    global API_CLIENT
+    if API_CLIENT is None:
+        API_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(20.0))
+    try:
+        response = await API_CLIENT.post(
+            f"https://api.telegram.org/bot{TOKEN}/{method}", json=payload
+        )
+        data = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise TelegramError(f"Telegram API request failed: {type(exc).__name__}") from exc
+    if not data.get("ok"):
+        raise TelegramError(data.get("description", f"Telegram API {method} failed"))
+    return data.get("result")
+
+
+def rich_reply_markup(markup):
+    if markup is None:
+        return None
+    rows = []
+    for row in markup.inline_keyboard:
+        converted = []
+        for button in row:
+            item = {"text": button.text}
+            if button.callback_data is not None:
+                item["callback_data"] = button.callback_data
+                if button.callback_data == "admin:approve" or button.callback_data.startswith("admin:approve:"):
+                    item["style"] = "success"
+                elif (button.callback_data.startswith("admin:reject:")
+                      or button.callback_data in {"user:cancel", "user:delete", "admin:revoke"}):
+                    item["style"] = "danger"
+                elif button.callback_data in {"user:consent", "user:start", "user:resume"}:
+                    item["style"] = "primary"
+            elif button.url is not None:
+                item["url"] = button.url
+            converted.append(item)
+        rows.append(converted)
+    return {"inline_keyboard": rows}
+
+
+def rich_content(html):
+    return html.replace("\r\n", "\n").replace("\n", "<br/>")
+
+
+async def send_ui_message(chat_id, html, reply_markup=None):
+    payload = {"chat_id": chat_id, "rich_message": {"html": rich_content(html)}}
+    markup = rich_reply_markup(reply_markup)
+    if markup is not None:
+        payload["reply_markup"] = markup
+    return await telegram_api("sendRichMessage", payload)
+
+
+async def edit_ui_message(chat_id, message_id, html, reply_markup=None):
+    payload = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "rich_message": {"html": rich_content(html)},
+    }
+    markup = rich_reply_markup(reply_markup)
+    if markup is not None:
+        payload["reply_markup"] = markup
+    return await telegram_api("editMessageText", payload)
+
+
+async def edit_query(query, html, reply_markup=None):
+    return await edit_ui_message(
+        query.message.chat.id, query.message.message_id, html, reply_markup
+    )
+
+
+async def close_api_client(app):
+    global API_CLIENT
+    if API_CLIENT is not None:
+        await API_CLIENT.aclose()
+        API_CLIENT = None
+
+
+class Database:
+    """Small DB-API adapter: shared SQL with SQLite for tests and Postgres in production."""
+    def __init__(self, connection, backend):
+        self.connection = connection
+        self.backend = backend
+
+    def execute(self, sql, params=()):
+        if self.backend == "postgres":
+            sql = sql.replace("?", "%s")
+        return self.connection.execute(sql, params)
+
+    def commit(self):
+        if self.backend == "sqlite":
+            self.connection.commit()
+
+
+if DATABASE_URL:
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+    import psycopg
+    from psycopg.rows import dict_row
+
+    db = Database(
+        psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=10, autocommit=True),
+        "postgres",
+    )
+    BIGINT = "BIGINT"
+    ID_PRIMARY_KEY = "BIGSERIAL PRIMARY KEY"
+else:
+    if os.environ.get("ALLOW_SQLITE", "").lower() != "true":
+        raise RuntimeError(
+            "DATABASE_URL is required. Add EthioDeploy's managed Postgres addon; "
+            "SQLite is permitted only for local tests with ALLOW_SQLITE=true."
+        )
+    connection = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute("PRAGMA secure_delete=ON")
+    db = Database(connection, "sqlite")
+    BIGINT = "INTEGER"
+    ID_PRIMARY_KEY = "INTEGER PRIMARY KEY AUTOINCREMENT"
+
+
+schema = [
+    f"""CREATE TABLE IF NOT EXISTS users (
+        user_id {BIGINT} PRIMARY KEY, status TEXT NOT NULL DEFAULT 'new',
+        dob TEXT, updated_at TEXT NOT NULL, review_message_ids TEXT,
+        keep_review INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'application'
+    )""",
+    f"""CREATE TABLE IF NOT EXISTS sessions (
+        user_id {BIGINT} PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{{}}',
+        updated_at TEXT NOT NULL
+    )""",
+    "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    f"""CREATE TABLE IF NOT EXISTS deletion_tasks (
+        id {ID_PRIMARY_KEY}, chat_id {BIGINT} NOT NULL, message_id {BIGINT} NOT NULL,
+        reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+        created_at TEXT NOT NULL, UNIQUE(chat_id,message_id)
+    )""",
+    f"""CREATE TABLE IF NOT EXISTS invite_links (
+        user_id {BIGINT} PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending'
+    )""",
+    f"""CREATE TABLE IF NOT EXISTS audit_events (
+        id {ID_PRIMARY_KEY}, actor_id {BIGINT} NOT NULL, target_id {BIGINT} NOT NULL,
+        event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL
+    )""",
+]
+for statement in schema:
+    db.execute(statement)
+db.commit()
+
+# Upgrade databases created by earlier bot versions.
+if db.backend == "postgres":
+    db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS review_message_ids TEXT")
+    db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS keep_review INTEGER NOT NULL DEFAULT 0")
+    db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'application'")
+    db.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'pending'")
+else:
+    cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
+    for name, declaration in (
+        ("review_message_ids", "TEXT"),
+        ("keep_review", "INTEGER NOT NULL DEFAULT 0"),
+        ("source", "TEXT NOT NULL DEFAULT 'application'"),
+    ):
+        if name not in cols:
+            db.execute(f"ALTER TABLE users ADD COLUMN {name} {declaration}")
+    invite_cols = {r["name"] for r in db.execute("PRAGMA table_info(invite_links)")}
+    if "delivery_status" not in invite_cols:
+        db.execute("ALTER TABLE invite_links ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'pending'")
+
+# DOB is deliberately never retained in the permanent user record.
 db.execute("UPDATE users SET dob=NULL")
 db.commit()
 
@@ -77,6 +232,67 @@ def set_user(uid, status, review_ids=None, source=None):
       keep_review=excluded.keep_review,source=excluded.source
     """, (uid, status, now(), ids, keep, src))
     db.commit()
+
+
+def audit(actor_id, target_id, event, detail=None):
+    db.execute("INSERT INTO audit_events(actor_id,target_id,event,detail,created_at) VALUES(?,?,?,?,?)",
+               (actor_id, target_id, event, detail, now()))
+    db.commit()
+
+
+def enqueue_deletion(chat_id, message_id, reason):
+    db.execute("""INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at)
+                  VALUES(?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING""", (chat_id, message_id, reason, now()))
+    db.commit()
+
+
+async def delete_message_tracked(context, chat_id, message_id, reason):
+    try:
+        await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        db.commit()
+        return True
+    except TelegramError as exc:
+        enqueue_deletion(chat_id, message_id, reason)
+        log.warning("Deletion queued for retry (%s/%s): %s", chat_id, message_id, exc)
+        return False
+
+
+async def retry_deletions(context, limit=100):
+    rows = db.execute("SELECT id,chat_id,message_id,reason FROM deletion_tasks ORDER BY id LIMIT ?", (limit,)).fetchall()
+    for row in rows:
+        try:
+            await context.bot.delete_message(chat_id=row["chat_id"], message_id=row["message_id"])
+            db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+            if row["reason"].startswith("review:"):
+                try:
+                    applicant = int(row["reason"].split(":", 1)[1])
+                    user_row = get_user(applicant)
+                    if user_row:
+                        refs = json.loads(user_row["review_message_ids"] or "[]")
+                        refs = [mid for mid in refs if mid != row["message_id"]]
+                        db.execute("UPDATE users SET review_message_ids=? WHERE user_id=?", (json.dumps(refs), applicant))
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    log.exception("Could not reconcile deleted review message %s", row["message_id"])
+        except BadRequest as exc:
+            if "message to delete not found" in str(exc).lower() or "message not found" in str(exc).lower():
+                db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+            else:
+                db.execute("UPDATE deletion_tasks SET attempts=attempts+1,last_error=? WHERE id=?", (str(exc)[:500], row["id"]))
+        except TelegramError as exc:
+            db.execute("UPDATE deletion_tasks SET attempts=attempts+1,last_error=? WHERE id=?", (str(exc)[:500], row["id"]))
+    db.commit()
+
+
+def expire_sessions(hours=24):
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    cur = db.execute("DELETE FROM sessions WHERE updated_at < ?", (cutoff,))
+    db.execute("DELETE FROM invite_links WHERE expires_at < ?", (now(),))
+    db.execute("DELETE FROM audit_events WHERE created_at < ?", ((datetime.now(timezone.utc) - timedelta(days=365)).isoformat(),))
+    db.commit()
+    if db.backend == "sqlite":
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return cur.rowcount
 
 
 def is_admin(uid):
@@ -124,23 +340,25 @@ def main_menu(uid):
     status = get_status(uid)
     stage, _ = get_session(uid)
     buttons = []
-    if status == "new":
+    if status in ("new", "expired"):
         buttons.append([InlineKeyboardButton(
-            "Continue verification" if stage else "Start verification",
+            "Continue" if stage else "Start verification",
             callback_data="user:resume" if stage else "user:start")])
-    buttons.append([InlineKeyboardButton("Application status", callback_data="user:status")])
+    buttons.append([InlineKeyboardButton("Check status", callback_data="user:status")])
     if status in ("new", "pending"):
-        buttons.append([InlineKeyboardButton("Withdraw / delete my application", callback_data="user:delete")])
+        buttons.append([InlineKeyboardButton("Delete application", callback_data="user:delete")])
     return InlineKeyboardMarkup(buttons)
 
 
 def admin_menu():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("Pending applications", callback_data="admin:pending:0")],
-        [InlineKeyboardButton("Authorize trusted user", callback_data="admin:allow"),
+        [InlineKeyboardButton("Review queue", callback_data="admin:pending:0"),
+         InlineKeyboardButton("Approved accounts", callback_data="admin:approved:0")],
+        [InlineKeyboardButton("Authorize account", callback_data="admin:allow"),
          InlineKeyboardButton("Revoke access", callback_data="admin:revoke")],
-        [InlineKeyboardButton("Approved users", callback_data="admin:approved:0"),
+        [InlineKeyboardButton("Activity log", callback_data="admin:audit"),
          InlineKeyboardButton("Statistics", callback_data="admin:stats")],
+        [InlineKeyboardButton("Retry privacy cleanup", callback_data="admin:cleanup")],
     ])
 
 
@@ -148,23 +366,41 @@ def cancel_button():
     return InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="user:cancel")]])
 
 
+async def edit_prompt(context, uid, payload, text, reply_markup=None):
+    """Keep applicant progress in one editable bot message; recreate it if Telegram removed it."""
+    message_id = payload.get("prompt_message_id")
+    if message_id:
+        try:
+            await edit_ui_message(uid, message_id, text, reply_markup)
+            return message_id
+        except TelegramError as exc:
+            if "message is not modified" in str(exc).lower():
+                return message_id
+            log.info("Applicant prompt %s could not be edited; sending a replacement.", message_id)
+    message = await send_ui_message(uid, text, reply_markup)
+    payload["prompt_message_id"] = message["message_id"]
+    return message["message_id"]
+
+
 def consent_text():
     return (
-        "AGE VERIFICATION · 18+\n\n"
-        "To request access, you must be at least 18.\n\n"
-        "You will submit your date of birth, a photo of the FRONT of your driver's license, "
-        "and a selfie showing your face.\n\n"
-        "Your materials go directly to the administrator for manual review. "
-        "The bot does not authenticate documents or perform liveness checks. "
-        "Telegram bot chats are not end-to-end encrypted. "
-        "The administrator may view or save submitted materials.\n\n"
-        "Continue only if you consent."
+        "<h2>AGE VERIFICATION</h2>"
+        "<p><b>18+</b> · PRIVATE COMMUNITY</p>"
+        "<p>Access is limited to adults aged 18 or over.</p>"
+        "<hr/>"
+        "<h3>Have ready</h3>"
+        "<ul><li>Your date of birth</li>"
+        "<li>The front of your driver's license</li>"
+        "<li>A selfie showing your face</li></ul>"
+        "<blockquote>Your submission goes directly to the administrator for manual review. "
+        "Telegram bot chats are not end-to-end encrypted.</blockquote>"
+        "<footer>Continue only if you consent to submitting these materials.</footer>"
     )
 
 
 def consent_markup():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("I agree — continue", callback_data="user:consent")],
+        [InlineKeyboardButton("Continue", callback_data="user:consent")],
         [InlineKeyboardButton("Cancel", callback_data="user:cancel")],
     ])
 
@@ -175,28 +411,35 @@ def admin_back():
 
 async def send_home(message, uid, edit=False):
     if is_admin(uid):
-        text = "THE BUS STOP\nADMIN DASHBOARD\n\nChoose an option."
+        counts = {r["status"]: r["n"] for r in db.execute(
+            "SELECT status,COUNT(*) n FROM users GROUP BY status").fetchall()}
+        text = (
+            "<h2>THE BUS STOP</h2><p><b>CONTROL</b> · ACCESS MANAGEMENT</p>"
+            "<hr/>"
+            f"<p><b>{counts.get('pending', 0)}</b> awaiting review</p>"
+            f"<p><b>{counts.get('approved', 0)}</b> approved accounts</p>"
+            "<footer>Select a workspace action.</footer>"
+        )
     else:
         text = (
-            "🚏 THE BUS STOP\n\n"
-            "Welcome to The Bus Stop.\n"
-            "Access is restricted to adults aged 18 and over.\n\n"
-            "BEFORE YOU BEGIN, HAVE READY:\n"
-            "• Your date of birth\n"
-            "• The front of your driver's license\n"
-            "• A selfie\n\n"
-            "Complete the process privately through this bot. "
-            "Do not post identification or personal information in the channel."
+            "<h1>THE BUS STOP</h1>"
+            "<p><b>PRIVATE COMMUNITY</b> · 18+</p>"
+            "<hr/>"
+            "<h3>Entry by approval</h3>"
+            "<p>Complete age verification privately in this chat. "
+            "An administrator reviews every application.</p>"
+            "<footer>Start with the button below.</footer>"
         )
     if edit:
-        await message.edit_message_text(text, reply_markup=main_menu(uid))
+        target = message.message if hasattr(message, "message") else message
+        await edit_ui_message(target.chat.id, target.message_id, text, main_menu(uid))
     else:
-        await message.reply_text(text, reply_markup=main_menu(uid))
+        await send_ui_message(message.chat.id, text, main_menu(uid))
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
-        await update.effective_message.reply_text("Open a private chat with the bot.")
+        await send_ui_message(update.effective_chat.id, "<h3>OPEN THE BOT PRIVATELY</h3><p>This verification flow only works in a private chat.</p>")
         return
     uid = update.effective_user.id
     if is_admin(uid):
@@ -204,18 +447,32 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     status = get_status(uid)
     if status == "pending":
-        await update.message.reply_text("Your application is awaiting review.", reply_markup=main_menu(uid))
-    elif status == "approved":
-        await update.message.reply_text("Your application is approved. Your invitation was sent when the administrator approved it.", reply_markup=main_menu(uid))
-    elif status in ("rejected", "revoked"):
-        await update.message.reply_text(
-            "Your application was not approved." if status == "rejected" else "Your access authorization has been revoked.",
+        await send_ui_message(update.effective_chat.id, 
+            "<h2>APPLICATION IN REVIEW</h2><p>Your submission is with the administrator.</p>",
             reply_markup=main_menu(uid))
+    elif status == "approved":
+        invite = db.execute("SELECT delivery_status FROM invite_links WHERE user_id=?", (uid,)).fetchone()
+        delivery = invite["delivery_status"] if invite else "pending"
+        message = (
+            "<h2>ACCESS APPROVED</h2><p>Your private invitation has been sent.</p>"
+            if delivery == "sent" else
+            "<h2>ACCESS APPROVED</h2><p>The administrator will share your invitation.</p>"
+            if delivery == "manual" else
+            "<h2>ACCESS APPROVED</h2><p>Invitation delivery is being resolved.</p>"
+        )
+        await send_ui_message(update.effective_chat.id, message, reply_markup=main_menu(uid))
+    elif status in ("rejected", "revoked", "expired"):
+        message = {
+            "rejected": "<h2>APPLICATION NOT APPROVED</h2><p>You may contact the administrator if you believe this is an error.</p>",
+            "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
+            "expired": "<h2>APPLICATION EXPIRED</h2><p>You can submit a new application.</p>"
+        }[status]
+        await send_ui_message(update.effective_chat.id, message, reply_markup=main_menu(uid))
     else:
         if context.args and context.args[0] == "verify":
             clear_session(uid)
-            save_session(uid, "consent")
-            await update.message.reply_text(consent_text(), reply_markup=consent_markup())
+            prompt = await send_ui_message(uid, consent_text(), consent_markup())
+            save_session(uid, "consent", {"prompt_message_id": prompt["message_id"]})
         else:
             await send_home(update.effective_message, uid)
 
@@ -223,18 +480,18 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def delete_review_messages(context, uid):
     row = get_user(uid)
     if not row:
-        return
+        return []
     try:
         ids = json.loads(row["review_message_ids"] or "[]")
     except (TypeError, json.JSONDecodeError):
         ids = []
     failed = []
     for mid in ids:
-        try:
-            await context.bot.delete_message(ADMIN_ID, mid)
-        except TelegramError:
+        if not await delete_message_tracked(context, ADMIN_ID, mid, f"review:{uid}"):
             failed.append(mid)
-            log.warning("Could not delete admin review message %s for applicant %s", mid, uid)
+    db.execute("UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=?",
+               (json.dumps(failed), now(), uid))
+    db.commit()
     return failed
 
 
@@ -245,13 +502,70 @@ async def make_request_link(context, expires_hours=24):
     return await context.bot.create_chat_invite_link(**args)
 
 
+async def invitation_for(context, uid):
+    row = db.execute("SELECT invite_link,expires_at,delivery_status FROM invite_links WHERE user_id=?", (uid,)).fetchone()
+    if row:
+        try:
+            if datetime.fromisoformat(row["expires_at"]) > datetime.now(timezone.utc):
+                return row["invite_link"]
+        except ValueError:
+            pass
+    link = await make_request_link(context)
+    expiry = datetime.now(timezone.utc) + timedelta(hours=24)
+    db.execute("""INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status)
+        VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET invite_link=excluded.invite_link,
+        expires_at=excluded.expires_at,updated_at=excluded.updated_at,delivery_status='pending'""",
+        (uid, link.invite_link, expiry.isoformat(), now(), "pending"))
+    db.commit()
+    return link.invite_link
+
+
+async def send_invitation(context, uid):
+    if get_status(uid) != "approved":
+        raise ValueError("Only approved accounts can receive invitations.")
+    try:
+        link = await invitation_for(context, uid)
+    except TelegramError as exc:
+        log.exception("Could not create invitation for approved account %s", uid)
+        try:
+            await send_ui_message(ADMIN_ID,
+                f"<h3>INVITATION CREATION FAILED</h3><p>Approved account <code>{uid}</code> could not receive an invite.</p><footer>Fix community invite permissions, then use Resend invitation.</footer>")
+        except TelegramError:
+            log.exception("Could not alert administrator about invite creation failure")
+        audit(ADMIN_ID, uid, "invitation_creation_failed", str(exc)[:500])
+        return "creation_failed"
+    try:
+        await send_ui_message(uid,
+            "<h2>ACCESS APPROVED</h2>"
+            "<p>Your private invitation is ready. It expires in 24 hours.</p>"
+            f"<p><a href=\"{escape(link, quote=True)}\">Request entry to The Bus Stop</a></p>"
+            "<footer>Admission is matched to the Telegram account approved by the administrator.</footer>")
+        db.execute("UPDATE invite_links SET delivery_status='sent',updated_at=? WHERE user_id=?", (now(), uid))
+        db.commit()
+        audit(ADMIN_ID, uid, "invitation_sent")
+        return "sent"
+    except TelegramError as exc:
+        log.exception("Could not deliver invitation to applicant %s", uid)
+        try:
+            await send_ui_message(ADMIN_ID,
+                f"<h3>INVITATION DELIVERY FAILED</h3><p>Account <code>{uid}</code></p>"
+                f"<p><a href=\"{escape(link, quote=True)}\">Open invitation link</a></p>"
+                "<footer>Relay this controlled link manually. It expires in 24 hours.</footer>")
+        except TelegramError:
+            log.exception("Could not deliver invitation fallback to administrator")
+        db.execute("UPDATE invite_links SET delivery_status='failed',updated_at=? WHERE user_id=?", (now(), uid))
+        db.commit()
+        audit(ADMIN_ID, uid, "invitation_delivery_failed", str(exc)[:500])
+        return "delivery_failed"
+
+
 async def begin_verification(q, uid):
     if get_status(uid) in ("pending", "approved", "rejected", "revoked"):
-        await q.edit_message_text("This account already has a recorded decision.", reply_markup=main_menu(uid))
+        await edit_query(q, "<h2>DECISION ALREADY RECORDED</h2><p>This account cannot start another application.</p>", reply_markup=main_menu(uid))
         return
     clear_session(uid)
-    save_session(uid, "consent")
-    await q.edit_message_text(consent_text(), reply_markup=consent_markup())
+    save_session(uid, "consent", {"prompt_message_id": q.message.message_id})
+    await edit_query(q, consent_text(), consent_markup())
 
 
 async def show_pending(q, page=0):
@@ -270,8 +584,11 @@ async def show_pending(q, page=0):
     if nav:
         buttons.append(nav)
     buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
-    body = "\n".join(f"• {r['user_id']} · {r['updated_at'][:16]}" for r in rows) or "No pending applications."
-    await q.edit_message_text("PENDING APPLICATIONS\n\n" + body, reply_markup=InlineKeyboardMarkup(buttons))
+    body = ("<ul>" + "".join(
+        f"<li><code>{r['user_id']}</code> · {r['updated_at'][:16]}</li>" for r in rows
+    ) + "</ul>") if rows else "<p>No applications are waiting.</p>"
+    await edit_query(q, "<h2>REVIEW QUEUE</h2><p>Awaiting administrator decision</p><hr/>" + body,
+                     reply_markup=InlineKeyboardMarkup(buttons))
 
 
 async def admin_callback(q, context, action, parts):
@@ -289,57 +606,80 @@ async def admin_callback(q, context, action, parts):
         applicant = int(parts[2])
         row = get_user(applicant)
         if not row or row["status"] != "pending":
-            await q.edit_message_text("That application is no longer pending.", reply_markup=admin_back())
+            await edit_query(q, "<h2>APPLICATION UPDATED</h2><p>This application is no longer pending.</p>", reply_markup=admin_back())
             return
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{applicant}"),
              InlineKeyboardButton("Reject", callback_data=f"admin:reject:{applicant}")],
             [InlineKeyboardButton("Back to pending", callback_data="admin:pending:0")],
         ])
-        await q.edit_message_text(
-            f"APPLICATION · {applicant}\n\nStatus: pending\nSubmitted: {row['updated_at']}\n\n"
-            "The date of birth and images were sent to your private review chat. Use the decision buttons below.",
+        await edit_query(q, 
+            f"<h2>APPLICATION · <code>{applicant}</code></h2>"
+            f"<p>Pending · {row['updated_at'][:16]}</p><hr/>"
+            "<p>The date of birth and images were delivered to this private admin chat.</p>"
+            "<footer>Use the decision controls attached to the submission.</footer>",
             reply_markup=keyboard)
     elif action in ("approve", "reject"):
         applicant = int(parts[2])
         row = get_user(applicant)
         if not row or row["status"] != "pending":
-            await q.edit_message_text("This application has already been decided.", reply_markup=admin_back())
+            await edit_query(q, "<h2>DECISION ALREADY RECORDED</h2><p>No further action is available.</p>", reply_markup=admin_back())
             return
         status = "approved" if action == "approve" else "rejected"
         keep = bool(row["keep_review"])
         if not keep:
             await delete_review_messages(context, applicant)
-        set_user(applicant, status, [] if not keep else None)
-        await context.bot.send_message(
-            ADMIN_ID, f"Applicant {applicant}: {status.upper()}.",
-            reply_markup=admin_back())
-        try:
-            if status == "approved":
-                link = await make_request_link(context)
-                await context.bot.send_message(
-                    applicant,
-                    "VERIFICATION APPROVED\n\nYour application is approved. Request entry to The Bus Stop using this invitation within 24 hours:\n"
-                    + link.invite_link + "\n\nAdmission is checked against your Telegram account.")
-            else:
-                await context.bot.send_message(applicant, "Your verification was not approved. Contact the administrator if you believe this is an error.")
-        except TelegramError:
-            log.exception("Could not notify applicant %s after %s", applicant, status)
-            await context.bot.send_message(ADMIN_ID, f"Applicant {applicant} was marked {status}, but I could not deliver their notification/invitation. They may have blocked the bot or Telegram rejected delivery. The approval status is saved; resolve delivery separately.")
+        remaining = json.loads(get_user(applicant)["review_message_ids"] or "[]")
+        set_user(applicant, status, remaining)
+        audit(uid, applicant, status)
+        if status == "approved":
+            delivery = await send_invitation(context, applicant)
+            message = f"<p><b>Applicant {applicant}</b> · APPROVED</p><footer>Invitation delivery: {escape(delivery)}.</footer>"
+        else:
+            try:
+                await send_ui_message(applicant, "<h2>APPLICATION NOT APPROVED</h2><p>Contact the administrator if you believe this is an error.</p>")
+            except TelegramError as exc:
+                log.warning("Could not notify rejected applicant %s: %s", applicant, exc)
+            message = f"Applicant {applicant}: REJECTED."
+        await send_ui_message(ADMIN_ID, message, admin_back())
     elif action in ("allow", "revoke"):
         save_session(uid, "admin_" + action)
-        await q.edit_message_text(
-            ("Enter the numeric Telegram user ID to authorize as a trusted exception." if action == "allow"
-             else "Enter the numeric Telegram user ID whose access should be revoked."),
+        await edit_query(q, 
+            ("<h2>AUTHORIZE ACCOUNT</h2><p>Enter the numeric Telegram user ID.</p>" if action == "allow"
+             else "<h2>REVOKE ACCESS</h2><p>Enter the numeric Telegram user ID.</p>"),
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
     elif action == "approved":
         rows = db.execute("SELECT user_id,source FROM users WHERE status='approved' ORDER BY updated_at DESC LIMIT 30").fetchall()
-        body = "\n".join(f"• {r['user_id']} · {r['source']}" for r in rows) or "No approved accounts."
-        await q.edit_message_text("APPROVED ACCOUNTS\n\n" + body, reply_markup=admin_back())
+        buttons = [[InlineKeyboardButton(f"Resend invite · {r['user_id']}", callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
+        buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
+        body = ("<ul>" + "".join(
+            f"<li><code>{r['user_id']}</code> · {escape(r['source'])}</li>" for r in rows
+        ) + "</ul>") if rows else "<p>No approved accounts.</p>"
+        await edit_query(q, "<h2>APPROVED ACCOUNTS</h2><p>Resend an invitation when needed.</p><hr/>" + body,
+                         reply_markup=InlineKeyboardMarkup(buttons))
+    elif action == "resend":
+        target = int(parts[2])
+        if get_status(target) != "approved":
+            await edit_query(q, "<h2>ACCOUNT NOT APPROVED</h2><p>No active authorization was found.</p>", reply_markup=admin_back())
+            return
+        result = await send_invitation(context, target)
+        await edit_query(q, f"<h2>INVITATION DELIVERY</h2><p>Account <code>{target}</code></p><footer>{escape(result.upper())}</footer>", reply_markup=admin_back())
+    elif action == "cleanup":
+        await retry_deletions(context)
+        remaining = db.execute("SELECT COUNT(*) n FROM deletion_tasks").fetchone()["n"]
+        await edit_query(q, f"<h2>PRIVACY CLEANUP</h2><p>Outstanding deletion tasks: <b>{remaining}</b></p>", reply_markup=admin_back())
+    elif action == "audit":
+        rows = db.execute("SELECT target_id,event,created_at FROM audit_events ORDER BY id DESC LIMIT 25").fetchall()
+        body = ("<ul>" + "".join(
+            f"<li>{r['created_at'][:16]} · {escape(r['event'])} · <code>{r['target_id']}</code></li>" for r in rows
+        ) + "</ul>") if rows else "<p>No recorded activity.</p>"
+        await edit_query(q, "<h2>ACTIVITY LOG</h2><hr/>" + body, reply_markup=admin_back())
     elif action == "stats":
         rows = db.execute("SELECT status,COUNT(*) n FROM users GROUP BY status").fetchall()
-        body = "\n".join(f"{r['status']}: {r['n']}" for r in rows) or "No records."
-        await q.edit_message_text("VERIFICATION STATISTICS\n\n" + body, reply_markup=admin_back())
+        body = ("<ul>" + "".join(
+            f"<li><b>{escape(r['status'].title())}</b> · {r['n']}</li>" for r in rows
+        ) + "</ul>") if rows else "<p>No records.</p>"
+        await edit_query(q, "<h2>VERIFICATION OVERVIEW</h2><hr/>" + body, reply_markup=admin_back())
 
 
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -360,74 +700,95 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "resume":
         stage, _ = get_session(uid)
         if stage == "consent":
-            await q.edit_message_text(
-                "AGE VERIFICATION · 18+\n\nYou will submit your date of birth, the front of your driver's license, "
-                "and a selfie. Your materials go directly to the administrator for manual review. "
-                "Telegram bot chats are not end-to-end encrypted. Continue only if you consent.",
-                reply_markup=consent_markup())
+            await edit_query(q, consent_text(), reply_markup=consent_markup())
         elif stage == "dob":
-            await q.edit_message_text("STEP 1 OF 3 · DATE OF BIRTH\n\nEnter your date of birth as YYYY-MM-DD.", reply_markup=cancel_button())
+            await edit_query(q, "<h2>01 / 03</h2><h3>DATE OF BIRTH</h3><p>Enter your date of birth as <code>YYYY-MM-DD</code>.</p>", reply_markup=cancel_button())
         elif stage == "license":
-            await q.edit_message_text("STEP 2 OF 3 · DRIVER'S LICENSE\n\nSend a clear photo of the FRONT of your driver's license.", reply_markup=cancel_button())
+            await edit_query(q, "<h2>02 / 03</h2><h3>DRIVER'S LICENSE</h3><p>Send a clear image of the <b>front</b> of your license.</p>", reply_markup=cancel_button())
         elif stage == "selfie":
-            await q.edit_message_text("STEP 3 OF 3 · SELFIE\n\nSend a clear, recent selfie with your face fully visible.", reply_markup=cancel_button())
+            await edit_query(q, "<h2>03 / 03</h2><h3>SELFIE</h3><p>Send a clear, recent selfie with your face fully visible.</p>", reply_markup=cancel_button())
         else:
-            await q.edit_message_text("No verification session is in progress.", reply_markup=main_menu(uid))
+            await edit_query(q, "<h2>NO ACTIVE SESSION</h2><p>Start a new verification from the main screen.</p>", reply_markup=main_menu(uid))
     elif action == "consent":
         stage, payload = get_session(uid)
         if stage != "consent":
-            await q.edit_message_text("This session has expired. Return to the menu to start again.", reply_markup=main_menu(uid))
+            await edit_query(q, "<h2>SESSION EXPIRED</h2><p>Start again from the main screen.</p>", reply_markup=main_menu(uid))
             return
+        payload["prompt_message_id"] = q.message.message_id
         save_session(uid, "dob", payload)
-        await q.edit_message_text(
-            "STEP 1 OF 3 · DATE OF BIRTH\n\nEnter your date of birth as YYYY-MM-DD (example: 2000-04-23).",
+        await edit_query(q, 
+            "<h2>01 / 03</h2><h3>DATE OF BIRTH</h3><p>"
+            "Enter your date of birth as <code>YYYY-MM-DD</code>.</p>"
+            "<footer>Example: 2000-04-23</footer>",
             reply_markup=cancel_button())
     elif action == "cancel":
         clear_session(uid)
-        await q.edit_message_text("Verification cancelled. No application was submitted.", reply_markup=main_menu(uid))
+        await edit_query(q, "<h2>VERIFICATION CANCELLED</h2><p>No application was submitted.</p>", reply_markup=main_menu(uid))
     elif action == "status":
         status = get_status(uid)
         messages = {
-            "new": "No application has been submitted.",
-            "pending": "Your application is awaiting administrator review.",
-            "approved": "Your application is approved. Your invitation was sent when approved.",
-            "rejected": "Your application was not approved.",
-            "revoked": "Your access authorization has been revoked.",
+            "new": "<i>No application has been submitted.</i>",
+            "pending": "<h3>IN REVIEW</h3><p>Your application is awaiting an administrator decision.</p>",
+            "approved": "<h3>APPROVED</h3><p>Check your invitation message.</p>",
+            "rejected": "<h3>NOT APPROVED</h3><p>Contact the administrator if you believe this is an error.</p>",
+            "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
+            "expired": "<h3>EXPIRED</h3><p>You can submit a new application.</p>",
         }
-        await q.edit_message_text("APPLICATION STATUS\n\n" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
+        await edit_query(q, "<h2>APPLICATION STATUS</h2><hr/>" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
     elif action == "delete":
         row = get_user(uid)
         if row and row["status"] in ("approved", "rejected", "revoked"):
-            await q.edit_message_text("Your decision record is retained to enforce admission and prevent unauthorized access. No pending application data remains.", reply_markup=main_menu(uid))
+            await edit_query(q, "<h2>RECORD RETAINED</h2><p>The decision record remains to enforce admission. No pending application data remains.</p>", reply_markup=main_menu(uid))
             return
         await delete_review_messages(context, uid)
         clear_session(uid)
         if row:
-            set_user(uid, "new", [])
-        await q.edit_message_text(
-            "The bot cleared your pending application state and attempted to delete administrator review messages. "
-            "Telegram or separately saved copies may remain outside the bot's control.",
+            remaining = json.loads(get_user(uid)["review_message_ids"] or "[]")
+            set_user(uid, "new", remaining)
+        await edit_query(q, 
+            "<h2>APPLICATION DATA CLEARED</h2><p>Failed Telegram deletions are queued for automatic retry. "
+            "Telegram copies, screenshots, downloads, or administrator-saved copies may remain outside the bot's control.</p>",
             reply_markup=main_menu(uid))
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        await send_ui_message(update.effective_chat.id, "<h3>PRIVATE CHAT REQUIRED</h3><p>Continue in a private chat with this bot.</p>")
+        return
     uid = update.effective_user.id
     raw = (update.message.text or "").strip()
     if is_admin(uid):
         stage, _ = get_session(uid)
         if stage in ("admin_allow", "admin_revoke"):
             if not raw.isdigit():
-                await update.message.reply_text("That is not a numeric Telegram user ID. Try again or use Cancel.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
+                await send_ui_message(update.effective_chat.id, "<h3>INVALID ID</h3><p>Enter a numeric Telegram user ID, or cancel.</p>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:home")]]))
                 return
             target = int(raw)
             clear_session(uid)
             if stage == "admin_allow":
                 await delete_review_messages(context, target)
                 set_user(target, "approved", [], source="trusted_exception")
-                await update.message.reply_text(f"Account {target} is authorized as a trusted exception. They do not need to start or message the bot.", reply_markup=admin_menu())
+                audit(uid, target, "trusted_authorized")
+                link = await invitation_for(context, target)
+                db.execute("UPDATE invite_links SET delivery_status='manual',updated_at=? WHERE user_id=?", (now(), target))
+                db.commit()
+                await send_ui_message(update.effective_chat.id,
+                    f"<h2>TRUSTED ACCOUNT AUTHORIZED</h2><p><code>{target}</code> does not need to start or message the bot.</p>"
+                    f"<p><a href=\"{escape(link, quote=True)}\">Open 24-hour join-request link</a></p>"
+                    "<footer>Share this link with the authorized account.</footer>",
+                    admin_menu())
             else:
                 await delete_review_messages(context, target)
+                invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target,)).fetchone()
+                if invite:
+                    try:
+                        await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
+                    except TelegramError:
+                        log.exception("Could not revoke outstanding invite for %s", target)
                 set_user(target, "revoked", [], source="revoked")
+                db.execute("DELETE FROM invite_links WHERE user_id=?", (target,))
+                db.commit()
+                audit(uid, target, "access_revoked")
                 try:
                     await context.bot.ban_chat_member(CHANNEL_ID, target)
                     await context.bot.unban_chat_member(CHANNEL_ID, target, only_if_banned=True)
@@ -435,175 +796,194 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 except TelegramError:
                     log.exception("Could not remove revoked user %s", target)
                     detail = " Future join requests will be declined; removal could not be confirmed."
-                await update.message.reply_text(f"Access revoked for {target}.{detail}", reply_markup=admin_menu())
+                await send_ui_message(update.effective_chat.id,
+                    f"<h2>ACCESS REVOKED</h2><p>Account <code>{target}</code>.</p><footer>{escape(detail.strip())}</footer>",
+                    admin_menu())
             return
         return
 
     stage, payload = get_session(uid)
     if stage != "dob":
-        await update.message.reply_text("Use the buttons below to continue.", reply_markup=main_menu(uid))
+        await send_ui_message(update.effective_chat.id, "<p>Use the buttons below to continue.</p>", reply_markup=main_menu(uid))
         return
     try:
         dob, age = parse_dob_and_age(raw, datetime.now(timezone.utc).date())
     except ValueError:
-        try:
-            await update.message.delete()
-        except TelegramError:
-            log.warning("Could not delete invalid DOB message from user %s", uid)
-        await update.effective_chat.send_message("Enter a valid date in YYYY-MM-DD format.", reply_markup=cancel_button())
+        await delete_message_tracked(context, uid, update.message.message_id, "applicant_dob_invalid")
+        await edit_prompt(context, uid, payload,
+                          "<h3>DATE NOT RECOGNIZED</h3><p>Enter a real date in the format <code>YYYY-MM-DD</code>.</p>",
+                          cancel_button())
         return
-    try:
-        await update.message.delete()
-    except TelegramError:
-        log.warning("Could not delete DOB message from user %s", uid)
+    await delete_message_tracked(context, uid, update.message.message_id, "applicant_dob")
     if age < 18:
         clear_session(uid)
         set_user(uid, "rejected")
-        await update.effective_chat.send_message("You do not meet the 18+ requirement.", reply_markup=main_menu(uid))
+        await edit_prompt(context, uid, payload,
+                          "<h2>AGE REQUIREMENT NOT MET</h2><p>Access is limited to people aged 18 or over.</p>",
+                          main_menu(uid))
         return
     payload["dob"] = raw
+    await edit_prompt(
+        context, uid, payload,
+        "<h2>02 / 03</h2><h3>DRIVER'S LICENSE</h3><p>"
+        "Send a clear image of the <b>front</b> of your license. "
+        "The date of birth and ID photo must be readable.</p>",
+        cancel_button())
     save_session(uid, "license", payload)
-    await update.effective_chat.send_message(
-        "STEP 2 OF 3 · DRIVER'S LICENSE\n\nSend a clear photo of the FRONT of your driver's license. "
-        "Make sure the date of birth and ID photo are readable.", reply_markup=cancel_button())
 
 
-async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, file_ref):
     uid = update.effective_user.id
     if is_admin(uid):
         return
+    if update.effective_chat.type != "private":
+        await send_ui_message(update.effective_chat.id, "<h3>PRIVATE CHAT REQUIRED</h3><p>Continue verification in a private chat with this bot.</p>")
+        return
+    await delete_message_tracked(context, uid, update.message.message_id, "applicant_identity_upload")
     stage, payload = get_session(uid)
     if stage not in ("license", "selfie"):
-        await update.message.reply_text("Use the buttons below to begin verification.", reply_markup=main_menu(uid))
+        await send_ui_message(update.effective_chat.id, "<p>Use the buttons below to begin verification.</p>", reply_markup=main_menu(uid))
         return
-    file_id = update.message.photo[-1].file_id
-    try:
-        await update.message.delete()
-    except TelegramError:
-        log.warning("Could not delete submitted photo message from user %s", uid)
     if stage == "license":
-        payload["license_file_id"] = file_id
+        payload["license_file"] = file_ref
+        await edit_prompt(
+            context, uid, payload,
+            "<h2>03 / 03</h2><h3>SELFIE</h3><p>"
+            "Send a clear, recent selfie with your face fully visible. "
+            "</p><footer>Send as a photo or image file to preserve original quality.</footer>",
+            cancel_button())
         save_session(uid, "selfie", payload)
-        await update.effective_chat.send_message(
-            "STEP 3 OF 3 · SELFIE\n\nSend a clear, recent selfie with your face fully visible. "
-            "Do not use filters or sunglasses.", reply_markup=cancel_button())
         return
-    license_id = payload.get("license_file_id")
+    license_file = payload.get("license_file")
+    if not license_file and payload.get("license_file_id"):
+        license_file = {"kind": "photo", "file_id": payload["license_file_id"]}
     dob = payload.get("dob")
-    if not license_id or not dob:
+    if not license_file or not dob:
         clear_session(uid)
-        await update.effective_chat.send_message("Your submission session is incomplete. Start again from the menu.", reply_markup=main_menu(uid))
+        await send_ui_message(uid, "<h2>SESSION INCOMPLETE</h2><p>Start again from the main screen.</p>", reply_markup=main_menu(uid))
         return
     user = update.effective_user
     username = "@" + user.username if user.username else "(no username)"
     review_ids = []
     try:
-        m = await context.bot.send_message(
-            ADMIN_ID,
-            "NEW 18+ VERIFICATION\n\n"
-            f"Name: {user.full_name}\nUsername: {username}\nTelegram ID: {uid}\n"
-            f"Date of birth entered: {dob}\n\n"
-            "Compare the DOB with the license and selfie. Manual review only; authenticity is not verified.")
-        review_ids.append(m.message_id)
-        m = await context.bot.send_photo(ADMIN_ID, license_id, caption=f"LICENSE FRONT · Applicant {uid}")
-        review_ids.append(m.message_id)
+        m = await send_ui_message(
+            ADMIN_ID, "<h2>NEW APPLICATION</h2><p><b>Name</b> · " + escape(user.full_name) + "</p>"
+            f"<p><b>Username</b> · {escape(username)}</p><p><b>Telegram ID</b> · <code>{uid}</code></p>"
+            f"<p><b>Date of birth</b> · <code>{escape(dob)}</code></p>"
+            "<footer>Manual review only. Document authenticity and liveness are not verified.</footer>")
+        review_ids.append(m["message_id"])
+        for label, asset in (("LICENSE FRONT", license_file), ("SELFIE", file_ref)):
+            if asset["kind"] == "document":
+                m = await context.bot.send_document(ADMIN_ID, asset["file_id"], caption=f"{label} · Applicant {uid}")
+            else:
+                m = await context.bot.send_photo(ADMIN_ID, asset["file_id"], caption=f"{label} · Applicant {uid}")
+            review_ids.append(m.message_id)
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}"),
              InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
         ])
-        m = await context.bot.send_photo(ADMIN_ID, file_id, caption=f"SELFIE · Applicant {uid}", reply_markup=keyboard)
-        review_ids.append(m.message_id)
+        try:
+            await telegram_api("editMessageCaption", {
+                "chat_id": ADMIN_ID, "message_id": review_ids[-1],
+                "caption": f"SELFIE · Applicant {uid}",
+                "reply_markup": rich_reply_markup(keyboard),
+            })
+        except TelegramError:
+            log.exception("Could not attach decision buttons to applicant %s selfie", uid)
+            m = await send_ui_message(ADMIN_ID, f"<p>Decision controls · Applicant <code>{uid}</code></p>", keyboard)
+            review_ids.append(m["message_id"])
         set_user(uid, "pending", review_ids)
         clear_session(uid)
-        await update.effective_chat.send_message(
-            "APPLICATION SUBMITTED\n\nYour materials were sent privately for manual review. "
-            "You will receive a message when a decision is made.",
-            reply_markup=main_menu(uid))
+        audit(uid, uid, "application_submitted")
+        await edit_prompt(
+            context, uid, payload,
+            "<h2>APPLICATION RECEIVED</h2>"
+            "<p>Your materials are with the administrator.</p>"
+            "<footer>You will receive a message when a decision is made.</footer>",
+            main_menu(uid))
     except TelegramError:
         log.exception("Could not submit review for applicant %s", uid)
         for mid in review_ids:
+            await delete_message_tracked(context, ADMIN_ID, mid, f"failed_submission:{uid}")
+        await edit_prompt(
+            context, uid, payload,
+            "<h2>SUBMISSION NOT SENT</h2><p>Your application was not recorded. Please try again later.</p>",
+            main_menu(uid))
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await process_upload(update, context, {"kind": "photo", "file_id": update.message.photo[-1].file_id})
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    doc = update.message.document
+    if update.effective_chat.type != "private":
+        await send_ui_message(update.effective_chat.id, "<h3>PRIVATE CHAT REQUIRED</h3><p>Continue verification in a private chat with this bot.</p>")
+        return
+    if doc.mime_type not in {"image/jpeg", "image/png", "image/webp"} or (doc.file_size and doc.file_size > 10 * 1024 * 1024):
+        uid = update.effective_user.id
+        await delete_message_tracked(context, uid, update.message.message_id, "rejected_identity_document")
+        stage, payload = get_session(uid)
+        await edit_prompt(
+            context, uid, payload,
+            "<h3>FILE NOT ACCEPTED</h3><p>Send a JPEG, PNG, or WEBP image up to 10 MB.</p>",
+            cancel_button() if stage in ("license", "selfie") else main_menu(uid))
+        if stage:
+            save_session(uid, stage, payload)
+        return
+    await process_upload(update, context, {"kind": "document", "file_id": doc.file_id})
+
+
+async def startup_maintenance(app):
+    db.execute("DELETE FROM settings WHERE key IN ('verification_channel_id','verification_post_id')")
+    db.commit()
+    expired = expire_sessions(24)
+    pending_expired = await expire_pending_applications(app)
+    if expired or pending_expired:
+        log.info("Expired %s abandoned sessions and %s stale applications.", expired, pending_expired)
+    await retry_deletions(app)
+    app.create_task(maintenance_loop(app))
+
+
+async def expire_pending_applications(context, days=30):
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    rows = db.execute("SELECT user_id FROM users WHERE status='pending' AND updated_at < ?", (cutoff,)).fetchall()
+    for row in rows:
+        uid = row["user_id"]
+        await delete_review_messages(context, uid)
+        remaining = json.loads(get_user(uid)["review_message_ids"] or "[]")
+        set_user(uid, "expired", remaining)
+        audit(ADMIN_ID, uid, "application_expired")
+    return len(rows)
+
+
+async def maintenance_loop(app):
+    while True:
+        await asyncio.sleep(900)
+        try:
+            expired = expire_sessions(24)
+            pending_expired = await expire_pending_applications(app)
+            await retry_deletions(app)
+            if pending_expired:
+                log.info("Expired %s stale pending applications.", pending_expired)
+            if expired:
+                log.info("Expired %s abandoned verification sessions.", expired)
+        except Exception:
+            log.exception("Scheduled privacy maintenance failed")
             try:
-                await context.bot.delete_message(ADMIN_ID, mid)
+                await send_ui_message(ADMIN_ID, "<h3>PRIVACY CLEANUP FAILED</h3><p>Check service logs.</p>")
             except TelegramError:
                 pass
-        await update.effective_chat.send_message("Submission could not be delivered. Your application was not marked pending. Please retry later.", reply_markup=main_menu(uid))
 
 
-
-async def publish_verification_lobby(context, channel_id):
-    """Create or refresh the single-purpose, button-led verification entry post."""
-    set_setting("verification_channel_id", channel_id)
-    me = await context.bot.get_me()
-    body = (
-        "🚏 THE BUS STOP\n\n"
-        "PRIVATE COMMUNITY · 18+\n\n"
-        "Welcome to The Bus Stop.\n"
-        "Access is restricted to adults aged 18 and over.\n\n"
-        "BEFORE YOU BEGIN, HAVE READY:\n"
-        "• Your date of birth\n"
-        "• The front of your driver's license\n"
-        "• A selfie\n\n"
-        "Complete the process privately through our verification bot.\n\n"
-        "Do not post identification or personal information in this channel."
-    )
-    keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton(
-            "START VERIFICATION",
-            url=f"https://t.me/{me.username}?start=verify",
-        )
-    ]])
-    post_id = get_setting("verification_post_id")
-    if post_id:
-        try:
-            try:
-                await context.bot.edit_message_text(
-                    chat_id=channel_id, message_id=int(post_id), text=body,
-                    reply_markup=keyboard, disable_web_page_preview=True)
-            except BadRequest as exc:
-                if "message is not modified" not in str(exc).lower():
-                    raise
-            await context.bot.pin_chat_message(
-                chat_id=channel_id, message_id=int(post_id), disable_notification=True)
-            return
-        except TelegramError:
-            log.info("Stored verification post unavailable; publishing a replacement.")
-    message = await context.bot.send_message(
-        channel_id, body, reply_markup=keyboard, disable_web_page_preview=True)
-    set_setting("verification_post_id", message.message_id)
-    await context.bot.pin_chat_message(
-        chat_id=channel_id, message_id=message.message_id, disable_notification=True)
-
-
-async def handle_bot_membership(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    change = update.my_chat_member
-    if not change or change.chat.type != "channel":
-        return
-    if change.chat.id == CHANNEL_ID or change.from_user.id != ADMIN_ID:
-        return
-    if change.new_chat_member.status != "administrator":
-        return
+async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    error = context.error
+    log.error("Unhandled bot exception: %s", type(error).__name__, exc_info=(type(error), error, error.__traceback__))
     try:
-        await publish_verification_lobby(context, change.chat.id)
-        await context.bot.send_message(
-            ADMIN_ID,
-            "VERIFICATION CHANNEL CONNECTED\n\nI published and pinned the onboarding post automatically. "
-            "Share the private verification-channel invitation yourself with intended applicants.")
+        await send_ui_message(ADMIN_ID,
+            f"<h3>BOT ERROR</h3><p><code>{type(error).__name__}</code></p><footer>Check service logs for details.</footer>")
     except TelegramError:
-        log.exception("Could not configure verification channel %s", change.chat.id)
-        await context.bot.send_message(
-            ADMIN_ID,
-            "I detected the verification channel, but could not publish/pin the onboarding post. "
-            "Check that I have permission to post messages and pin messages there.")
-
-
-async def refresh_lobby_on_startup(app):
-    channel_id = get_setting("verification_channel_id")
-    if not channel_id:
-        return
-    try:
-        await publish_verification_lobby(app, int(channel_id))
-    except TelegramError:
-        log.exception("Could not refresh verification lobby post at startup")
+        log.exception("Could not deliver error alert to administrator")
 
 
 async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -624,14 +1004,18 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 def main():
-    app = Application.builder().token(TOKEN).build()
+    app = Application.builder().token(TOKEN).defaults(
+        Defaults(parse_mode=ParseMode.HTML)
+    ).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(callback_router, pattern=r"^(user|admin):"))
     app.add_handler(ChatJoinRequestHandler(handle_join_request))
-    app.add_handler(ChatMemberHandler(handle_bot_membership, ChatMemberHandler.MY_CHAT_MEMBER))
-    app.post_init = refresh_lobby_on_startup
+    app.post_init = startup_maintenance
+    app.post_shutdown = close_api_client
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.Document.IMAGE, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_error_handler(handle_error)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
