@@ -38,7 +38,7 @@ Images may be sent as photos or as image documents. Accepted document formats ar
 
 Open the bot's private chat and send `/start` once to open the control panel. All subsequent navigation and decisions use inline buttons.
 
-- **Review queue**: view pending applications and submission times.
+- **Review queue**: view pending applications and submission times. Each submission arrives as one Telegram media album: applicant name, username, Telegram ID, and DOB appear in the album caption; the license and selfie are grouped together, with Approve / Reject controls on the first item. This replaces the previous three-message submission.
 - **Approve / Reject**: decide from the dashboard or the controls attached to the submitted review media.
 - **Approved accounts**: view recently approved accounts and resend invitations.
 - **Authorize account**: authorize a trusted exception by Telegram numeric ID without requiring that person to start or message the bot. The bot generates a controlled join-request link for the administrator to share. This is an authorization exception, not age verification.
@@ -105,7 +105,7 @@ The migration preserves account statuses, active sessions, outstanding deletion 
 
 ## Interface implementation
 
-The applicant and administrator interface uses the standard Telegram Bot API `sendMessage` and `editMessageText` methods with native message entities. Existing HTML message templates are converted to plain text plus Telegram formatting entities before sending. Inline buttons use Telegram's default neutral styling; no primary, success, or danger color styles are applied. The same restrained formatting approach is used by the Daily Bulletin bot.
+The applicant and administrator interface keeps one tracked home/control-panel message per Telegram account and edits it in place on subsequent `/start` events. If the tracked message no longer exists, the bot attempts to delete it and creates a replacement. The applicant's active verification prompt is also edited in place. The applicant and administrator interface uses the standard Telegram Bot API `sendMessage` and `editMessageText` methods with native message entities. Existing HTML message templates are converted to plain text plus Telegram formatting entities before sending. Review submissions use one `sendMediaGroup` album with the applicant details in the caption and decision controls attached to the first media item. Inline buttons use Telegram's default neutral styling; no primary, success, or danger color styles are applied. The same restrained formatting approach is used by the Daily Bulletin bot.
 
 ## Tests
 
