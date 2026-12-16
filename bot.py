@@ -213,11 +213,28 @@ async def send_review_album(chat_id, assets, caption, caption_entities, reply_ma
         messages = await telegram_api("sendMediaGroup", {"chat_id": chat_id, "media": media})
     if not messages or len(messages) != len(assets):
         raise TelegramError("Telegram returned an incomplete review album.")
-    await telegram_api("editMessageReplyMarkup", {
-        "chat_id": chat_id, "message_id": messages[0]["message_id"],
-        "reply_markup": rich_reply_markup(reply_markup),
-    })
-    return [message["message_id"] for message in messages]
+    message_ids = [message["message_id"] for message in messages]
+    try:
+        await telegram_api("editMessageReplyMarkup", {
+            "chat_id": chat_id, "message_id": messages[0]["message_id"],
+            "reply_markup": rich_reply_markup(reply_markup),
+        })
+    except TelegramError:
+        # Album delivery is already successful. Preserve the review record and
+        # provide a separate control message rather than orphaning the images.
+        log.exception("Could not attach controls to review album in chat %s", chat_id)
+        try:
+            fallback = await send_ui_message(
+                chat_id,
+                "<h3>APPLICATION REVIEW</h3><p>Decision controls for the identity submission immediately above.</p>",
+                reply_markup,
+            )
+            message_ids.append(fallback["message_id"])
+        except TelegramError:
+            # The admin queue remains the recovery path; never discard the
+            # successfully delivered album merely because its keyboard failed.
+            log.exception("Could not send fallback review controls in chat %s", chat_id)
+    return message_ids
 
 
 async def close_api_client(app):
@@ -337,6 +354,7 @@ def get_status(uid):
 
 
 def set_user(uid, status, review_ids=None, source=None):
+    """Unconditional administrative/import write; interactive decisions use transition_user."""
     previous = get_user(uid)
     keep = previous["keep_review"] if previous else 0
     src = source or (previous["source"] if previous else "application")
@@ -351,6 +369,23 @@ def set_user(uid, status, review_ids=None, source=None):
       keep_review=excluded.keep_review,source=excluded.source
     """, (uid, status, now(), ids, keep, src))
     db.commit()
+
+
+def transition_user(uid, expected_status, new_status, review_ids=None):
+    """Compare-and-set a workflow state; stale or duplicate actions cannot win."""
+    if review_ids is None:
+        cursor = db.execute(
+            "UPDATE users SET status=?,dob=NULL,updated_at=? WHERE user_id=? AND status=?",
+            (new_status, now(), uid, expected_status),
+        )
+    else:
+        cursor = db.execute(
+            "UPDATE users SET status=?,dob=NULL,review_message_ids=?,updated_at=? "
+            "WHERE user_id=? AND status=?",
+            (new_status, json.dumps(review_ids), now(), uid, expected_status),
+        )
+    db.commit()
+    return cursor.rowcount == 1
 
 
 def audit(actor_id, target_id, event, detail=None):
@@ -648,6 +683,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await upsert_ui_message(update.effective_chat.id, uid, "home",
             "<h2>REQUEST RECEIVED</h2><p>Your submission is being reviewed by the administrator.</p>",
             reply_markup=main_menu(uid))
+    elif status == "submitting":
+        await upsert_ui_message(update.effective_chat.id, uid, "home",
+            "<h2>SUBMISSION PROCESSING</h2><p>Your materials are being delivered for review.</p>",
+            reply_markup=main_menu(uid))
     elif status == "approved":
         invite = db.execute("SELECT delivery_status FROM invite_links WHERE user_id=?", (uid,)).fetchone()
         delivery = invite["delivery_status"] if invite else "pending"
@@ -831,15 +870,15 @@ async def admin_callback(q, context, action, parts):
     elif action in ("approve", "reject"):
         applicant = int(parts[2])
         row = get_user(applicant)
-        if not row or row["status"] != "pending":
+        status = "approved" if action == "approve" else "rejected"
+        if not row or not transition_user(applicant, "pending", status):
             await edit_query(q, "<h2>DECISION ALREADY RECORDED</h2><p>No further action is available.</p>", reply_markup=admin_back())
             return
-        status = "approved" if action == "approve" else "rejected"
+        # Claim the decision before external side effects; duplicate taps cannot
+        # overwrite the decision or trigger a second invitation.
         keep = bool(row["keep_review"])
         if not keep:
             await delete_review_messages(context, applicant)
-        remaining = json.loads(get_user(applicant)["review_message_ids"] or "[]")
-        set_user(applicant, status, remaining)
         audit(uid, applicant, status)
         if status == "approved":
             delivery = await send_invitation(context, applicant)
@@ -895,7 +934,7 @@ async def admin_callback(q, context, action, parts):
 
 
 async def withdraw_application(context, uid):
-    """Withdraw a pending application, clear its session, and queue any failed privacy deletions."""
+    """Withdraw only if the current workflow state still belongs to the applicant."""
     row = get_user(uid)
     if row and row["status"] in ("approved", "rejected", "revoked"):
         return "locked"
@@ -906,8 +945,13 @@ async def withdraw_application(context, uid):
             remaining = json.loads(remaining_row["review_message_ids"] or "[]") if remaining_row else []
         except (TypeError, json.JSONDecodeError):
             remaining = []
-        set_user(uid, "new", remaining)
+        if not transition_user(uid, "pending", "new", remaining):
+            return "locked"
         audit(uid, uid, "application_withdrawn")
+    elif row and row["status"] == "submitting":
+        if not transition_user(uid, "submitting", "new"):
+            return "locked"
+        audit(uid, uid, "submission_withdrawn")
     clear_session(uid)
     return "withdrawn"
 
@@ -928,6 +972,9 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "start":
         await begin_verification(q, uid)
     elif action == "resume":
+        if get_status(uid) not in ("new", "expired"):
+            await edit_query(q, "<h2>REQUEST ALREADY RECORDED</h2><p>This account cannot resume a new application.</p>", reply_markup=main_menu(uid))
+            return
         stage, _ = get_session(uid)
         if stage == "consent":
             await edit_query(q, consent_text(), reply_markup=consent_markup())
@@ -962,6 +1009,9 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "dobyears":
         page = int(parts[2])
         stage, payload = get_session(uid)
+        if page < 0 or page > 12:
+            await edit_query(q, "<h2>INVALID SELECTION</h2><p>Choose a year from the calendar.</p>", reply_markup=dob_year_markup())
+            return
         if stage not in ("dob_year", "dob", "dob_month", "dob_day"):
             await edit_query(q, "<h2>SESSION EXPIRED</h2><p>Start again from the main screen.</p>", reply_markup=main_menu(uid))
             return
@@ -1034,6 +1084,7 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         messages = {
             "new": "<i>No application has been submitted.</i>",
             "pending": "<h3>IN REVIEW</h3><p>Your request is awaiting an administrator decision.</p>",
+            "submitting": "<h3>SUBMISSION PROCESSING</h3><p>Your materials are being delivered for review.</p>",
             "approved": "<h3>APPROVED</h3><p>Check your private invitation message.</p>",
             "rejected": "<h3>NOT APPROVED</h3><p>Contact the administrator if you believe this is an error.</p>",
             "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
@@ -1152,6 +1203,9 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         return
     await delete_message_tracked(context, uid, update.message.message_id, "applicant_identity_upload")
     stage, payload = get_session(uid)
+    if get_status(uid) not in ("new", "expired"):
+        await send_ui_message(uid, "<h2>REQUEST ALREADY RECORDED</h2><p>Your account already has an application or decision on file.</p>", reply_markup=main_menu(uid))
+        return
     if stage not in ("license", "selfie"):
         await send_ui_message(update.effective_chat.id, "<p>Use the buttons below to begin verification.</p>", reply_markup=main_menu(uid))
         return
@@ -1184,6 +1238,14 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         clear_session(uid)
         await send_ui_message(uid, "<h2>SESSION INCOMPLETE</h2><p>Start again from the main screen.</p>", reply_markup=main_menu(uid))
         return
+    # Ensure first-time applicants have a row before the compare-and-set.
+    if not get_user(uid):
+        set_user(uid, "new")
+    # Reserve submission before the external album send. A repeated final upload
+    # cannot create a second review record while Telegram is processing.
+    if not transition_user(uid, get_status(uid), "submitting"):
+        await send_ui_message(uid, "<h2>REQUEST ALREADY RECORDED</h2><p>Your submission is already being processed.</p>", reply_markup=main_menu(uid))
+        return
     user = update.effective_user
     username = "@" + user.username if user.username else "(no username)"
     review_ids = []
@@ -1203,7 +1265,13 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         review_ids.extend(await send_review_album(
             ADMIN_ID, (license_file, file_ref), caption, caption_entities, keyboard
         ))
-        set_user(uid, "pending", review_ids)
+        if not transition_user(uid, "submitting", "pending", review_ids):
+            # A concurrent withdrawal or state change won. Remove the review
+            # material rather than resurrecting the application.
+            for mid in review_ids:
+                await delete_message_tracked(context, ADMIN_ID, mid, f"review:{uid}")
+            clear_session(uid)
+            return
         clear_session(uid)
         audit(uid, uid, "application_submitted")
         await edit_prompt(
@@ -1212,10 +1280,11 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
             "<p>Your materials are with the administrator for review.</p>"
             "<footer>You will receive a message when a decision is made.</footer>",
             main_menu(uid))
-    except TelegramError:
+    except Exception:
         log.exception("Could not submit review for applicant %s", uid)
         for mid in review_ids:
             await delete_message_tracked(context, ADMIN_ID, mid, f"failed_submission:{uid}")
+        transition_user(uid, "submitting", "new")
         await edit_prompt(
             context, uid, payload,
             "<h2>SUBMISSION NOT SENT</h2><p>Your application was not recorded. Please try again later.</p>",
@@ -1264,6 +1333,13 @@ async def startup_maintenance(app):
 async def expire_pending_applications(context, days=30):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     rows = db.execute("SELECT user_id FROM users WHERE status='pending' AND updated_at < ?", (cutoff,)).fetchall()
+    stale_submissions = db.execute(
+        "SELECT user_id FROM users WHERE status='submitting' AND updated_at < ?",
+        ((datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat(),),
+    ).fetchall()
+    for stale in stale_submissions:
+        if transition_user(stale["user_id"], "submitting", "new"):
+            audit(ADMIN_ID, stale["user_id"], "submission_reservation_expired")
     for row in rows:
         uid = row["user_id"]
         await delete_review_messages(context, uid)

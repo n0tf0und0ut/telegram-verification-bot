@@ -18,7 +18,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router)
+from bot import (audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, send_ui_message, save_session, send_invitation, set_user, upsert_ui_message, send_review_album, callback_router, transition_user, process_upload, withdraw_application)
 
 
 def open_secondary_connection():
@@ -156,6 +156,24 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["type"] for item in media], ["photo", "photo"])
         self.assertEqual(media[0]["caption"], "NEW APPLICATION")
         self.assertEqual(api.await_args_list[1].args[0], "editMessageReplyMarkup")
+
+    async def test_review_album_falls_back_when_inline_controls_cannot_attach(self):
+        api = AsyncMock(side_effect=[
+            [{"message_id": 8301}, {"message_id": 8302}],
+            TelegramError("cannot edit media-group keyboard"),
+        ])
+        fallback = AsyncMock(return_value={"message_id": 8303})
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Approve", callback_data="admin:approve:3")]])
+        with patch("bot.telegram_api", api), patch("bot.send_ui_message", fallback):
+            ids = await send_review_album(
+                10001,
+                ({"kind": "photo", "file_id": "license"}, {"kind": "photo", "file_id": "selfie"}),
+                "NEW APPLICATION", [], keyboard,
+            )
+        self.assertEqual(ids, [8301, 8302, 8303])
+        fallback.assert_awaited_once()
+        self.assertEqual(fallback.await_args.args[0], 10001)
+        self.assertEqual(fallback.await_args.args[2], keyboard)
 
     async def test_mixed_review_uploads_are_normalized_to_document_album(self):
         class Download:
@@ -534,6 +552,174 @@ class ButtonEndToEndTests(unittest.IsolatedAsyncioTestCase):
         pending_labels = [button.text for row in main_menu(799991239).inline_keyboard for button in row]
         self.assertIn("Withdraw request", pending_labels)
         db.execute("DELETE FROM users WHERE user_id=?", (799991239,))
+        db.commit()
+
+
+class ApplicantUploadFlowTests(unittest.IsolatedAsyncioTestCase):
+    def update(self, uid, message_id):
+        user = SimpleNamespace(id=uid, username="applicant", full_name="Test Applicant")
+        return SimpleNamespace(
+            effective_user=user,
+            effective_chat=SimpleNamespace(type="private", id=uid),
+            message=SimpleNamespace(message_id=message_id),
+        )
+
+    async def test_license_then_selfie_submits_exactly_one_pending_application(self):
+        uid = 799992300
+        save_session(uid, "license", {"dob": "01/01/2000", "prompt_message_id": 7001})
+        context = SimpleNamespace(bot=SimpleNamespace())
+        with patch("bot.delete_message_tracked", AsyncMock()), patch("bot.edit_prompt", AsyncMock()):
+            await process_upload(self.update(uid, 7002), context, {"kind": "photo", "file_id": "license-file"})
+        stage, payload = get_session(uid)
+        self.assertEqual(stage, "selfie")
+        self.assertEqual(payload["license_file"], {"kind": "photo", "file_id": "license-file"})
+
+        album = AsyncMock(return_value=[7101, 7102])
+        with patch("bot.delete_message_tracked", AsyncMock()), patch("bot.send_review_album", album), patch("bot.edit_prompt", AsyncMock()):
+            await process_upload(self.update(uid, 7003), context, {"kind": "photo", "file_id": "selfie-file"})
+        self.assertEqual(get_status(uid), "pending")
+        self.assertEqual(get_session(uid), (None, {}))
+        album.assert_awaited_once()
+        row = db.execute("SELECT review_message_ids FROM users WHERE user_id=?", (uid,)).fetchone()
+        self.assertEqual(json.loads(row["review_message_ids"]), [7101, 7102])
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_concurrent_withdrawal_wins_over_late_submission_completion(self):
+        uid = 799992302
+        save_session(uid, "selfie", {
+            "dob": "01/01/2000",
+            "license_file": {"kind": "photo", "file_id": "license-file"},
+        })
+        context = SimpleNamespace(bot=SimpleNamespace())
+
+        async def send_album_then_withdraw(*args, **kwargs):
+            self.assertEqual(get_status(uid), "submitting")
+            self.assertEqual(await withdraw_application(context, uid), "withdrawn")
+            return [7301, 7302]
+
+        album = AsyncMock(side_effect=send_album_then_withdraw)
+        deletion = AsyncMock(return_value=True)
+        with patch("bot.delete_message_tracked", deletion), patch("bot.send_review_album", album), patch("bot.edit_prompt", AsyncMock()):
+            await process_upload(self.update(uid, 7303), context, {"kind": "photo", "file_id": "selfie-file"})
+        self.assertEqual(get_status(uid), "new")
+        self.assertEqual(get_session(uid), (None, {}))
+        self.assertEqual(deletion.await_count, 3)
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_duplicate_final_upload_cannot_create_second_review_album(self):
+        uid = 799992301
+        set_user(uid, "pending", [7201, 7202])
+        save_session(uid, "selfie", {
+            "dob": "01/01/2000",
+            "license_file": {"kind": "photo", "file_id": "license-file"},
+        })
+        album = AsyncMock(return_value=[7203, 7204])
+        with patch("bot.delete_message_tracked", AsyncMock()), patch("bot.send_review_album", album), patch("bot.send_ui_message", AsyncMock()):
+            await process_upload(
+                self.update(uid, 7205),
+                SimpleNamespace(bot=SimpleNamespace()),
+                {"kind": "photo", "file_id": "duplicate-selfie"},
+            )
+        album.assert_not_awaited()
+        self.assertEqual(get_status(uid), "pending")
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+        db.commit()
+
+
+class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise every user/admin callback family through the real callback router."""
+
+    def query(self, data, uid, chat_id=None):
+        return SimpleNamespace(
+            data=data,
+            from_user=SimpleNamespace(id=uid),
+            message=SimpleNamespace(
+                message_id=99001,
+                chat=SimpleNamespace(id=chat_id if chat_id is not None else uid),
+            ),
+            answer=AsyncMock(),
+        )
+
+    async def test_user_callback_paths_execute_with_valid_state(self):
+        user_id = 799992001
+        cases = [
+            ("user:start", "new", None, {}),
+            ("user:resume", "new", "consent", {}),
+            ("user:consent", "new", "consent", {}),
+            ("user:dobyears:2", "new", "dob_year", {"year_page": 2}),
+            ("user:dobyear:1990:2", "new", "dob_year", {"year_page": 2}),
+            ("user:dobmonth:1", "new", "dob_month", {"dob_year": 1990, "year_page": 2}),
+            ("user:dobbackmonth", "new", "dob_day", {"dob_year": 1990, "dob_month": 1, "year_page": 2}),
+            ("user:dobday:1", "new", "dob_day", {"dob_year": 1990, "dob_month": 1, "year_page": 2}),
+            ("user:cancel", "new", "consent", {}),
+            ("user:status", "new", None, {}),
+        ]
+        for index, (data, status, stage, payload) in enumerate(cases):
+            uid = user_id + index
+            set_user(uid, status)
+            if stage:
+                save_session(uid, stage, payload)
+            query = self.query(data, uid)
+            with self.subTest(callback=data), patch("bot.edit_query", AsyncMock()):
+                await callback_router(SimpleNamespace(callback_query=query), SimpleNamespace(bot=SimpleNamespace()))
+            self.assertEqual(query.answer.await_count, 1)
+            db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_admin_callback_paths_execute_with_valid_state(self):
+        admin_id = 10001
+        target = 799992100
+        actions = [
+            "admin:home", "admin:pending:0", f"admin:applicant:{target}",
+            f"admin:approve:{target}", f"admin:reject:{target}", "admin:allow",
+            "admin:revoke", "admin:approved:0", f"admin:resend:{target}",
+            "admin:cleanup", "admin:audit", "admin:stats",
+        ]
+        from contextlib import ExitStack
+        for data in actions:
+            needs_pending = any(token in data for token in (":applicant:", ":approve:", ":reject:"))
+            set_user(target, "pending" if needs_pending else "approved")
+            query = self.query(data, admin_id, admin_id)
+            context = SimpleNamespace(bot=SimpleNamespace())
+            with self.subTest(callback=data), ExitStack() as stack:
+                stack.enter_context(patch("bot.edit_query", AsyncMock()))
+                stack.enter_context(patch("bot.edit_ui_message", AsyncMock()))
+                stack.enter_context(patch("bot.delete_review_messages", AsyncMock()))
+                stack.enter_context(patch("bot.send_invitation", AsyncMock(return_value="sent")))
+                stack.enter_context(patch("bot.send_ui_message", AsyncMock()))
+                stack.enter_context(patch("bot.retry_deletions", AsyncMock()))
+                await callback_router(SimpleNamespace(callback_query=query), context)
+            self.assertEqual(query.answer.await_count, 1)
+            db.execute("DELETE FROM sessions WHERE user_id=?", (admin_id,))
+            db.execute("DELETE FROM invite_links WHERE user_id=?", (target,))
+            db.execute("DELETE FROM users WHERE user_id=?", (target,))
+        db.commit()
+
+    async def test_non_admin_cannot_execute_admin_callbacks(self):
+        uid = 799992200
+        set_user(uid, "pending")
+        query = self.query("admin:approve:799992200", uid)
+        with patch("bot.edit_query", AsyncMock()) as edit:
+            await callback_router(SimpleNamespace(callback_query=query), SimpleNamespace(bot=SimpleNamespace()))
+        query.answer.assert_awaited_once_with("Not authorized.", show_alert=True)
+        edit.assert_not_awaited()
+        self.assertEqual(get_status(uid), "pending")
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
+    def test_compare_and_set_rejects_duplicate_or_stale_transitions(self):
+        uid = 799992201
+        set_user(uid, "pending", [99101])
+        self.assertTrue(transition_user(uid, "pending", "approved"))
+        self.assertFalse(transition_user(uid, "pending", "rejected"))
+        self.assertEqual(get_status(uid), "approved")
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
 
 if __name__ == "__main__":
