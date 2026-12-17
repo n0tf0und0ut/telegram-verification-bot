@@ -132,6 +132,7 @@ class OwnerAndUnbanRegressionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_permanent_ban_clears_in_progress_verification_session(self):
         target = 881006
+        self.profile(target, "Known member", "knownmember")
         set_user(target, "approved")
         save_session(target, "selfie", {
             "dob": "01/02/2000", "license_file": {"kind": "photo", "file_id": "private-license"},
