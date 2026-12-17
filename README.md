@@ -28,8 +28,7 @@ Images may be sent as photos or as image documents. Accepted document formats ar
 
 ## Privacy and retention
 
-- Review is manual. The bot does not authenticate license security features, verify the issuing authority, or perform facial liveness checks.
-- Telegram bot chats are not end-to-end encrypted. The administrator receives the entered DOB, license image, and selfie.
+- The administrator manually reviews the submitted date of birth, license image, and selfie. The bot does not authenticate license security features, verify the issuing authority, or perform facial liveness checks.
 - DOB and Telegram file identifiers are held in the in-progress database session only. Abandoned sessions expire after **24 hours**; submitted, cancelled, and withdrawn sessions are cleared immediately.
 - Pending applications expire after **30 days**. The bot attempts to delete administrator review messages when an application expires.
 - Review messages are deleted after an approve/reject decision by default. Applicant-submitted DOB and image messages are deleted where Telegram permits.

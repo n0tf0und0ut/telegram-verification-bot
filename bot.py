@@ -1006,8 +1006,7 @@ def consent_text():
         "<ul><li>Your date of birth</li>"
         "<li>The front of your driver's license</li>"
         "<li>A selfie showing your face</li></ul>"
-        "<p>Your materials go directly to the administrator for manual review. "
-        "Telegram bot chats are not end-to-end encrypted.</p>"
+        "<p>Your materials go directly to the administrator for manual review.</p>"
         "<footer>Continue only if you agree to submit these materials.</footer>"
     )
 
