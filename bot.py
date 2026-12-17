@@ -960,9 +960,70 @@ async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
     return sent["message_id"]
 
 
+async def cleanup_legacy_admin_dashboards(chat_id):
+    """Remove pre-singleton admin keyboards once, preserving pending review controls."""
+    marker = "admin_dashboard_cleanup_v1"
+    if get_setting(marker):
+        return
+
+    current_id = get_setting(f"ui_message:{ADMIN_ID}:home")
+    protected_ids = set()
+    pending = db.execute(
+        "SELECT review_message_ids FROM users WHERE status IN ('pending','submitting')"
+    ).fetchall()
+    for row in pending:
+        try:
+            protected_ids.update(int(mid) for mid in json.loads(row["review_message_ids"] or "[]"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+
+    messages = db.execute(
+        "SELECT message_id FROM chat_messages WHERE chat_id=? ORDER BY message_id",
+        (chat_id,),
+    ).fetchall()
+    for row in messages:
+        message_id = int(row["message_id"])
+        if str(message_id) == str(current_id) or message_id in protected_ids:
+            continue
+        try:
+            # Telegram returns "message is not modified" for messages without
+            # a keyboard. Such messages are ordinary chat content, not dashboards.
+            await disable_message_keyboard(chat_id, message_id)
+        except TelegramError as exc:
+            lowered = str(exc).lower()
+            if any(phrase in lowered for phrase in (
+                "message is not modified", "message to edit not found",
+                "message not found", "message can't be edited",
+            )):
+                continue
+            enqueue_deletion(chat_id, message_id, "legacy_admin_dashboard")
+            raise TelegramError(
+                "Could not safely retire a legacy admin interface; refusing to create another dashboard."
+            ) from None
+        try:
+            await telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
+        except TelegramError:
+            # The keyboard is already gone. Keep the durable retry so the old
+            # interface itself disappears as soon as Telegram permits deletion.
+            enqueue_deletion(chat_id, message_id, "legacy_admin_dashboard")
+        else:
+            db.execute(
+                "DELETE FROM chat_messages WHERE chat_id=? AND message_id=?",
+                (chat_id, message_id),
+            )
+            db.execute(
+                "DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                (chat_id, message_id),
+            )
+            db.commit()
+
+    set_setting(marker, now())
+
+
 async def upsert_admin_dashboard(chat_id, html, reply_markup=None):
     """Serialize all admin dashboard creation through one canonical message slot."""
     async with ADMIN_DASHBOARD_LOCK:
+        await cleanup_legacy_admin_dashboards(chat_id)
         return await upsert_ui_message(chat_id, ADMIN_ID, "home", html, reply_markup)
 
 
