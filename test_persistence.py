@@ -21,7 +21,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, get_user, track_chat_message, set_setting, main_menu, rich_content, rich_reply_markup, record_deletion_failure, retry_deletions, retry_community_removals, send_ui_message, deliver_user_status_notice, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, set_review_evidence, get_review_evidence, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message, handle_chat_member)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, get_user, track_chat_message, set_setting, main_menu, rich_content, rich_reply_markup, record_deletion_failure, retry_deletions, retry_community_removals, send_ui_message, deliver_user_status_notice, replace_user_dashboard, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, set_review_evidence, get_review_evidence, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message, handle_chat_member)
 
 
 def open_secondary_connection():
@@ -2510,6 +2510,40 @@ class ApplicantStatusNotificationTests(unittest.IsolatedAsyncioTestCase):
             set_user(uid, status)
             self.assertEqual(len(main_menu(uid).inline_keyboard), 0)
             db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_status_notification_deletes_old_dashboard_before_sending_replacement(self):
+        uid = 799997106
+        old_id, new_id = 1301, 1302
+        set_setting(f"ui_message:{uid}:home", str(old_id))
+        with patch("bot.disable_message_keyboard", new=AsyncMock(return_value=True)) as disable, \
+             patch("bot.delete_message_api_tracked", new=AsyncMock(return_value=True)) as delete, \
+             patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": new_id})) as send:
+            result = await replace_user_dashboard(uid, uid, "<h2>ACCOUNT BANNED</h2>")
+        self.assertEqual(result, new_id)
+        disable.assert_awaited_once_with(uid, old_id)
+        delete.assert_awaited_once_with(uid, old_id, f"ui:{uid}:home")
+        send.assert_awaited_once()
+        self.assertEqual(get_setting(f"ui_message:{uid}:home"), str(new_id))
+        db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{uid}:home",))
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_status_notification_reuses_dashboard_when_telegram_48_hour_limit_blocks_delete(self):
+        uid = 799997107
+        old_id = 1303
+        set_setting(f"ui_message:{uid}:home", str(old_id))
+        with patch("bot.disable_message_keyboard", new=AsyncMock(return_value=True)), \
+             patch("bot.delete_message_api_tracked", new=AsyncMock(side_effect=TelegramError("Message can't be deleted for more than 48 hours"))), \
+             patch("bot.edit_ui_message", new=AsyncMock(return_value=True)) as edit, \
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            result = await replace_user_dashboard(uid, uid, "<h2>ACCOUNT REINSTATED</h2>")
+        self.assertEqual(result, old_id)
+        edit.assert_awaited_once_with(uid, old_id, "<h2>ACCOUNT REINSTATED</h2>", None)
+        send.assert_not_awaited()
+        self.assertEqual(get_setting(f"ui_message:{uid}:home"), str(old_id))
+        db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{uid}:home",))
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
 
 
