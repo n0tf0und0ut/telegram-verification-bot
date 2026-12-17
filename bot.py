@@ -2266,19 +2266,19 @@ async def admin_callback(q, context, action, parts):
             await edit_query(q, "<h2>CLEANUP ITEM UNAVAILABLE</h2><p>No matching review deletion is awaiting acknowledgement.</p>", reply_markup=admin_menu())
             return
         applicant = int(task["reason"].split(":", 1)[1])
-        user_row = get_user(applicant)
-        if user_row:
-            try:
-                refs = json.loads(user_row["review_message_ids"] or "[]")
-            except (TypeError, json.JSONDecodeError):
-                refs = []
-            refs = [mid for mid in refs if int(mid) != int(task["message_id"])]
-            db.execute(
-                "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=?",
-                (json.dumps(refs), now(), applicant),
-            )
-        db.execute("DELETE FROM deletion_tasks WHERE id=?", (task_id,))
-        db.commit()
+        with db.transaction():
+            user_row = get_user(applicant)
+            if user_row:
+                try:
+                    refs = json.loads(user_row["review_message_ids"] or "[]")
+                except (TypeError, json.JSONDecodeError):
+                    refs = []
+                refs = [mid for mid in refs if int(mid) != int(task["message_id"])]
+                db.execute(
+                    "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=?",
+                    (json.dumps(refs), now(), applicant),
+                )
+            db.execute("DELETE FROM deletion_tasks WHERE id=?", (task_id,))
         audit(ADMIN_ID, applicant, "review_deletion_manually_acknowledged", str(task["message_id"]))
         await edit_query(q, "<h2>DELETION ACKNOWLEDGED</h2><p>The review message was marked handled. Only use this after manually deleting it from the administrator chat.</p>", reply_markup=admin_menu())
     elif action == "cleanup":
