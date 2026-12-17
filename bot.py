@@ -776,10 +776,10 @@ def main_menu(uid):
     status = get_status(uid)
     stage, _ = get_session(uid)
     buttons = []
-    if status in ("new", "expired"):
+    if status in ("new", "expired", "revoked"):
         buttons.append([InlineKeyboardButton(
-            "Continue verification" if stage else "Start verification",
-            callback_data="user:resume" if stage else "user:start")])
+            "Reapply for verification" if status == "revoked" else ("Continue verification" if stage else "Start verification"),
+            callback_data="user:start" if status == "revoked" else ("user:resume" if stage else "user:start"))])
     buttons.append([InlineKeyboardButton("Application status", callback_data="user:status")])
     if status == "pending":
         buttons.append([InlineKeyboardButton("Withdraw request", callback_data="user:delete")])
@@ -972,10 +972,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             message = "<h2>ACCESS APPROVED</h2><p>Your invitation is being prepared. Please check again shortly.</p>"
         await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
-    elif status in ("rejected", "revoked", "banned", "unbanning", "expired"):
+    elif status == "revoked":
+        message = "<h2>ACCESS REVOKED</h2><p>You may submit a fresh verification application. Select the button below once removal cleanup has completed.</p>"
+        await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
+    elif status in ("rejected", "banned", "unbanning", "expired"):
         message = {
             "rejected": "<h2>APPLICATION NOT APPROVED</h2><p>You may contact the administrator if you believe this is an error.</p>",
-            "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
             "banned": "<h2>ACCOUNT BANNED</h2><p>This account is permanently blocked from joining.</p>",
             "unbanning": "<h2>UNBAN PROCESSING</h2><p>Your Telegram ban is being removed. Try again shortly.</p>",
             "expired": "<h2>APPLICATION EXPIRED</h2><p>You can submit a new application.</p>"
@@ -1233,11 +1235,62 @@ async def _send_invitation_locked(context, uid, force=False):
 
 
 async def begin_verification(q, uid):
-    if get_status(uid) in ("pending", "submitting", "approved", "rejected", "revoked", "banned", "unbanning"):
+    # Reapplication, revocation, invitation delivery, and removal retries share
+    # one lock. Keep the cleanup check, compare-and-set, and session creation in
+    # the same critical section so a removal cannot slip between them.
+    outcome = "started"
+    async with account_action_lock():
+        status = get_status(uid)
+        if status == "revoked":
+            cleanup_pending = db.execute(
+                "SELECT 1 FROM community_removal_tasks WHERE user_id=? UNION ALL "
+                "SELECT 1 FROM invite_links WHERE user_id=? LIMIT 1", (uid, uid)
+            ).fetchone()
+            if cleanup_pending:
+                outcome = "cleanup_pending"
+            else:
+                # Atomically release the revoked state and discard any session
+                # left by older bot versions. A reapplication is always fresh,
+                # including for accounts revoked before this cleanup existed.
+                with db.transaction():
+                    cursor = db.execute(
+                        "UPDATE users SET status='new',dob=NULL,updated_at=? "
+                        "WHERE user_id=? AND status='revoked'",
+                        (now(), uid),
+                    )
+                    if cursor.rowcount == 1:
+                        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                if cursor.rowcount != 1:
+                    outcome = "status_changed"
+                else:
+                    audit(uid, uid, "revocation_reapplication_started")
+                    status = "new"
+
+        if outcome == "started":
+            if status in ("pending", "submitting", "approved", "rejected", "banned", "unbanning"):
+                outcome = "decision_recorded"
+            else:
+                stage, payload = get_session(uid)
+                if status == "new" and stage:
+                    # Telegram can redeliver callbacks and users can tap twice.
+                    # Preserve the existing flow rather than replacing its state.
+                    outcome = "already_started"
+                else:
+                    clear_session(uid)
+                    save_session(uid, "consent", {"prompt_message_id": q.message.message_id})
+
+    if outcome == "cleanup_pending":
+        await edit_query(q, "<h2>REAPPLICATION NOT READY</h2><p>Your previous access removal or invitation cleanup is still pending. Try again after cleanup completes. If this continues, contact the administrator.</p>", reply_markup=main_menu(uid))
+        return
+    if outcome == "status_changed":
+        await edit_query(q, "<h2>ACCOUNT STATUS CHANGED</h2><p>Refresh the bot and try again.</p>", reply_markup=main_menu(uid))
+        return
+    if outcome == "decision_recorded":
         await edit_query(q, "<h2>DECISION ALREADY RECORDED</h2><p>This account cannot start another application.</p>", reply_markup=main_menu(uid))
         return
-    clear_session(uid)
-    save_session(uid, "consent", {"prompt_message_id": q.message.message_id})
+    if outcome == "already_started":
+        await edit_query(q, "<h2>VERIFICATION ALREADY STARTED</h2><p>Continue using the existing verification prompt. Your progress has been preserved.</p>", reply_markup=main_menu(uid))
+        return
     await edit_query(q, consent_text(), consent_markup())
 
 
@@ -1774,7 +1827,7 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "submitting": "<h3>SUBMISSION PROCESSING</h3><p>Your materials are being delivered for review.</p>",
             "approved": "<h3>APPROVED</h3><p>Check your private invitation message.</p>",
             "rejected": "<h3>NOT APPROVED</h3><p>Contact the administrator if you believe this is an error.</p>",
-            "revoked": "<h2>ACCESS REVOKED</h2><p>This account is no longer authorized.</p>",
+            "revoked": "<h2>ACCESS REVOKED</h2><p>You may reapply after removal cleanup completes.</p>",
             "expired": "<h3>EXPIRED</h3><p>You can submit a new request.</p>",
         }
         await edit_query(q, "<h2>REQUEST STATUS</h2><hr/>" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
@@ -1844,6 +1897,9 @@ async def _revoke_account_locked(context, target_id, actor_id):
             "ON CONFLICT(user_id) DO UPDATE SET status='revoked',dob=NULL,updated_at=excluded.updated_at,source='revoked'",
             (target_id, now()),
         )
+        # Revocation invalidates the applicant's in-progress verification data.
+        # Reapplication also clears legacy sessions atomically at its state change.
+        db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
         db.execute(
             "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
             "VALUES(?,0,?,?,'remove') ON CONFLICT(user_id) DO UPDATE SET attempts=0,last_error=NULL,next_attempt_at=excluded.next_attempt_at,action='remove'",

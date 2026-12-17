@@ -47,7 +47,7 @@ Open the bot's private chat and send `/start` once to open the control panel. Al
 - **Approved accounts**: view recently approved accounts and resend invitations.
 - **Member status**: select a person by name and view their persisted authorization state and available moderation actions.
 - **Revoke access**: select a person by name, review a confirmation screen showing their name and current status, then explicitly confirm or cancel.
-- **Ban member / Unban member**: select a person by name to permanently ban an account or remove its Telegram ban. The owner account is excluded from selection and rejected by the moderation functions themselves. Permanent bans require a separate target-specific confirmation. The unban directory contains only currently banned accounts; if none exist, there is no selectable list. After Telegram confirms an unban, the account is reset to `new`, its old verification session is cleared, and the person can begin verification from the inline **Start verification** button.
+- **Ban member / Unban member**: select a person by name to permanently ban an account or remove its Telegram ban. The owner account is excluded from selection and rejected by the moderation functions themselves. Permanent bans require a separate target-specific confirmation. The unban directory contains only currently banned accounts; if none exist, there is no selectable list. After Telegram confirms an unban, the account is reset to `new`, its old verification session is cleared, and the person can begin verification from the inline **Start verification** button. A user whose access was revoked (not permanently banned) can also submit a fresh application using **Reapply for verification**, but only after the prior community-removal task and outstanding invitation record have both been cleared. This cleanup gate prevents a delayed removal retry from affecting a newly approved account.
 - The member directory includes people whose identity the bot has learned through private bot interactions, applications, or join requests. Telegram's Bot API does not provide a method to enumerate every member of a group; people who have never interacted with the bot cannot be discovered automatically. Numeric Telegram IDs remain internal database/callback keys and are not entered or shown in the administrator workflow.
 - **Retry privacy cleanup**: retry outstanding Telegram message deletions and queued community removals/bans; show both remaining queue counts.
 - **Activity log / Statistics**: review a compact, newest-first activity feed with readable event names and pagination, plus account counts.
@@ -66,7 +66,7 @@ The workflow uses explicit persisted states:
 | `pending` | Review materials were delivered; awaiting a decision | Check status or withdraw |
 | `approved` | Administrator approved this Telegram account | Check status; invitation is delivered separately |
 | `rejected` | Administrator rejected the application or the age gate was not met | Check status |
-| `revoked` | Administrator removed authorization | Check status |
+| `revoked` | Administrator removed authorization | Reapply after removal and invitation cleanup completes |
 | `banned` | Administrator permanently banned the Telegram account | Cannot reapply until explicitly unbanned |
 | `unbanning` | Telegram unban is being processed or retried | Verification remains unavailable until Telegram confirms the unban |
 
@@ -80,7 +80,7 @@ Telegram delivery is treated as an external side effect, not as proof that a dat
 
 ## Admission security
 
-The community must remain private. The bot creates join-request invitations, never unrestricted direct-entry links. Every join request is checked against the requesting Telegram account's database status. Only accounts whose status is exactly `approved` are admitted. Unknown, new, pending, rejected, expired, revoked, and banned accounts are declined. A banned account cannot restart verification or downgrade its ban through stale applicant controls. Forwarding an invitation does not transfer approval to another Telegram account.
+The community must remain private. The bot creates join-request invitations, never unrestricted direct-entry links. Every join request is checked against the requesting Telegram account's database status. Only accounts whose status is exactly `approved` are admitted. Unknown, new, pending, rejected, expired, revoked, and banned accounts are declined. A revoked account may submit a fresh application only after its old removal and invitation cleanup have completed; a banned account cannot restart verification or downgrade its ban through stale applicant controls. Forwarding an invitation does not transfer approval to another Telegram account.
 
 ## Telegram permissions
 
