@@ -274,7 +274,16 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
             result = await upsert_ui_message(700091, 700091, "home", "<h2>Replacement</h2>")
         self.assertEqual(result, 5432)
         self.assertEqual(get_setting("ui_message:700091:home"), "5432")
-        api.assert_awaited_once_with("deleteMessage", {"chat_id": 700091, "message_id": 4322})
+        self.assertEqual(api.await_count, 2)
+        self.assertEqual(api.await_args_list[0].args[0], "editMessageReplyMarkup")
+        self.assertEqual(
+            api.await_args_list[0].args[1],
+            {"chat_id": 700091, "message_id": 4322, "reply_markup": {"inline_keyboard": []}},
+        )
+        self.assertEqual(
+            api.await_args_list[1].args,
+            ("deleteMessage", {"chat_id": 700091, "message_id": 4322}),
+        )
         send.assert_awaited_once()
         db.execute("DELETE FROM settings WHERE key=?", ("ui_message:700091:home",))
         db.commit()
