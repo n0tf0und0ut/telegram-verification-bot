@@ -1,3 +1,4 @@
+import asyncio
 import os
 import unittest
 from types import SimpleNamespace
@@ -7,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 from bot import (
     ADMIN_ID, db, record_profile, track_chat_message, set_setting,
     get_setting, save_session, get_session, set_user, get_status, member_label,
-    show_member_selector, reset_private_chat, start, main_menu, begin_verification,
+    show_member_selector, reset_private_chat, start, main_menu, begin_verification, account_action_lock,
 )
 
 
@@ -16,6 +17,8 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM user_profiles WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM users WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM sessions WHERE user_id BETWEEN 880000 AND 880099")
+        db.execute("DELETE FROM community_removal_tasks WHERE user_id BETWEEN 880000 AND 880099")
+        db.execute("DELETE FROM invite_links WHERE user_id BETWEEN 880000 AND 880099")
         db.commit()
 
     async def test_member_selector_displays_names_not_numeric_ids(self):
@@ -64,6 +67,58 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_status(uid), "new")
         self.assertEqual(get_session(uid)[0], "consent")
         self.assertIn("Before you begin", edit.await_args.args[1])
+
+    async def test_revoked_reapplication_waits_for_account_action_lock(self):
+        uid = 880006
+        set_user(uid, "revoked")
+        query = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=uid), message_id=911), answer=AsyncMock())
+        with patch("bot.edit_query", new=AsyncMock()) as edit:
+            async with account_action_lock():
+                db.execute("INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) VALUES(?,0,'now','now','remove')", (uid,))
+                db.commit()
+                task = asyncio.create_task(begin_verification(query, uid))
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                self.assertEqual(get_status(uid), "revoked")
+            await task
+        self.assertEqual(get_status(uid), "revoked")
+        self.assertIn("REAPPLICATION NOT READY", edit.await_args.args[1])
+
+    async def test_revoked_reapplication_is_blocked_by_orphaned_invite(self):
+        uid = 880007
+        set_user(uid, "revoked")
+        db.execute("INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at) VALUES(?,?,?,?)", (uid, "https://t.me/+old-invite", "2099-01-01T00:00:00+00:00", "now"))
+        db.commit()
+        query = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=uid), message_id=912), answer=AsyncMock())
+        with patch("bot.edit_query", new=AsyncMock()) as edit:
+            await begin_verification(query, uid)
+        self.assertEqual(get_status(uid), "revoked")
+        self.assertIsNone(get_session(uid)[0])
+        self.assertIn("REAPPLICATION NOT READY", edit.await_args.args[1])
+
+    async def test_duplicate_reapply_preserves_existing_session(self):
+        uid = 880008
+        set_user(uid, "revoked")
+        query = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=uid), message_id=913), answer=AsyncMock())
+        with patch("bot.edit_query", new=AsyncMock()) as edit:
+            await begin_verification(query, uid)
+            self.assertEqual(get_status(uid), "new")
+            self.assertEqual(get_session(uid), ("consent", {"prompt_message_id": 913}))
+            query.message.message_id = 914
+            await begin_verification(query, uid)
+        self.assertEqual(get_session(uid), ("consent", {"prompt_message_id": 913}))
+        self.assertIn("VERIFICATION ALREADY STARTED", edit.await_args.args[1])
+
+    async def test_banned_and_unbanning_accounts_cannot_reapply(self):
+        for uid, status in ((880009, "banned"), (880010, "unbanning")):
+            with self.subTest(status=status):
+                set_user(uid, status)
+                query = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=uid), message_id=915), answer=AsyncMock())
+                with patch("bot.edit_query", new=AsyncMock()) as edit:
+                    await begin_verification(query, uid)
+                self.assertEqual(get_status(uid), status)
+                self.assertIsNone(get_session(uid)[0])
+                self.assertIn("DECISION ALREADY RECORDED", edit.await_args.args[1])
 
     async def test_start_reset_deletes_command_and_every_tracked_private_message(self):
         uid = 880002
