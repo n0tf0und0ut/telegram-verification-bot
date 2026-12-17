@@ -1937,6 +1937,43 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DirectMembershipRemovalRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_member_seen_during_unban_is_removed_then_reset_to_new(self):
+        uid = 700012
+        set_user(uid, "unbanning")
+        db.execute(
+            "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
+            "VALUES(?,0,?,?,'unban')",
+            (uid, now(), now()),
+        )
+        db.commit()
+        user = SimpleNamespace(
+            id=uid, is_bot=False, first_name="Unban", last_name="Race",
+            username="unban_race_test",
+        )
+        update = SimpleNamespace(chat_member=SimpleNamespace(
+            chat=SimpleNamespace(id=CHANNEL_ID),
+            new_chat_member=SimpleNamespace(user=user, status="member", is_member=True),
+        ))
+        fake_bot = SimpleNamespace(
+            ban_chat_member=AsyncMock(return_value=True),
+            unban_chat_member=AsyncMock(return_value=True),
+            revoke_chat_invite_link=AsyncMock(return_value=True),
+        )
+
+        await handle_chat_member(update, SimpleNamespace(bot=fake_bot))
+
+        self.assertEqual(get_status(uid), "new")
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (uid,)
+        ).fetchone())
+        fake_bot.ban_chat_member.assert_awaited_once_with(CHANNEL_ID, uid)
+        fake_bot.unban_chat_member.assert_awaited_once_with(
+            CHANNEL_ID, uid, only_if_banned=True,
+        )
+        db.execute("DELETE FROM user_profiles WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
     async def test_transient_direct_join_removal_is_persisted_and_retried(self):
         uid = 700011
         set_user(uid, "pending")
