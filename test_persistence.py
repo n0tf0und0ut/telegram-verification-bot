@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 
 # Isolate the bot's module-level SQLite connection from any real deployment data.
 _TEST_DIR = tempfile.TemporaryDirectory()
@@ -21,7 +21,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, set_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, set_setting, main_menu, rich_content, rich_reply_markup, record_deletion_failure, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, set_review_evidence, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message, handle_chat_member)
 
 
 def open_secondary_connection():
@@ -504,6 +504,8 @@ class PostgresMigrationTests(unittest.TestCase):
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE sessions (user_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE user_profiles (user_id INTEGER PRIMARY KEY, first_name TEXT NOT NULL, last_name TEXT NOT NULL, username TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE chat_messages (chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(chat_id,message_id));
                 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE deletion_tasks (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
@@ -526,6 +528,14 @@ class PostgresMigrationTests(unittest.TestCase):
             source.execute(
                 "INSERT INTO users VALUES(?,?,?,?,?,?,?)",
                 (user_id, "approved", "1990-01-01", "2026-12-01T00:00:00+00:00", "[]", 0, "application"),
+            )
+            source.execute(
+                "INSERT INTO user_profiles VALUES(?,?,?,?,?)",
+                (user_id, "Migration", "Profile", "migration_user", "2026-12-01T00:00:00+00:00"),
+            )
+            source.execute(
+                "INSERT INTO chat_messages VALUES(?,?,?)",
+                (user_id, 654321, "2026-12-01T00:00:00+00:00"),
             )
             source.execute(
                 "INSERT INTO review_evidence VALUES(?,?,?,?)",
@@ -561,14 +571,19 @@ class PostgresMigrationTests(unittest.TestCase):
             source.commit()
             source.close()
 
-            # Simulate an existing PostgreSQL database created before the action column existed.
+            # Simulate an existing PostgreSQL database created before the action column existed,
+            # and prove the migration itself creates the two required supporting tables.
             with psycopg.connect(os.environ["DATABASE_URL"]) as legacy_target:
                 legacy_target.execute("ALTER TABLE community_removal_tasks DROP COLUMN IF EXISTS action")
+                legacy_target.execute("DROP TABLE IF EXISTS chat_messages")
+                legacy_target.execute("DROP TABLE IF EXISTS user_profiles")
             migrate(handle.name, os.environ["DATABASE_URL"])
             target = psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
             try:
                 user = target.execute("SELECT status,dob FROM users WHERE user_id=%s", (user_id,)).fetchone()
                 session = target.execute("SELECT stage,payload FROM sessions WHERE user_id=%s", (user_id,)).fetchone()
+                profile = target.execute("SELECT first_name,last_name,username FROM user_profiles WHERE user_id=%s", (user_id,)).fetchone()
+                tracked_message = target.execute("SELECT message_id FROM chat_messages WHERE chat_id=%s", (user_id,)).fetchone()
                 evidence = target.execute("SELECT dob,assets FROM review_evidence WHERE user_id=%s", (user_id,)).fetchone()
                 setting = target.execute("SELECT value FROM settings WHERE key=%s", ("verification_channel_id",)).fetchone()
                 task = target.execute("SELECT reason FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456)).fetchone()
@@ -577,6 +592,8 @@ class PostgresMigrationTests(unittest.TestCase):
                 removal = target.execute("SELECT attempts,last_error,action FROM community_removal_tasks WHERE user_id=%s", (user_id,)).fetchone()
                 self.assertEqual((user["status"], user["dob"]), ("approved", None))
                 self.assertEqual(session["stage"], "selfie")
+                self.assertEqual((profile["first_name"], profile["last_name"], profile["username"]), ("Migration", "Profile", "migration_user"))
+                self.assertEqual(tracked_message["message_id"], 654321)
                 self.assertEqual(evidence["dob"], "01/02/2000")
                 self.assertIn("archive-license", evidence["assets"])
                 self.assertIsNone(setting)
@@ -596,6 +613,8 @@ class PostgresMigrationTests(unittest.TestCase):
                 target.execute("DELETE FROM review_evidence WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM users WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM sessions WHERE user_id=%s", (user_id,))
+                target.execute("DELETE FROM user_profiles WHERE user_id=%s", (user_id,))
+                target.execute("DELETE FROM chat_messages WHERE chat_id=%s", (user_id,))
                 target.execute("DELETE FROM settings WHERE key=%s", ("verification_channel_id",))
                 target.execute("DELETE FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456))
                 target.execute("DELETE FROM audit_events WHERE id=%s", (799991234,))
@@ -607,6 +626,103 @@ class PostgresMigrationTests(unittest.TestCase):
 
 
 class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stale_submission_with_archived_evidence_becomes_reviewable_pending_case(self):
+        user_id = 700008
+        set_user(user_id, "submitting", [])
+        db.execute(
+            "INSERT INTO review_evidence(user_id,dob,assets,created_at) VALUES(?,?,?,?)",
+            (user_id, "01/01/2000", '[{"kind":"photo","file_id":"stale-license"},{"kind":"photo","file_id":"stale-selfie"}]', now()),
+        )
+        db.execute(
+            "UPDATE users SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?",
+            (user_id,),
+        )
+        db.commit()
+        context = SimpleNamespace(bot=SimpleNamespace())
+
+        with patch("bot.send_ui_message", AsyncMock()) as alert:
+            await expire_pending_applications(context)
+        alert.assert_awaited_once()
+        self.assertIn(str(user_id), alert.await_args.args[1])
+
+        self.assertEqual(get_status(user_id), "pending")
+        evidence = db.execute(
+            "SELECT dob,assets FROM review_evidence WHERE user_id=?", (user_id,)
+        ).fetchone()
+        self.assertIsNotNone(evidence)
+        self.assertEqual(evidence["dob"], "01/01/2000")
+        self.assertEqual(db.execute(
+            "SELECT COUNT(*) n FROM deletion_tasks WHERE reason=?", (f"review:{user_id}",)
+        ).fetchone()["n"], 0)
+        db.execute("DELETE FROM review_evidence WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+        db.commit()
+
+    async def test_stale_submission_with_saved_album_ids_preserves_delivered_review(self):
+        user_id = 700009
+        album_ids = [81001, 81002]
+        set_user(user_id, "submitting", album_ids)
+        db.execute(
+            "INSERT INTO review_evidence(user_id,dob,assets,created_at) VALUES(?,?,?,?)",
+            (user_id, "01/02/2000", '[{"kind":"photo","file_id":"saved-license"},{"kind":"photo","file_id":"saved-selfie"}]', now()),
+        )
+        db.execute(
+            "UPDATE users SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?",
+            (user_id,),
+        )
+        db.commit()
+
+        with patch("bot.send_ui_message", AsyncMock()) as alert:
+            await expire_pending_applications(SimpleNamespace(bot=SimpleNamespace()))
+
+        self.assertEqual(get_status(user_id), "pending")
+        row = db.execute(
+            "SELECT review_message_ids FROM users WHERE user_id=?", (user_id,)
+        ).fetchone()
+        self.assertEqual(json.loads(row["review_message_ids"]), album_ids)
+        self.assertIsNotNone(db.execute(
+            "SELECT user_id FROM review_evidence WHERE user_id=?", (user_id,)
+        ).fetchone())
+        self.assertEqual(db.execute(
+            "SELECT COUNT(*) n FROM deletion_tasks WHERE reason=?", (f"review:{user_id}",)
+        ).fetchone()["n"], 0)
+        alert.assert_awaited_once()
+        self.assertIn("original review album", alert.await_args.args[1])
+        self.assertIn("do not restore a duplicate", alert.await_args.args[1])
+
+        db.execute("DELETE FROM review_evidence WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+        db.commit()
+
+    async def test_stale_submission_with_saved_album_ids_reports_missing_evidence(self):
+        user_id = 700010
+        album_ids = [81011, 81012]
+        set_user(user_id, "submitting", album_ids)
+        db.execute(
+            "UPDATE users SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?",
+            (user_id,),
+        )
+        db.commit()
+
+        with patch("bot.send_ui_message", AsyncMock()) as alert:
+            await expire_pending_applications(SimpleNamespace(bot=SimpleNamespace()))
+
+        self.assertEqual(get_status(user_id), "pending")
+        row = db.execute(
+            "SELECT review_message_ids FROM users WHERE user_id=?", (user_id,)
+        ).fetchone()
+        self.assertEqual(json.loads(row["review_message_ids"]), album_ids)
+        self.assertIn("database evidence record is missing", alert.await_args.args[1])
+        self.assertEqual(db.execute(
+            "SELECT COUNT(*) n FROM deletion_tasks WHERE reason=?", (f"review:{user_id}",)
+        ).fetchone()["n"], 0)
+
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+        db.commit()
+
     async def test_failed_message_deletion_is_retried_and_cleared(self):
         chat_id, message_id = 10002, 987655
 
@@ -1121,6 +1237,49 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
 
 class DeletionRetryPolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_old_applicant_upload_failure_notifies_applicant_to_delete_manually(self):
+        chat_id, message_id = 10002, 99201
+        enqueue_deletion(chat_id, message_id, "applicant_identity_upload")
+        fake_bot = SimpleNamespace(
+            delete_message=AsyncMock(side_effect=BadRequest(
+                "Bad Request: message can't be deleted after 48 hours"
+            ))
+        )
+        with patch("bot.send_ui_message", AsyncMock()) as notify:
+            await retry_deletions(SimpleNamespace(bot=fake_bot))
+        notify.assert_awaited_once()
+        self.assertEqual(notify.await_args.args[0], chat_id)
+        self.assertIn("delete that upload manually", notify.await_args.args[1])
+        task = db.execute(
+            "SELECT attempts FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone()
+        self.assertEqual(task["attempts"], MAX_DELETION_ATTEMPTS)
+        db.execute(
+            "DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        )
+        db.commit()
+
+    async def test_telegram_48_hour_refusal_is_marked_permanent(self):
+        chat_id, message_id = 10001, 99200
+        enqueue_deletion(chat_id, message_id, "review:700010")
+        row = db.execute(
+            "SELECT id,attempts FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone()
+        record_deletion_failure(
+            row,
+            TelegramError("Bad Request: message can't be deleted after 48 hours"),
+        )
+        updated = db.execute(
+            "SELECT attempts,last_error FROM deletion_tasks WHERE id=?", (row["id"],)
+        ).fetchone()
+        self.assertEqual(updated["attempts"], MAX_DELETION_ATTEMPTS)
+        self.assertIn("48 hours", updated["last_error"])
+        db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+        db.commit()
+
     async def test_retry_uses_backoff_and_stops_after_bounded_attempts(self):
         chat_id, message_id = 10001, 99201
         enqueue_deletion(chat_id, message_id, "retry-policy-test")
@@ -1154,6 +1313,43 @@ class DeletionRetryPolicyTests(unittest.IsolatedAsyncioTestCase):
         await retry_deletions(SimpleNamespace(bot=fake))
         self.assertEqual(fake.calls, 1)
         db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+        db.commit()
+
+    async def test_manual_review_deletion_ack_clears_reapplication_blocker(self):
+        applicant, message_id = 700009, 99203
+        set_user(applicant, "revoked", [message_id])
+        enqueue_deletion(ADMIN_ID, message_id, f"review:{applicant}")
+        task = db.execute(
+            "SELECT id FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, message_id),
+        ).fetchone()
+        db.execute(
+            "UPDATE deletion_tasks SET attempts=? WHERE id=?",
+            (MAX_DELETION_ATTEMPTS, task["id"]),
+        )
+        db.commit()
+        query = SimpleNamespace(
+            data=f"admin:cleanup_ack:{task['id']}",
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(
+                message_id=99204,
+                chat=SimpleNamespace(id=ADMIN_ID),
+            ),
+            answer=AsyncMock(),
+        )
+        with patch("bot.edit_query", AsyncMock()):
+            await callback_router(
+                SimpleNamespace(callback_query=query),
+                SimpleNamespace(bot=SimpleNamespace()),
+            )
+        row = db.execute(
+            "SELECT review_message_ids FROM users WHERE user_id=?", (applicant,)
+        ).fetchone()
+        self.assertEqual(json.loads(row["review_message_ids"]), [])
+        self.assertIsNone(db.execute(
+            "SELECT id FROM deletion_tasks WHERE id=?", (task["id"],)
+        ).fetchone())
+        db.execute("DELETE FROM users WHERE user_id=?", (applicant,))
         db.commit()
 
     async def test_admin_cleanup_explicitly_requeues_exhausted_tasks(self):
@@ -1826,6 +2022,203 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.banned,[(CHANNEL_ID,target)]); self.assertEqual(fake.unbanned,[])
         db.execute("DELETE FROM users WHERE user_id=?",(target,)); db.commit()
 
+
+
+class ReviewEvidenceRetentionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_decision_clears_evidence_even_if_legacy_keep_flag_is_set(self):
+        uid = 700013
+        set_user(uid, "pending", [99301])
+        db.execute("UPDATE users SET keep_review=1 WHERE user_id=?", (uid,))
+        db.commit()
+        set_review_evidence(uid, "01/01/2000", (
+            {"kind": "photo", "file_id": "retention-license"},
+            {"kind": "photo", "file_id": "retention-selfie"},
+        ))
+        query = SimpleNamespace(
+            data=f"admin:reject:{uid}",
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(
+                message_id=99302,
+                chat=SimpleNamespace(id=ADMIN_ID),
+            ),
+            answer=AsyncMock(),
+        )
+        with patch("bot.delete_review_messages", AsyncMock()) as delete_review, \
+             patch("bot.send_ui_message", AsyncMock()):
+            await callback_router(
+                SimpleNamespace(callback_query=query),
+                SimpleNamespace(bot=SimpleNamespace()),
+            )
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM review_evidence WHERE user_id=?", (uid,)
+        ).fetchone())
+        delete_review.assert_awaited_once()
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
+
+class DirectMembershipRemovalRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_member_seen_during_unban_is_removed_then_reset_to_new(self):
+        uid = 700012
+        set_user(uid, "unbanning")
+        db.execute(
+            "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
+            "VALUES(?,0,?,?,'unban')",
+            (uid, now(), now()),
+        )
+        db.commit()
+        user = SimpleNamespace(
+            id=uid, is_bot=False, first_name="Unban", last_name="Race",
+            username="unban_race_test",
+        )
+        update = SimpleNamespace(chat_member=SimpleNamespace(
+            chat=SimpleNamespace(id=CHANNEL_ID),
+            new_chat_member=SimpleNamespace(user=user, status="member", is_member=True),
+        ))
+        fake_bot = SimpleNamespace(
+            ban_chat_member=AsyncMock(return_value=True),
+            unban_chat_member=AsyncMock(return_value=True),
+            revoke_chat_invite_link=AsyncMock(return_value=True),
+        )
+
+        await handle_chat_member(update, SimpleNamespace(bot=fake_bot))
+
+        self.assertEqual(get_status(uid), "new")
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (uid,)
+        ).fetchone())
+        fake_bot.ban_chat_member.assert_awaited_once_with(CHANNEL_ID, uid)
+        fake_bot.unban_chat_member.assert_awaited_once_with(
+            CHANNEL_ID, uid, only_if_banned=True,
+        )
+        db.execute("DELETE FROM user_profiles WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_transient_direct_join_removal_is_persisted_and_retried(self):
+        uid = 700011
+        set_user(uid, "pending")
+        user = SimpleNamespace(
+            id=uid, is_bot=False, first_name="Direct", last_name="Join",
+            username="direct_join_test",
+        )
+        change = SimpleNamespace(
+            chat=SimpleNamespace(id=CHANNEL_ID),
+            new_chat_member=SimpleNamespace(user=user, status="member", is_member=True),
+        )
+        update = SimpleNamespace(chat_member=change)
+        fake_bot = SimpleNamespace(
+            ban_chat_member=AsyncMock(side_effect=[
+                TelegramError("temporary Telegram failure"), True,
+            ]),
+            unban_chat_member=AsyncMock(return_value=True),
+            revoke_chat_invite_link=AsyncMock(return_value=True),
+        )
+        context = SimpleNamespace(bot=fake_bot)
+
+        with patch("bot.send_ui_message", AsyncMock()):
+            await handle_chat_member(update, context)
+
+        queued = db.execute(
+            "SELECT action,attempts FROM community_removal_tasks WHERE user_id=?",
+            (uid,),
+        ).fetchone()
+        self.assertEqual((queued["action"], queued["attempts"]), ("direct_remove", 1))
+
+        db.execute(
+            "UPDATE community_removal_tasks SET next_attempt_at='' WHERE user_id=?",
+            (uid,),
+        )
+        db.commit()
+        await retry_community_removals(context, only_user_id=uid)
+
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (uid,)
+        ).fetchone())
+        self.assertEqual(fake_bot.ban_chat_member.await_count, 2)
+        fake_bot.unban_chat_member.assert_awaited_once_with(
+            CHANNEL_ID, uid, only_if_banned=True,
+        )
+        db.execute("DELETE FROM user_profiles WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
+
+class CommunityRemovalFailureAlertTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_revocation_and_permanent_ban_both_alert_admin(self):
+        for uid, status, action in (
+            (700021, "revoked", "remove"),
+            (700022, "banned", "ban"),
+        ):
+            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+            set_user(uid, status)
+            db.execute(
+                "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
+                "VALUES(?,0,?,? ,?)",
+                (uid, now(), now(), action),
+            )
+            db.commit()
+
+            class FailingBot:
+                async def ban_chat_member(self, chat_id, target):
+                    raise TelegramError("temporary removal failure")
+
+            with patch("bot.send_ui_message", AsyncMock()) as alert:
+                await retry_community_removals(
+                    SimpleNamespace(bot=FailingBot()), only_user_id=uid
+                )
+
+            alert.assert_awaited_once()
+            message = alert.await_args.args[1]
+            self.assertIn(str(uid), message)
+            self.assertIn("Retry 1", message)
+            self.assertIn(action, message)
+            task = db.execute(
+                "SELECT attempts FROM community_removal_tasks WHERE user_id=?", (uid,)
+            ).fetchone()
+            self.assertEqual(task["attempts"], 1)
+            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+            db.commit()
+
+
+    async def test_removal_and_ban_alert_again_when_retries_are_exhausted(self):
+        for uid, status, action in (
+            (700023, "revoked", "remove"),
+            (700024, "banned", "ban"),
+        ):
+            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+            set_user(uid, status)
+            db.execute(
+                "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
+                "VALUES(?,?,?,?,?)",
+                (uid, MAX_DELETION_ATTEMPTS - 1, now(), now(), action),
+            )
+            db.commit()
+
+            class FailingBot:
+                async def ban_chat_member(self, chat_id, target):
+                    raise TelegramError("permanent removal failure")
+
+            with patch("bot.send_ui_message", AsyncMock()) as alert:
+                await retry_community_removals(
+                    SimpleNamespace(bot=FailingBot()), only_user_id=uid
+                )
+
+            alert.assert_awaited_once()
+            message = alert.await_args.args[1]
+            self.assertIn(str(uid), message)
+            self.assertIn(f"Retry {MAX_DELETION_ATTEMPTS}", message)
+            self.assertIn(action, message)
+            task = db.execute(
+                "SELECT attempts FROM community_removal_tasks WHERE user_id=?", (uid,)
+            ).fetchone()
+            self.assertEqual(task["attempts"], MAX_DELETION_ATTEMPTS)
+            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+            db.commit()
 
 
 if __name__ == "__main__":

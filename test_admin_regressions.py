@@ -7,7 +7,7 @@ import test_persistence  # noqa: F401
 from telegram.error import TelegramError
 from bot import (
     ADMIN_ID, db, admin_menu, ban_account, get_session, get_status,
-    admin_callback, record_profile, retry_community_removals, save_session, set_user, show_member_selector,
+    admin_callback, record_profile, retry_community_removals, save_session, set_user, select_member, show_member_selector,
     unban_account, set_review_evidence, get_review_evidence,
 )
 
@@ -26,6 +26,71 @@ class OwnerAndUnbanRegressionTests(unittest.IsolatedAsyncioTestCase):
         record_profile(SimpleNamespace(
             id=uid, first_name=name, last_name="", username=username,
         ))
+
+    async def test_revoke_selector_confirmation_preserves_selected_status(self):
+        admin = ADMIN_ID
+        target = 881007
+        set_user(target, "approved")
+        self.profile(target, "Revoke", "revoke_target")
+        selection_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=admin),
+            answer=AsyncMock(),
+        )
+        with patch("bot.edit_query", new=AsyncMock()):
+            await select_member(selection_query, SimpleNamespace(), "revoke", target, 0)
+
+        stage, payload = get_session(admin)
+        self.assertEqual(stage, "admin_revoke_confirm")
+        self.assertEqual(payload["target_id"], target)
+        self.assertEqual(payload["target_status"], "approved")
+
+        confirm_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=admin),
+            answer=AsyncMock(),
+        )
+        with (patch("bot.edit_query", new=AsyncMock()) as edit,
+              patch("bot.revoke_account", new=AsyncMock(return_value={
+                  "status": "revoked", "removed": True, "invite_revoked": True,
+              })) as revoke):
+            await admin_callback(
+                confirm_query, SimpleNamespace(), "revoke_confirm",
+                ["admin", "revoke_confirm", str(target)],
+            )
+        revoke.assert_awaited_once()
+        self.assertEqual(revoke.await_args.args[1], target)
+        self.assertIn("ACCESS REVOKED", edit.await_args.args[1])
+        self.assertIsNone(get_session(admin)[0])
+
+    async def test_ban_selector_confirmation_preserves_selected_status(self):
+        admin = ADMIN_ID
+        target = 881008
+        set_user(target, "approved")
+        self.profile(target, "Ban", "ban_target")
+        selection_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=admin),
+            answer=AsyncMock(),
+        )
+        with patch("bot.edit_query", new=AsyncMock()):
+            await select_member(selection_query, SimpleNamespace(), "ban", target, 0)
+
+        stage, payload = get_session(admin)
+        self.assertEqual(stage, "admin_ban_confirm")
+        self.assertEqual(payload["target_status"], "approved")
+
+        confirm_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=admin),
+            answer=AsyncMock(),
+        )
+        with (patch("bot.edit_query", new=AsyncMock()) as edit,
+              patch("bot.ban_account", new=AsyncMock(return_value={"banned": True})) as ban):
+            await admin_callback(
+                confirm_query, SimpleNamespace(), "ban_confirm",
+                ["admin", "ban_confirm", str(target)],
+            )
+        ban.assert_awaited_once()
+        self.assertEqual(ban.await_args.args[1], target)
+        self.assertIn("Permanent ban applied", edit.await_args.args[1])
+        self.assertIsNone(get_session(admin)[0])
 
     async def test_stale_revoke_confirmation_is_rejected_after_status_changes(self):
         admin = ADMIN_ID

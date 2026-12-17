@@ -1,4 +1,15 @@
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
+
+DEFAULT_COMMUNITY_TIMEZONE = "America/New_York"
+
+
+def community_today(timezone_name: str = DEFAULT_COMMUNITY_TIMEZONE, now: datetime | None = None) -> date:
+    """Return the calendar date in the community timezone, not UTC."""
+    zone = ZoneInfo(timezone_name)
+    instant = now.astimezone(zone) if now is not None else datetime.now(zone)
+    return instant.date()
 
 
 def parse_dob_and_age(raw: str, today: date) -> tuple[date, int]:

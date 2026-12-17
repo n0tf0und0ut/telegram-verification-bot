@@ -27,6 +27,14 @@ SCHEMA = [
         user_id BIGINT PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
         updated_at TEXT NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS user_profiles (
+        user_id BIGINT PRIMARY KEY, first_name TEXT NOT NULL DEFAULT '',
+        last_name TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS chat_messages (
+        chat_id BIGINT NOT NULL, message_id BIGINT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY(chat_id,message_id)
+    )""",
     "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     """CREATE TABLE IF NOT EXISTS deletion_tasks (
         id BIGSERIAL PRIMARY KEY, chat_id BIGINT NOT NULL, message_id BIGINT NOT NULL,
@@ -113,6 +121,28 @@ def migrate(sqlite_path, database_url):
                     [tuple(r) for r in rows],
                 )
                 counts["sessions"] = len(rows)
+
+            if table_exists(source, "user_profiles"):
+                rows = source.execute(
+                    "SELECT user_id,first_name,last_name,username,updated_at FROM user_profiles"
+                ).fetchall()
+                cur.executemany(
+                    """INSERT INTO user_profiles(user_id,first_name,last_name,username,updated_at)
+                       VALUES(%s,%s,%s,%s,%s) ON CONFLICT(user_id) DO NOTHING""",
+                    [tuple(row) for row in rows],
+                )
+                counts["user_profiles"] = len(rows)
+
+            if table_exists(source, "chat_messages"):
+                rows = source.execute(
+                    "SELECT chat_id,message_id,created_at FROM chat_messages"
+                ).fetchall()
+                cur.executemany(
+                    """INSERT INTO chat_messages(chat_id,message_id,created_at)
+                       VALUES(%s,%s,%s) ON CONFLICT(chat_id,message_id) DO NOTHING""",
+                    [tuple(row) for row in rows],
+                )
+                counts["chat_messages"] = len(rows)
 
             if table_exists(source, "settings"):
                 rows = [

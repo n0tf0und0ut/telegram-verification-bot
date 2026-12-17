@@ -29,10 +29,11 @@ Images may be sent as photos or as image documents. Accepted document formats ar
 ## Privacy and retention
 
 - The administrator manually reviews the submitted date of birth, license image, and selfie. The bot does not authenticate license security features, verify the issuing authority, or perform facial liveness checks.
-- DOB and Telegram file identifiers are held in the in-progress database session only. Abandoned sessions expire after **24 hours**; submitted, cancelled, and withdrawn sessions are cleared immediately.
-- Pending applications expire after **30 days**. The bot attempts to delete administrator review messages when an application expires.
-- Review messages are deleted after an approve/reject decision by default. Applicant-submitted DOB and image messages are deleted where Telegram permits.
-- Failed Telegram deletions are written to a durable retry queue. Due tasks are retried on startup and every 15 minutes with exponential backoff, up to 12 automatic attempts. Exhausted tasks remain visible for an administrator-triggered retry from the dashboard.
+- DOB and Telegram file identifiers are held in the in-progress session and, while an application is pending, in the restricted review-evidence record needed to reconstruct the administrator review album. Abandoned sessions expire after **24 hours**; submitted, cancelled, and withdrawn sessions are cleared immediately.
+- Pending applications expire after **24 hours**, not 30 days, so the bot has time to attempt review-message deletion within Telegram's private-chat deletion window. Telegram does not permit deletion of messages older than 48 hours; if the worker is offline beyond that limit, the bot cannot guarantee removal of the administrator's Telegram copy. When an applicant's own old ID/selfie upload cannot be deleted, the bot tells that applicant to delete the message manually. Database cleanup cannot erase Telegram copies, screenshots, downloads, or backups.
+- Review messages and stored review evidence are deleted after every approve/reject decision; there is no indefinite retention override. Applicant-submitted DOB and image messages are deleted where Telegram permits. If Telegram's deletion window has passed, the applicant is told to remove their own old upload manually.
+- Failed Telegram deletions are written to a durable retry queue. Due tasks are retried on startup and every 15 minutes with exponential backoff, up to 12 automatic attempts. Telegram's 48-hour limit is treated as a permanent bot-side failure; the administrator must manually delete the review message from the private bot chat and acknowledge that action in the cleanup screen before the affected revoked account can reapply.
+- A worker crash in the narrow interval after Telegram accepts a review album but before the database records its message IDs cannot be made atomic with Telegram's API. The bot recovers the evidence into the review queue, alerts the administrator, and includes a Case ID in every review album so any orphaned duplicate can be located and manually deleted. This is an explicit operational recovery step, not a claim that Telegram media can always be automatically reconciled.
 - Audit events are retained for up to **365 days**. Expired invitation records are purged. Approved/revoked account status records remain so admission enforcement continues to work.
 - Database row deletion cannot erase provider backups, Telegram copies, screenshots, downloads, or administrator-saved copies. EthioDeploy Postgres has scheduled backups; backup retention is controlled by the provider.
 - Do not collect identity documents without an appropriate legal basis, clear notice, restricted administrator access, and a documented retention policy.
@@ -83,7 +84,7 @@ The community must remain private. The bot creates join-request invitations, nev
 
 ## Telegram permissions
 
-**Private community:** the bot needs administrator permissions to manage invite links, approve join requests, and ban users (for removal on revocation).
+**Private community:** the bot needs administrator permissions to manage invite links, approve join requests, and ban users (for removal on revocation and enforcement against direct additions). The bot also listens for membership updates and removes any account that enters without an approved status. Telegram only sends these updates while the bot is an administrator and `chat_member` updates are enabled. Keep the channel administrator list restricted: Telegram does not allow the bot to remove another administrator, and a failed removal triggers an administrator alert.
 
 There is no verification channel. Applicants start in the bot directly.
 
@@ -101,6 +102,7 @@ Required service configuration:
    - `BOT_TOKEN`: BotFather token.
    - `ADMIN_ID`: numeric Telegram user ID of the administrator.
    - `CHANNEL_ID`: numeric ID of the private community.
+   - `COMMUNITY_TIMEZONE`: IANA timezone used for age eligibility; defaults to `America/New_York` (US Eastern Time, automatically observing EST/EDT daylight-saving changes).
    - `DATABASE_URL`: injected automatically by the Postgres addon; do not paste it into source control or chat.
 
 EthioDeploy stops the old worker before starting the new one, which avoids overlapping long-polling processes. The Postgres addon survives app redeployments and has provider-managed backups.
@@ -122,7 +124,7 @@ Production startup fails if `DATABASE_URL` is missing, preventing a silent fallb
 
 ### Existing SQLite data
 
-Switching from SQLite to Postgres does not magically copy the old database. If a SQLite export is available, enable external access for the Postgres addon temporarily, then run the migration from a machine that has both the SQLite file and the Postgres connection string:
+Switching from SQLite to Postgres does not magically copy the old database. Stop the production worker first so no writes occur during the snapshot/import. Take a consistent SQLite backup and a PostgreSQL backup before migration. If a SQLite export is available, enable external access for the Postgres addon temporarily, then run the migration from a machine that has both the SQLite file and the Postgres connection string:
 
 ```sh
 SQLITE_SOURCE=/path/to/verification.sqlite3 \
@@ -130,7 +132,7 @@ DATABASE_URL='postgresql://...' \
 python migrate_sqlite_to_postgres.py
 ```
 
-The migration preserves account statuses, active sessions, outstanding message-deletion tasks, revoked-account community-removal tasks (including remove, ban, and unban actions), invite records, and audit records. It creates or upgrades the PostgreSQL moderation-task `action` column before importing queued tasks. It intentionally clears legacy DOB values stored in the permanent users table and discards obsolete verification-channel settings. After migration, turn external database access off again. If no SQLite export exists, the old records cannot be migrated by this script.
+The migration preserves account statuses, active sessions, profile/name records, tracked private-chat message IDs, outstanding message-deletion tasks, revoked-account community-removal tasks (including remove, ban, and unban actions), invite records, and audit records. It creates or upgrades the PostgreSQL moderation-task `action` column before importing queued tasks. It intentionally clears legacy DOB values stored in the permanent users table and discards obsolete verification-channel settings. Compare the imported row counts printed by the script with the source backup before restarting the worker. After migration, turn external database access off again. If no SQLite export exists, the old records cannot be migrated by this script.
 
 ## Interface implementation
 
