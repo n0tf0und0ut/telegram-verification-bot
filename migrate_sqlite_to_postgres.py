@@ -18,6 +18,10 @@ SCHEMA = [
         dob TEXT, updated_at TEXT NOT NULL, review_message_ids TEXT,
         keep_review INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'application'
     )""",
+    """CREATE TABLE IF NOT EXISTS review_evidence (
+        user_id BIGINT PRIMARY KEY, dob TEXT NOT NULL, assets TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS sessions (
         user_id BIGINT PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
         updated_at TEXT NOT NULL
@@ -88,6 +92,17 @@ def migrate(sqlite_path, database_url):
                         values,
                     )
                 counts["users"] = source.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+            if table_exists(source, "review_evidence"):
+                rows = source.execute(
+                    "SELECT user_id,dob,assets,created_at FROM review_evidence"
+                ).fetchall()
+                cur.executemany(
+                    """INSERT INTO review_evidence(user_id,dob,assets,created_at)
+                       VALUES(%s,%s,%s,%s) ON CONFLICT(user_id) DO NOTHING""",
+                    [tuple(row) for row in rows],
+                )
+                counts["review_evidence"] = len(rows)
 
             if table_exists(source, "sessions"):
                 rows = source.execute("SELECT user_id,stage,payload,updated_at FROM sessions").fetchall()
