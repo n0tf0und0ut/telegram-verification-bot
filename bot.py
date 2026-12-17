@@ -749,33 +749,35 @@ async def delete_message_api_tracked(chat_id, message_id, reason):
     except BadRequest as exc:
         lowered = str(exc).lower()
         if "message to delete not found" not in lowered and "message not found" not in lowered:
-            db.execute(
-                "UPDATE deletion_tasks SET reason=?,next_attempt_at=? WHERE chat_id=? AND message_id=?",
-                (reason, now(), chat_id, message_id),
-            )
-            db.commit()
-            enqueue_deletion(chat_id, message_id, reason)
+            with db.transaction():
+                db.execute(
+                    "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) "
+                    "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO UPDATE SET "
+                    "reason=excluded.reason,next_attempt_at=excluded.next_attempt_at",
+                    (chat_id, message_id, reason, now(), now()),
+                )
             raise
     except TelegramError:
-        db.execute(
-            "UPDATE deletion_tasks SET reason=?,next_attempt_at=? WHERE chat_id=? AND message_id=?",
-            (reason, now(), chat_id, message_id),
-        )
-        db.commit()
-        enqueue_deletion(chat_id, message_id, reason)
+        with db.transaction():
+            db.execute(
+                "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO UPDATE SET "
+                "reason=excluded.reason,next_attempt_at=excluded.next_attempt_at",
+                (chat_id, message_id, reason, now(), now()),
+            )
         raise
-    db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
-    db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
-    db.commit()
+    with db.transaction():
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
     return True
 
 
 async def delete_message_tracked(context, chat_id, message_id, reason):
     try:
         await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
-        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
-        db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
-        db.commit()
+        with db.transaction():
+            db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+            db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
         return True
     except BadRequest as exc:
         lowered = str(exc).lower()
@@ -783,9 +785,9 @@ async def delete_message_tracked(context, chat_id, message_id, reason):
             # Telegram confirms the target is already absent. Reconcile local
             # tracking as success so recovery does not mistake a deleted review
             # album for a still-visible message.
-            db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
-            db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
-            db.commit()
+            with db.transaction():
+                db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+                db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
             return True
         enqueue_deletion(chat_id, message_id, reason)
         log.warning("Deletion queued for retry (%s/%s): %s", chat_id, message_id, exc)
