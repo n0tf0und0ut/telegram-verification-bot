@@ -39,8 +39,8 @@ class OwnerAndUnbanRegressionTests(unittest.IsolatedAsyncioTestCase):
             from_user=SimpleNamespace(id=admin),
             answer=AsyncMock(),
         )
-        with patch("bot.edit_query", new=AsyncMock()) as edit, \\
-             patch("bot.revoke_account", new=AsyncMock()) as revoke:
+        with (patch("bot.edit_query", new=AsyncMock()) as edit,
+              patch("bot.revoke_account", new=AsyncMock()) as revoke):
             await admin_callback(query, SimpleNamespace(), "revoke_confirm", ["admin", "revoke_confirm", str(target)])
         revoke.assert_not_awaited()
         self.assertIn("CONFIRMATION EXPIRED", edit.await_args.args[1])
@@ -58,8 +58,8 @@ class OwnerAndUnbanRegressionTests(unittest.IsolatedAsyncioTestCase):
             from_user=SimpleNamespace(id=admin),
             answer=AsyncMock(),
         )
-        with patch("bot.edit_query", new=AsyncMock()) as edit, \\
-             patch("bot.ban_account", new=AsyncMock()) as ban:
+        with (patch("bot.edit_query", new=AsyncMock()) as edit,
+              patch("bot.ban_account", new=AsyncMock()) as ban):
             await admin_callback(query, SimpleNamespace(), "ban_confirm", ["admin", "ban_confirm", str(target)])
         ban.assert_not_awaited()
         self.assertIn("INVALID BAN TARGET", edit.await_args.args[1])
