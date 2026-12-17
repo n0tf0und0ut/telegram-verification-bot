@@ -2156,5 +2156,43 @@ class CommunityRemovalFailureAlertTests(unittest.IsolatedAsyncioTestCase):
             db.commit()
 
 
+    async def test_removal_and_ban_alert_again_when_retries_are_exhausted(self):
+        for uid, status, action in (
+            (700023, "revoked", "remove"),
+            (700024, "banned", "ban"),
+        ):
+            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+            set_user(uid, status)
+            db.execute(
+                "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
+                "VALUES(?,?,?,?,?)",
+                (uid, MAX_DELETION_ATTEMPTS - 1, now(), now(), action),
+            )
+            db.commit()
+
+            class FailingBot:
+                async def ban_chat_member(self, chat_id, target):
+                    raise TelegramError("permanent removal failure")
+
+            with patch("bot.send_ui_message", AsyncMock()) as alert:
+                await retry_community_removals(
+                    SimpleNamespace(bot=FailingBot()), only_user_id=uid
+                )
+
+            alert.assert_awaited_once()
+            message = alert.await_args.args[1]
+            self.assertIn(str(uid), message)
+            self.assertIn(f"Retry {MAX_DELETION_ATTEMPTS}", message)
+            self.assertIn(action, message)
+            task = db.execute(
+                "SELECT attempts FROM community_removal_tasks WHERE user_id=?", (uid,)
+            ).fetchone()
+            self.assertEqual(task["attempts"], MAX_DELETION_ATTEMPTS)
+            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+            db.commit()
+
+
 if __name__ == "__main__":
     unittest.main()
