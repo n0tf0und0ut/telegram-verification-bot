@@ -1595,7 +1595,7 @@ async def admin_callback(q, context, action, parts):
         stage = "admin_ban_confirm" if is_ban else "admin_revoke_confirm"
         confirm = "ban_confirm" if is_ban else "revoke_confirm"
         cancel = "ban_cancel" if is_ban else "revoke_cancel"
-        save_session(uid, stage, {"target_id": target, "target_name": member_label(target)})
+        save_session(uid, stage, {"target_id": target, "target_name": member_label(target), "target_status": get_status(target)})
         status = get_status(target)
         verb = "PERMANENT BAN" if is_ban else "ACCESS REVOCATION"
         await edit_query(q, f"<h2>CONFIRM {verb}</h2><p>Selected person: <b>{member_label(target)}</b></p><p>Current status: <b>{escape(status.upper())}</b></p><footer>Confirm only if this is the intended Telegram account.</footer>",
@@ -1608,7 +1608,8 @@ async def admin_callback(q, context, action, parts):
             pending_target = int(payload.get("target_id", 0))
         except (IndexError, TypeError, ValueError):
             target = pending_target = 0
-        if stage != "admin_revoke_confirm" or target <= 0 or target != pending_target:
+        if (stage != "admin_revoke_confirm" or target <= 0 or target != pending_target
+                or get_status(target) != payload.get("target_status")):
             clear_session(uid)
             await edit_query(q, "<h2>CONFIRMATION EXPIRED</h2><p>No access was changed. Start the revoke action again if needed.</p>", reply_markup=admin_menu())
             return
@@ -1637,7 +1638,8 @@ async def admin_callback(q, context, action, parts):
             pending_target = int(payload.get("target_id", 0))
         except (IndexError, TypeError, ValueError):
             target = pending_target = 0
-        if stage != "admin_ban_confirm" or target <= 0 or target != pending_target or target == ADMIN_ID:
+        if (stage != "admin_ban_confirm" or target <= 0 or target != pending_target
+                or target == ADMIN_ID or get_status(target) != payload.get("target_status")):
             clear_session(uid)
             await edit_query(q, "<h2>INVALID BAN TARGET</h2><p>The owner account is protected and cannot be banned.</p>", reply_markup=admin_menu())
             return
