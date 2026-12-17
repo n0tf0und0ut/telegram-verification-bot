@@ -382,7 +382,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
             effective_user=SimpleNamespace(id=ADMIN_ID, first_name="Admin", last_name=None, username="admin"),
             effective_message=SimpleNamespace(message_id=980),
         )
-        with patch("bot.upsert_admin_dashboard", new=AsyncMock(return_value=981)) as upsert, \\
+        with patch("bot.upsert_admin_dashboard", new=AsyncMock(return_value=981)) as upsert, \
              patch("bot.send_ui_message", new=AsyncMock()) as send:
             await handle_text(update, SimpleNamespace())
         upsert.assert_awaited_once()
@@ -418,10 +418,10 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
             answer=AsyncMock(),
         )
         context = SimpleNamespace()
-        with patch("bot.delete_review_messages", new=AsyncMock()), \\
-             patch("bot.clear_review_evidence", new=AsyncMock()), \\
-             patch("bot.send_invitation", new=AsyncMock(return_value="sent")), \\
-             patch("bot.upsert_admin_dashboard", new=AsyncMock(return_value=983)) as dashboard, \\
+        with patch("bot.delete_review_messages", new=AsyncMock()), \
+             patch("bot.clear_review_evidence", new=AsyncMock()), \
+             patch("bot.send_invitation", new=AsyncMock(return_value="sent")), \
+             patch("bot.upsert_admin_dashboard", new=AsyncMock(return_value=983)) as dashboard, \
              patch("bot.send_ui_message", new=AsyncMock()) as send:
             await admin_callback(query, context, "approve", ["admin", "approve", str(applicant)])
         dashboard.assert_awaited_once()
@@ -429,6 +429,45 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("APPROVED", dashboard.await_args.args[1])
         send.assert_not_awaited()
         self.assertEqual(get_status(applicant), "approved")
+
+
+    async def test_dashboard_replacement_disables_old_keyboard_before_sending_new(self):
+        from bot import upsert_ui_message
+        from telegram.error import TelegramError
+        key = f"ui_message:{ADMIN_ID}:home"
+        set_setting(key, "984")
+        calls = []
+        async def api(method, payload):
+            calls.append((method, payload))
+            if method == "deleteMessage":
+                raise TelegramError("temporary delete failure")
+            return True
+        with patch("bot.edit_ui_message", new=AsyncMock(side_effect=TelegramError("message cannot be edited"))), \\
+             patch("bot.telegram_api", new=AsyncMock(side_effect=api)), \\
+             patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 985})) as send:
+            result = await upsert_ui_message(ADMIN_ID, ADMIN_ID, "home", "New dashboard", main_menu(ADMIN_ID))
+        self.assertEqual(result, 985)
+        self.assertEqual([method for method, _ in calls], ["editMessageReplyMarkup", "deleteMessage"])
+        self.assertEqual(calls[0][1]["reply_markup"], {"inline_keyboard": []})
+        send.assert_awaited_once()
+        self.assertEqual(get_setting(key), "985")
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=984", (ADMIN_ID,))
+        db.commit()
+
+    async def test_dashboard_replacement_fails_closed_if_old_keyboard_cannot_be_disabled(self):
+        from bot import upsert_ui_message
+        from telegram.error import TelegramError
+        key = f"ui_message:{ADMIN_ID}:home"
+        set_setting(key, "986")
+        with patch("bot.edit_ui_message", new=AsyncMock(side_effect=TelegramError("message cannot be edited"))), \\
+             patch("bot.telegram_api", new=AsyncMock(side_effect=TelegramError("network unavailable"))), \\
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            with self.assertRaises(TelegramError):
+                await upsert_ui_message(ADMIN_ID, ADMIN_ID, "home", "New dashboard", main_menu(ADMIN_ID))
+        send.assert_not_awaited()
+        self.assertEqual(get_setting(key), "986")
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=986", (ADMIN_ID,))
+        db.commit()
 
 
 if __name__ == "__main__":
