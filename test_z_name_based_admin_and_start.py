@@ -5,6 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from telegram.error import TelegramError
+
 # test_persistence.py initializes the shared isolated SQLite database first.
 from bot import (
     ADMIN_ID, db, record_profile, track_chat_message, set_setting,
@@ -22,6 +24,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM users WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM sessions WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM chat_messages WHERE chat_id=?", (ADMIN_ID,))
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id BETWEEN 950 AND 999", (ADMIN_ID,))
         db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{ADMIN_ID}:home",))
         db.execute("DELETE FROM settings WHERE key='admin_dashboard_cleanup_v1'")
         db.execute("DELETE FROM community_removal_tasks WHERE user_id BETWEEN 880000 AND 880099")
