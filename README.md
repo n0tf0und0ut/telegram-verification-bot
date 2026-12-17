@@ -42,6 +42,8 @@ Images may be sent as photos or as image documents. Accepted document formats ar
 
 Open the bot's private chat and send `/start` once to open the control panel. All subsequent navigation and decisions use inline buttons.
 
+The administrator has one canonical dashboard message. Sending `/start`, entering text, or completing an action refreshes that same message rather than opening another dashboard. Buttons from superseded dashboards are rejected. On the first refresh after upgrade, legacy dashboard controls are retired; if Telegram's 48-hour deletion limit prevents removing an old dashboard, its buttons are disabled and its text is replaced with a neutral notice. Per-application review albums remain separate because each pending case needs its own Approve / Reject controls.
+
 - **Review queue**: view pending applications and submission times. Each submission arrives as one Telegram media album: applicant name, username, and DOB appear in the album caption; the license and selfie are grouped together, with Approve / Reject controls on the first item. This replaces the previous three-message submission.
 - **Approve / Reject**: decide from the dashboard or the controls attached to the submitted review media.
 - **Approved accounts**: view recently approved accounts and resend invitations.
