@@ -560,15 +560,27 @@ def audit(actor_id, target_id, event, detail=None):
     db.commit()
 
 
-async def notify_reapplication_ready(context, uid):
-    """Notify a revoked user once, but only after every removal artifact is gone."""
-    if get_status(uid) != "revoked":
-        return False
+def reapplication_cleanup_pending(uid):
+    """All revocation, invitation, and review-media cleanup must finish first."""
     pending = db.execute(
         "SELECT 1 FROM community_removal_tasks WHERE user_id=? UNION ALL "
-        "SELECT 1 FROM invite_links WHERE user_id=? LIMIT 1", (uid, uid)
+        "SELECT 1 FROM invite_links WHERE user_id=? UNION ALL "
+        "SELECT 1 FROM deletion_tasks WHERE reason=? LIMIT 1",
+        (uid, uid, f"review:{uid}"),
     ).fetchone()
     if pending:
+        return True
+    user = get_user(uid)
+    try:
+        review_ids = json.loads(user["review_message_ids"] or "[]") if user else []
+    except (TypeError, json.JSONDecodeError):
+        review_ids = []
+    return bool(review_ids)
+
+
+async def notify_reapplication_ready(context, uid):
+    """Notify a revoked user once, but only after every removal artifact is gone."""
+    if get_status(uid) != "revoked" or reapplication_cleanup_pending(uid):
         return False
     already_notified = db.execute(
         "SELECT 1 FROM audit_events WHERE target_id=? AND event='reapplication_ready_notified' LIMIT 1",
@@ -693,9 +705,7 @@ async def retry_community_removals(context, limit=50):
     # catches successful cleanup after a restart and retries failed notifications.
     ready_users = db.execute(
         "SELECT u.user_id FROM users u "
-        "WHERE u.status='revoked' "
-        "AND NOT EXISTS (SELECT 1 FROM community_removal_tasks t WHERE t.user_id=u.user_id) "
-        "AND NOT EXISTS (SELECT 1 FROM invite_links i WHERE i.user_id=u.user_id)"
+        "WHERE u.status='revoked'"
     ).fetchall()
     for ready in ready_users:
         await notify_reapplication_ready(context, ready["user_id"])
@@ -1287,11 +1297,7 @@ async def begin_verification(q, uid):
     async with account_action_lock():
         status = get_status(uid)
         if status == "revoked":
-            cleanup_pending = db.execute(
-                "SELECT 1 FROM community_removal_tasks WHERE user_id=? UNION ALL "
-                "SELECT 1 FROM invite_links WHERE user_id=? LIMIT 1", (uid, uid)
-            ).fetchone()
-            if cleanup_pending:
+            if reapplication_cleanup_pending(uid):
                 outcome = "cleanup_pending"
             else:
                 # Atomically release the revoked state and discard any session
