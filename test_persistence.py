@@ -422,7 +422,7 @@ class InvitationDeliveryTests(unittest.IsolatedAsyncioTestCase):
             [call.args[0] for call in api.await_args_list],
             ["editMessageReplyMarkup", "deleteMessage", "sendMessage"],
         )
-        sent_payload = api.await_args_list[1].args[1]
+        sent_payload = api.await_args_list[2].args[1]
         self.assertIn("Your verification has been approved.", sent_payload["text"])
         self.assertIn("authorized to request access", sent_payload["text"])
         self.assertNotIn("check back", sent_payload["text"].lower())
@@ -1715,7 +1715,7 @@ class InvitationIdempotencyTests(unittest.IsolatedAsyncioTestCase):
             resent = await send_invitation(context, user_id, force=True)
             self.assertEqual(resent, "sent")
             self.assertEqual(fake.created, 1)
-            self.assertEqual(api.await_count, 3)  # delete prior approval DM, then send one replacement DM
+            self.assertEqual(api.await_count, 4)  # first send, then disable/delete prior DM and send one replacement
 
         row = db.execute(
             "SELECT delivery_status,notification_status FROM invite_links WHERE user_id=?", (user_id,)
