@@ -487,7 +487,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
     async def test_admin_start_disables_previous_dashboard_before_refresh(self):
         set_setting(f"ui_message:{ADMIN_ID}:home", "987")
         track_chat_message(ADMIN_ID, 987)
-        message = SimpleNamespace(message_id=988)
+        message = SimpleNamespace(message_id=988, chat=SimpleNamespace(id=ADMIN_ID))
         user = SimpleNamespace(id=ADMIN_ID, first_name="Admin", last_name=None, username="admin")
         update = SimpleNamespace(
             effective_chat=SimpleNamespace(id=ADMIN_ID, type="private"),
