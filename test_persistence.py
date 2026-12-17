@@ -640,7 +640,10 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
         context = SimpleNamespace(bot=SimpleNamespace())
 
-        await expire_pending_applications(context)
+        with patch("bot.send_ui_message", AsyncMock()) as alert:
+            await expire_pending_applications(context)
+        alert.assert_awaited_once()
+        self.assertIn(str(user_id), alert.await_args.args[1])
 
         self.assertEqual(get_status(user_id), "pending")
         evidence = db.execute(

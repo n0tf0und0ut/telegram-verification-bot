@@ -1251,6 +1251,7 @@ async def restore_review_evidence(context, uid):
         username = "@" + user["username"] if user and user["username"] else "(no username)"
         review_html = (
             "<b>NEW APPLICATION · RESTORED</b>\n"
+            + "CASE ID · <code>" + str(uid) + "</code>\n"
             + escape(name) + "\n"
             + escape(username) + "\n"
             + "DOB · <code>" + escape(evidence["dob"]) + "</code>\n"
@@ -2515,6 +2516,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         record_profile(user)
         review_html = (
             "<b>NEW APPLICATION</b>\n"
+            + "CASE ID · <code>" + str(uid) + "</code>\n"
             + escape(user.full_name) + "\n"
             + escape(username) + "\n"
             + "DOB · <code>" + escape(dob) + "</code>\n"
@@ -2672,6 +2674,18 @@ async def expire_pending_applications(context, days=1):
                     recovery_event = "submission_reservation_expired"
         if recovered:
             audit(ADMIN_ID, uid, recovery_event)
+            if recovery_event == "submission_recovered_for_admin_review":
+                try:
+                    await send_ui_message(
+                        ADMIN_ID,
+                        "<h2>SUBMISSION RECOVERED FOR REVIEW</h2>"
+                        f"<p>Case <code>{uid}</code> has been restored to the review queue.</p>"
+                        "<p>A previous album may have reached Telegram before its message IDs were saved. "
+                        "Restore the case from Review Queue, then check this chat for an earlier album with "
+                        "the same Case ID and manually delete any duplicate.</p>",
+                    )
+                except TelegramError:
+                    log.exception("Could not alert administrator about recovered submission %s", uid)
     expired_count = 0
     for row in rows:
         uid = row["user_id"]
