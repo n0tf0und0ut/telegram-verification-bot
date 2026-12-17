@@ -1660,17 +1660,39 @@ async def send_approval_notification(uid, force=False):
     if previous_message_id:
         try:
             previous_id = int(previous_message_id)
-            try:
-                await telegram_api("deleteMessage", {"chat_id": uid, "message_id": previous_id})
-            except TelegramError as exc:
-                enqueue_deletion(uid, previous_id, "approved_status_replaced")
-                log.warning("Pending status deletion queued for applicant %s: %s", uid, type(exc).__name__)
-            else:
-                db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (uid, previous_id))
-                db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (uid, previous_id))
-                db.commit()
         except (TypeError, ValueError):
             log.warning("Invalid prior applicant home-message reference for %s", uid)
+            previous_id = None
+        if previous_id is not None:
+            try:
+                await disable_message_keyboard(uid, previous_id)
+            except TelegramError as exc:
+                db.execute(
+                    "UPDATE deletion_tasks SET reason='approved_status_replaced',next_attempt_at=? "
+                    "WHERE chat_id=? AND message_id=?",
+                    (now(), uid, previous_id),
+                )
+                db.commit()
+                enqueue_deletion(uid, previous_id, "approved_status_replaced")
+                db.execute(
+                    "UPDATE invite_links SET notification_status='failed',updated_at=? WHERE user_id=?",
+                    (now(), uid),
+                )
+                db.commit()
+                audit(ADMIN_ID, uid, "approval_notification_failed", "previous_message_keyboard_cleanup_failed")
+                log.warning("Could not disable previous status message for applicant %s: %s", uid, type(exc).__name__)
+                return "failed"
+            try:
+                await delete_message_api_tracked(uid, previous_id, "approved_status_replaced")
+            except TelegramError as exc:
+                db.execute(
+                    "UPDATE invite_links SET notification_status='failed',updated_at=? WHERE user_id=?",
+                    (now(), uid),
+                )
+                db.commit()
+                audit(ADMIN_ID, uid, "approval_notification_failed", "previous_message_deletion_failed")
+                log.warning("Could not remove previous status message for applicant %s: %s", uid, type(exc).__name__)
+                return "failed"
         db.execute("DELETE FROM settings WHERE key=?", (home_key,))
         db.commit()
 
