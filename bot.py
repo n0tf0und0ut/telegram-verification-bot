@@ -2068,6 +2068,8 @@ async def ban_account(context, target_id, actor_id=ADMIN_ID):
                 "VALUES(?,0,?,?,'ban') ON CONFLICT(user_id) DO UPDATE SET attempts=0,last_error=NULL,next_attempt_at=excluded.next_attempt_at,action='ban'",
                 (target_id, now(), now()),
             )
+            # A permanent ban also invalidates any in-progress applicant payload.
+            db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
         await delete_review_messages(context, target_id)
         invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target_id,)).fetchone()
         invite_revoked = invite is None
