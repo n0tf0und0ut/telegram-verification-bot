@@ -30,10 +30,10 @@ Every administrator callback requires the Telegram sender ID to equal `ADMIN_ID`
 | `admin:approve:{id}` | Target is pending. | Atomically claims `pending -> approved`, then creates/delivers an expiring join-request link. |
 | `admin:reject:{id}` | Target is pending. | Atomically claims `pending -> rejected`, then notifies the applicant. |
 | `admin:allow` | Configured administrator. | Opens the name-based known-member selector; selecting a person authorizes that account and creates a controlled join-request link. |
-| `admin:revoke` | Configured administrator. | Opens the name-based known-member selector; selecting a person creates a separate name/status confirmation screen and does not change access. |
+| `admin:revoke` | Configured administrator. | Opens the name-based known-member selector; selecting a person stores the target ID and current status in a one-time confirmation session. The confirmation rejects stale status changes and does not change access until confirmed. |
 | `admin:revoke_confirm:{id}` | Configured administrator; a matching `admin_revoke_confirm` session exists for the same target ID. | Clears the one-time confirmation state, then revokes authorization and queues community removal. Mismatched, stale, or replayed confirmations do nothing. |
 | `admin:revoke_cancel` | Configured administrator. | Clears the pending confirmation and returns to the dashboard without changing access. |
-| `admin:ban` | Configured administrator. | Opens the name-based known-member selector; selecting a person creates a target-specific confirmation screen. |
+| `admin:ban` | Configured administrator. | Opens the name-based known-member selector; selecting a person stores the target ID and current status in a one-time confirmation session. |
 | `admin:ban_confirm:{id}` | Configured administrator; matching `admin_ban_confirm` session exists. | Persists terminal `banned` status and applies or queues the Telegram ban. |
 | `admin:ban_cancel` | Configured administrator. | Clears pending ban confirmation without changing access. |
 | `admin:unban` | Configured administrator. | Opens the name-based known-member selector; selecting a person removes a Telegram ban but leaves authorization revoked. |
