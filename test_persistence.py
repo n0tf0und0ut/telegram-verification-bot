@@ -2444,6 +2444,24 @@ class ApplicantStatusNotificationTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM settings WHERE key LIKE ?", ("user_status_notice:%",))
         db.commit()
 
+    async def test_ban_account_notifies_a_user_who_has_never_applied(self):
+        uid = 799997114
+
+        class FakeBot:
+            async def ban_chat_member(self, chat_id, target):
+                return True
+
+        with patch("bot.delete_review_messages", new=AsyncMock()), \
+             patch("bot.replace_user_dashboard", new=AsyncMock(return_value=1501)) as replace:
+            result = await ban_account(SimpleNamespace(bot=FakeBot()), uid)
+        self.assertTrue(result["banned"])
+        self.assertEqual(get_status(uid), "banned")
+        replace.assert_awaited_once()
+        self.assertIn("permanently banned", replace.await_args.args[2])
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
+        db.commit()
+
     async def test_ban_notice_creates_dashboard_for_user_who_never_applied(self):
         uid = 799997101
         db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
@@ -2589,6 +2607,17 @@ class ApplicantStatusNotificationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("VERIFICATION IN PROGRESS", upsert.await_args.args[3])
         db.execute("DELETE FROM users WHERE user_id IN (?,?)", (expired_uid, active_uid))
         db.execute("DELETE FROM sessions WHERE user_id IN (?,?)", (expired_uid, active_uid))
+        db.commit()
+
+    async def test_notification_creates_first_dashboard_when_none_exists(self):
+        uid = 799997115
+        db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{uid}:home",))
+        with patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 1502})) as send:
+            result = await replace_user_dashboard(uid, uid, "<h2>ACCOUNT BANNED</h2>")
+        self.assertEqual(result, 1502)
+        send.assert_awaited_once_with(uid, "<h2>ACCOUNT BANNED</h2>", None)
+        self.assertEqual(get_setting(f"ui_message:{uid}:home"), "1502")
+        db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{uid}:home",))
         db.commit()
 
     async def test_status_notification_deletes_old_dashboard_before_sending_replacement(self):
