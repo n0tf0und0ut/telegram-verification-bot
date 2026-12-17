@@ -682,14 +682,19 @@ async def delete_message_tracked(context, chat_id, message_id, reason):
         return False
 
 
-async def retry_community_removals(context, limit=50):
-    """Retry durable removals, permanent bans, and unbans from the latest locked task."""
-    rows = db.execute(
+async def retry_community_removals(context, limit=50, only_user_id=None):
+    """Retry durable direct removals, revocations, permanent bans, and unbans."""
+    query = (
         "SELECT user_id FROM community_removal_tasks "
-        "WHERE attempts < ? AND (next_attempt_at='' OR next_attempt_at<=?) "
-        "ORDER BY created_at LIMIT ?",
-        (MAX_DELETION_ATTEMPTS, now(), limit),
-    ).fetchall()
+        "WHERE attempts < ? AND (next_attempt_at='' OR next_attempt_at<=?)"
+    )
+    params = [MAX_DELETION_ATTEMPTS, now()]
+    if only_user_id is not None:
+        query += " AND user_id=?"
+        params.append(only_user_id)
+    query += " ORDER BY created_at LIMIT ?"
+    params.append(limit)
+    rows = db.execute(query, tuple(params)).fetchall()
     for row in rows:
         uid = row["user_id"]
         async with account_action_lock():
@@ -706,6 +711,12 @@ async def retry_community_removals(context, limit=50):
             expected = "banned" if action == "ban" else "revoked"
             if action == "unban":
                 if current_status == "banned":
+                    db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+                    db.commit()
+                    continue
+            elif action == "direct_remove":
+                # An approval that wins before the retry makes this task obsolete.
+                if current_status == "approved":
                     db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
                     db.commit()
                     continue
@@ -746,6 +757,8 @@ async def retry_community_removals(context, limit=50):
                 db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
             if succeeded and invite_revoked:
                 db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+                if action == "direct_remove":
+                    audit(ADMIN_ID, uid, "unauthorized_direct_join_removed")
             else:
                 attempts = current["attempts"] + 1
                 delay = min(3600, 60 * (2 ** min(attempts - 1, 6)))
@@ -756,6 +769,17 @@ async def retry_community_removals(context, limit=50):
                     (attempts, reason, retry_at, uid),
                 )
                 log.error("%s cleanup for %s remains queued; retry %s/%s scheduled.", action, uid, attempts, MAX_DELETION_ATTEMPTS)
+                if action == "direct_remove" and attempts in (1, MAX_DELETION_ATTEMPTS):
+                    try:
+                        await send_ui_message(
+                            ADMIN_ID,
+                            "<h2>UNAUTHORIZED MEMBER REMOVAL NEEDS ATTENTION</h2>"
+                            f"<p>Account <code>{uid}</code> could not be removed automatically.</p>"
+                            f"<p>Retry {attempts} of {MAX_DELETION_ATTEMPTS}. Check the member list and bot permissions.</p>"
+                            f"<footer>{escape(reason)}</footer>",
+                        )
+                    except TelegramError:
+                        log.exception("Could not alert administrator about failed direct-member removal for %s", uid)
             db.commit()
 
     # Sweep eligible revoked users as well as the task just retried. This also
@@ -2706,24 +2730,19 @@ async def handle_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     record_profile(user)
     async with account_action_lock():
-        if direct_membership_decision(get_status(user.id)) == "keep":
+        status = get_status(user.id)
+        if direct_membership_decision(status) == "keep":
             return
-        try:
-            await context.bot.ban_chat_member(CHANNEL_ID, user.id)
-            await context.bot.unban_chat_member(CHANNEL_ID, user.id)
-            audit(ADMIN_ID, user.id, "unauthorized_direct_join_removed")
-            log.warning("Removed unapproved direct channel addition for account %s", user.id)
-        except TelegramError as exc:
-            log.exception("Could not remove unauthorized direct channel addition for %s", user.id)
-            try:
-                await send_ui_message(
-                    ADMIN_ID,
-                    "<h2>DIRECT JOIN REMOVAL FAILED</h2>"
-                    f"<p>Unauthorized account <code>{user.id}</code> may still be in the community.</p>"
-                    f"<footer>{escape(str(exc)[:250])}</footer>",
-                )
-            except TelegramError:
-                log.exception("Could not alert the administrator about a failed direct-join removal")
+        # Persist the removal before calling Telegram. A transient API failure
+        # must survive worker restarts and be retried by maintenance.
+        action = "ban" if status == "banned" else "remove" if status == "revoked" else "direct_remove"
+        db.execute(
+            "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
+            "VALUES(?,0,?,? ,?) ON CONFLICT(user_id) DO NOTHING",
+            (user.id, now(), now(), action),
+        )
+        db.commit()
+    await retry_community_removals(context, limit=1, only_user_id=user.id)
 
 
 async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
