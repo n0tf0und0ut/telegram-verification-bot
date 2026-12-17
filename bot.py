@@ -932,7 +932,9 @@ async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
                     "reply_markup": {"inline_keyboard": []},
                 })
             except TelegramError as disable_error:
-                if "message is not modified" not in str(disable_error).lower():
+                disable_text = str(disable_error).lower()
+                already_gone = "message to edit not found" in disable_text or "message not found" in disable_text
+                if "message is not modified" not in disable_text and not already_gone:
                     enqueue_deletion(chat_id, int(existing), f"ui:{uid}:{purpose}")
                     raise TelegramError(
                         "The previous dashboard could not be safely disabled; refusing to create a duplicate."
@@ -2253,15 +2255,18 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.exception("Button action failed (%s)", (query.data or "unknown")[:80])
         try:
             uid = query.from_user.id
-            if query.message:
-                await edit_query(
-                    query,
-                    "<h2>ACTION NOT COMPLETED</h2><p>The action failed. Return to the main screen and try again.</p>",
-                    reply_markup=main_menu(uid) if not is_admin(uid) else admin_menu(),
-                )
+            failure_text = "<h2>ACTION NOT COMPLETED</h2><p>The action failed. Return to the main screen and try again.</p>"
+            if is_admin(uid):
+                current_id = get_setting(f"ui_message:{uid}:home")
+                message_id = getattr(query.message, "message_id", None) if query.message else None
+                if query.message and str(message_id) == str(current_id):
+                    await edit_query(query, failure_text, reply_markup=admin_menu())
+                else:
+                    await upsert_admin_dashboard(uid, failure_text, admin_menu())
+            elif query.message:
+                await edit_query(query, failure_text, reply_markup=main_menu(uid))
             else:
-                await send_ui_message(uid, "<h2>ACTION NOT COMPLETED</h2><p>Return to the bot and try again.</p>",
-                                      reply_markup=main_menu(uid) if not is_admin(uid) else admin_menu())
+                await send_ui_message(uid, failure_text, reply_markup=main_menu(uid))
         except Exception:
             log.exception("Could not display button-action failure to user %s", query.from_user.id)
         try:
