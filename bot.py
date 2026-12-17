@@ -789,10 +789,22 @@ async def delete_message_tracked(context, chat_id, message_id, reason):
                 db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
                 db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
             return True
+        if reason.startswith("review:"):
+            with db.transaction():
+                db.execute(
+                    "UPDATE deletion_tasks SET reason=?,next_attempt_at=? WHERE chat_id=? AND message_id=?",
+                    (reason, now(), chat_id, message_id),
+                )
         enqueue_deletion(chat_id, message_id, reason)
         log.warning("Deletion queued for retry (%s/%s): %s", chat_id, message_id, exc)
         return False
     except TelegramError as exc:
+        if reason.startswith("review:"):
+            with db.transaction():
+                db.execute(
+                    "UPDATE deletion_tasks SET reason=?,next_attempt_at=? WHERE chat_id=? AND message_id=?",
+                    (reason, now(), chat_id, message_id),
+                )
         enqueue_deletion(chat_id, message_id, reason)
         log.warning("Deletion queued for retry (%s/%s): %s", chat_id, message_id, exc)
         return False
