@@ -1187,6 +1187,15 @@ async def replace_user_dashboard(chat_id, uid, html, reply_markup=None):
 
 async def deliver_user_status_notice(uid, status):
     """Use the canonical applicant dashboard as the ban/reinstatement notification."""
+    notice_key = f"user_status_notice:{uid}:{status}"
+    if status == "banned" and get_status(uid) != "banned":
+        db.execute("DELETE FROM settings WHERE key=?", (notice_key,))
+        db.commit()
+        return False
+    if status == "reinstated" and get_status(uid) != "new":
+        db.execute("DELETE FROM settings WHERE key=?", (notice_key,))
+        db.commit()
+        return False
     if status == "banned":
         html = (
             "<h2>ACCOUNT BANNED</h2>"
@@ -1194,8 +1203,6 @@ async def deliver_user_status_notice(uid, status):
         )
         markup = None
     elif status == "reinstated":
-        if get_status(uid) != "new":
-            return False
         html = (
             "<h2>ACCOUNT REINSTATED</h2>"
             "<p>Your ban has been lifted. You may now start a new verification application.</p>"
@@ -1206,7 +1213,6 @@ async def deliver_user_status_notice(uid, status):
     else:
         raise ValueError("Unsupported applicant status notification.")
 
-    notice_key = f"user_status_notice:{uid}:{status}"
     if get_setting(notice_key) in ("sent", "sending"):
         return False
     set_setting(notice_key, "sending")
@@ -2932,6 +2938,7 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
         if get_status(target_id) != "banned":
             return False
         db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:reinstated",))
+        db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:banned",))
         db.commit()
         # Keep admission closed while Telegram processes the unban. Once the
         # unban succeeds, reset the account to a clean new-applicant state.
