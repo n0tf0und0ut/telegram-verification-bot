@@ -21,7 +21,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, get_user, track_chat_message, set_setting, main_menu, rich_content, rich_reply_markup, record_deletion_failure, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, set_review_evidence, get_review_evidence, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message, handle_chat_member)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, get_user, track_chat_message, set_setting, main_menu, rich_content, rich_reply_markup, record_deletion_failure, retry_deletions, retry_community_removals, send_ui_message, deliver_user_status_notice, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, set_review_evidence, get_review_evidence, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message, handle_chat_member)
 
 
 def open_secondary_connection():
@@ -2432,6 +2432,81 @@ class CommunityRemovalFailureAlertTests(unittest.IsolatedAsyncioTestCase):
             db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
             db.execute("DELETE FROM users WHERE user_id=?", (uid,))
             db.commit()
+
+
+class ApplicantStatusNotificationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ban_notice_creates_dashboard_for_user_who_never_applied(self):
+        uid = 799997101
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
+        db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{uid}:home",))
+        set_user(uid, "banned")
+        with patch("bot.replace_user_dashboard", new=AsyncMock(return_value=1201)) as replace:
+            self.assertTrue(await deliver_user_status_notice(uid, "banned"))
+            self.assertFalse(await deliver_user_status_notice(uid, "banned"))
+        replace.assert_awaited_once()
+        self.assertEqual(replace.await_args.args[0:2], (uid, uid))
+        self.assertIn("permanently banned", replace.await_args.args[2])
+        self.assertIsNone(replace.await_args.args[3])
+        self.assertEqual(get_setting(f"user_status_notice:{uid}:banned"), "sent")
+        self.assertEqual(get_status(uid), "banned")
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
+        db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{uid}:home",))
+        db.commit()
+
+    async def test_reinstatement_notice_is_sent_for_user_with_no_application(self):
+        uid = 799997102
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
+        db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{uid}:home",))
+        set_user(uid, "new")
+        with patch("bot.replace_user_dashboard", new=AsyncMock(return_value=1202)) as replace:
+            self.assertTrue(await deliver_user_status_notice(uid, "reinstated"))
+        replace.assert_awaited_once()
+        self.assertEqual(replace.await_args.args[0:2], (uid, uid))
+        self.assertIn("ban has been lifted", replace.await_args.args[2])
+        labels = [button.text for row in replace.await_args.args[3].inline_keyboard for button in row]
+        self.assertEqual(labels, ["Start verification"])
+        self.assertEqual(get_setting(f"user_status_notice:{uid}:reinstated"), "sent")
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
+        db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{uid}:home",))
+        db.commit()
+
+    async def test_queued_unban_sends_reinstatement_only_after_telegram_confirms(self):
+        uid = 799997103
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
+        set_user(uid, "unbanning")
+        db.execute(
+            "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
+            "VALUES(?,0,?,?,'unban') ON CONFLICT(user_id) DO UPDATE SET "
+            "attempts=0,next_attempt_at=excluded.next_attempt_at,action='unban'",
+            (uid, now(), now()),
+        )
+        db.commit()
+
+        class FakeBot:
+            async def unban_chat_member(self, chat_id, target, only_if_banned=True):
+                return True
+
+        with patch("bot.replace_user_dashboard", new=AsyncMock(return_value=1203)) as replace:
+            await retry_community_removals(SimpleNamespace(bot=FakeBot()), only_user_id=uid)
+        self.assertEqual(get_status(uid), "new")
+        replace.assert_awaited_once()
+        self.assertIn("ban has been lifted", replace.await_args.args[2])
+        self.assertEqual(get_setting(f"user_status_notice:{uid}:reinstated"), "sent")
+        db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
+        db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{uid}:home",))
+        db.commit()
+
+    async def test_blocked_dashboard_has_no_applicant_actions(self):
+        from bot import main_menu
+        for uid, status in ((799997104, "banned"), (799997105, "unbanning")):
+            set_user(uid, status)
+            self.assertEqual(main_menu(uid).inline_keyboard, ())
+            db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
 
 
 if __name__ == "__main__":
