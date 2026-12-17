@@ -20,6 +20,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM community_removal_tasks WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM invite_links WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM audit_events WHERE target_id BETWEEN 880000 AND 880099")
+        db.execute("DELETE FROM settings WHERE key LIKE 'reapplication_ready_notified:8800%'")
         db.commit()
 
     async def test_member_selector_displays_names_not_numeric_ids(self):
@@ -52,6 +53,8 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
             (uid,),
         )
         db.commit()
+        pending_buttons = [button for row in main_menu(uid).inline_keyboard for button in row]
+        self.assertFalse(any(button.text == "Reapply for verification" for button in pending_buttons))
         query = SimpleNamespace(
             message=SimpleNamespace(chat=SimpleNamespace(id=uid), message_id=910),
             answer=AsyncMock(),
@@ -89,6 +92,20 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
             db.execute("SELECT COUNT(*) n FROM audit_events WHERE target_id=? AND event='reapplication_ready_notified'", (uid,)).fetchone()["n"],
             1,
         )
+
+    async def test_each_new_revocation_resets_the_notification_marker(self):
+        uid = 880018
+        set_user(uid, "approved")
+        set_setting(f"reapplication_ready_notified:{uid}", "previous-revocation")
+        context = SimpleNamespace(bot=SimpleNamespace(
+            ban_chat_member=AsyncMock(return_value=True),
+            unban_chat_member=AsyncMock(return_value=True),
+        ))
+        with patch("bot.delete_review_messages", new=AsyncMock()), \
+             patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 924})) as send:
+            await revoke_account(context, uid)
+        send.assert_awaited_once()
+        self.assertTrue(get_setting(f"reapplication_ready_notified:{uid}"))
 
     async def test_reapplication_notice_waits_for_cleanup_and_is_not_duplicated(self):
         uid = 880014
