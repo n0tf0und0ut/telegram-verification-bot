@@ -713,5 +713,26 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
 
 
+    async def test_legacy_cleanup_skips_uneditable_incoming_admin_message(self):
+        from bot import upsert_admin_dashboard
+        incoming_id = 998
+        track_chat_message(ADMIN_ID, incoming_id)
+        with patch("bot.telegram_api", new=AsyncMock(side_effect=TelegramError("message can't be edited"))) as api, \
+             patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 1005})) as send:
+            result = await upsert_admin_dashboard(ADMIN_ID, "Current dashboard", main_menu(ADMIN_ID))
+        self.assertEqual(result, 1005)
+        api.assert_awaited_once()
+        send.assert_awaited_once()
+        self.assertEqual(get_setting(f"ui_message:{ADMIN_ID}:home"), "1005")
+        self.assertIsNone(db.execute(
+            "SELECT id FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, incoming_id),
+        ).fetchone())
+        self.assertIsNotNone(db.execute(
+            "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, incoming_id),
+        ).fetchone())
+
+
 if __name__ == "__main__":
     unittest.main()
