@@ -2430,8 +2430,28 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=cancel_button())
         save_session(uid, "license", payload)
     elif action == "cancel":
-        clear_session(uid)
-        await edit_query(q, "<h2>VERIFICATION CANCELLED</h2><p>No application was submitted.</p>", reply_markup=main_menu(uid))
+        async with submission_lock(uid):
+            status = get_status(uid)
+            stage, _ = get_session(uid)
+            if status not in ("new", "expired"):
+                await edit_query(
+                    q,
+                    "<h2>REQUEST ALREADY RECORDED</h2><p>This application has already entered processing or received a decision. Use Application status for its current state.</p>",
+                    reply_markup=main_menu(uid),
+                )
+            elif not stage:
+                await edit_query(
+                    q,
+                    "<h2>NO ACTIVE VERIFICATION</h2><p>There is no application in progress to cancel.</p>",
+                    reply_markup=main_menu(uid),
+                )
+            else:
+                clear_session(uid)
+                await edit_query(
+                    q,
+                    "<h2>VERIFICATION CANCELLED</h2><p>No application was submitted.</p>",
+                    reply_markup=main_menu(uid),
+                )
     elif action == "status":
         status = get_status(uid)
         messages = {
