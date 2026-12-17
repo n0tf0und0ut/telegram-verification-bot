@@ -1168,7 +1168,11 @@ async def replace_user_dashboard(chat_id, uid, html, reply_markup=None):
         try:
             await disable_message_keyboard(chat_id, message_id)
         except TelegramError:
-            raise TelegramError("The previous applicant dashboard could not be safely disabled.") from None
+            # Preserve Telegram's original error so the delivery layer can
+            # distinguish permanent rejections (403/blocked chat) from transient
+            # failures. Replacing it with a generic message makes permanent
+            # failures retry forever.
+            raise
         try:
             await delete_message_api_tracked(chat_id, message_id, f"ui:{uid}:home")
         except TelegramError as exc:
@@ -1180,7 +1184,10 @@ async def replace_user_dashboard(chat_id, uid, html, reply_markup=None):
                 with db.transaction():
                     db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
                 return message_id
-            raise TelegramError("The previous applicant dashboard could not be removed; no duplicate was created.") from None
+            # Preserve the original Telegram rejection for classification by
+            # deliver_user_status_notice; do not turn a permanent 403 into a
+            # retryable generic failure.
+            raise
         db.execute("DELETE FROM settings WHERE key=?", (key,))
         db.commit()
     try:
