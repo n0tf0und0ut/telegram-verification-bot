@@ -639,5 +639,19 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_setting(f"ui_message:{ADMIN_ID}:home"), "1000")
 
 
+    async def test_late_callback_cannot_reactivate_replaced_dashboard(self):
+        from bot import edit_query
+        set_setting(f"ui_message:{ADMIN_ID}:home", "1002")
+        stale_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=1001),
+            data="admin:pending:0",
+        )
+        with patch("bot.edit_ui_message", new=AsyncMock()) as edit:
+            with self.assertRaisesRegex(TelegramError, "Stale admin dashboard"):
+                await edit_query(stale_query, "Late result", main_menu(ADMIN_ID))
+        edit.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()
