@@ -1893,7 +1893,8 @@ async def admin_callback(q, context, action, parts):
         remaining = db.execute("SELECT COUNT(*) n FROM deletion_tasks").fetchone()["n"]
         removals = db.execute("SELECT COUNT(*) n FROM community_removal_tasks").fetchone()["n"]
         exhausted = db.execute(
-            "SELECT id,message_id,reason FROM deletion_tasks WHERE attempts>=? AND reason LIKE 'review:%' ORDER BY id LIMIT 8",
+            "SELECT id,message_id,reason FROM deletion_tasks WHERE attempts>=? "
+            "AND POSITION('review:' IN reason)=1 ORDER BY id LIMIT 8",
             (MAX_DELETION_ATTEMPTS,),
         ).fetchall()
         ack_buttons = [[InlineKeyboardButton(
