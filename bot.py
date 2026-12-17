@@ -36,6 +36,7 @@ API_CLIENT = None
 ACCOUNT_ACTION_LOCK = None
 ACCOUNT_ACTION_LOCK_LOOP = None
 MAX_DELETION_ATTEMPTS = 12
+ADMIN_DASHBOARD_LOCK = asyncio.Lock()
 
 
 def local_community_date():
@@ -922,14 +923,35 @@ async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
         except TelegramError as exc:
             if "message is not modified" in str(exc).lower():
                 return int(existing)
-            log.info("Replacing stale UI message %s for %s", existing, key)
+            log.info("Retiring stale UI message %s for %s", existing, key)
+            # A replacement dashboard must never coexist with an old live keyboard.
+            # Disable its buttons first; if that cannot be confirmed, fail closed.
+            try:
+                await telegram_api("editMessageReplyMarkup", {
+                    "chat_id": chat_id, "message_id": int(existing),
+                    "reply_markup": {"inline_keyboard": []},
+                })
+            except TelegramError as disable_error:
+                if "message is not modified" not in str(disable_error).lower():
+                    enqueue_deletion(chat_id, int(existing), f"ui:{uid}:{purpose}")
+                    raise TelegramError(
+                        "The previous dashboard could not be safely disabled; refusing to create a duplicate."
+                    ) from None
             try:
                 await telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": int(existing)})
             except TelegramError:
+                # Its keyboard is already disabled, so a replacement cannot leave
+                # two actionable dashboards visible while deletion is retried.
                 enqueue_deletion(chat_id, int(existing), f"ui:{uid}:{purpose}")
     sent = await send_ui_message(chat_id, html, reply_markup)
     set_setting(key, sent["message_id"])
     return sent["message_id"]
+
+
+async def upsert_admin_dashboard(chat_id, html, reply_markup=None):
+    """Serialize all admin dashboard creation through one canonical message slot."""
+    async with ADMIN_DASHBOARD_LOCK:
+        return await upsert_ui_message(chat_id, ADMIN_ID, "home", html, reply_markup)
 
 
 def get_session(uid):
@@ -1115,6 +1137,8 @@ async def send_home(message, uid, edit=False):
         target = message.message if hasattr(message, "message") else message
         await edit_ui_message(target.chat.id, target.message_id, text, main_menu(uid))
         set_setting(f"ui_message:{uid}:home", target.message_id)
+    elif is_admin(uid):
+        await upsert_admin_dashboard(message.chat.id, text, main_menu(uid))
     else:
         await upsert_ui_message(message.chat.id, uid, "home", text, main_menu(uid))
 
@@ -1718,6 +1742,16 @@ async def admin_callback(q, context, action, parts):
     if not is_admin(uid):
         await q.answer("Not authorized.", show_alert=True)
         return
+    # Review-album decision buttons are separate case controls. Every other
+    # admin callback must originate from the one currently registered dashboard.
+    if action not in ("approve", "reject"):
+        current_id = get_setting(f"ui_message:{uid}:home")
+        message_id = getattr(q.message, "message_id", None) if q.message else None
+        if not current_id or str(message_id) != str(current_id):
+            await q.answer("This dashboard has been replaced. Open the current dashboard with /start.", show_alert=True)
+            if q.message and message_id:
+                await delete_message_tracked(context, uid, message_id, "stale_admin_dashboard")
+            return
     await q.answer()
     if action == "home":
         clear_session(uid)
@@ -1778,7 +1812,9 @@ async def admin_callback(q, context, action, parts):
             except TelegramError as exc:
                 log.warning("Could not notify rejected applicant %s: %s", applicant, exc)
             message = f"{member_label(applicant)}: REJECTED."
-        await send_ui_message(ADMIN_ID, message, admin_back())
+        # Decision controls may originate from a review album, not the dashboard.
+        # Reuse the canonical dashboard slot instead of sending another interface.
+        await upsert_admin_dashboard(ADMIN_ID, message, admin_menu())
     elif action == "unban_target":
         try:
             target = int(parts[2])
@@ -2463,7 +2499,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(uid):
         # Administrator actions are button-driven; typed identifiers are never accepted.
         clear_session(uid)
-        await send_ui_message(
+        await upsert_admin_dashboard(
             update.effective_chat.id,
             "<p>Use the dashboard buttons to select a person by name.</p>",
             admin_menu(),
