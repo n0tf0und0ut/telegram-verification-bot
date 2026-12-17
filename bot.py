@@ -914,6 +914,29 @@ async def retry_community_removals(context, limit=50, only_user_id=None):
         await notify_reapplication_ready(context, ready["user_id"])
 
 
+def complete_deletion_task(row):
+    """Atomically reconcile the outbox, chat index, and review references."""
+    with db.transaction():
+        db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+        db.execute(
+            "DELETE FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (row["chat_id"], row["message_id"]),
+        )
+        if row["reason"].startswith("review:"):
+            try:
+                applicant = int(row["reason"].split(":", 1)[1])
+                user_row = get_user(applicant)
+                if user_row:
+                    refs = json.loads(user_row["review_message_ids"] or "[]")
+                    refs = [mid for mid in refs if int(mid) != int(row["message_id"])]
+                    db.execute(
+                        "UPDATE users SET review_message_ids=? WHERE user_id=?",
+                        (json.dumps(refs), applicant),
+                    )
+            except (ValueError, TypeError, json.JSONDecodeError):
+                log.exception("Could not reconcile deleted review message %s", row["message_id"])
+
+
 async def retry_deletions(context, limit=100):
     rows = db.execute(
         "SELECT id,chat_id,message_id,reason,attempts FROM deletion_tasks "
@@ -924,60 +947,15 @@ async def retry_deletions(context, limit=100):
     for row in rows:
         try:
             await context.bot.delete_message(chat_id=row["chat_id"], message_id=row["message_id"])
-            db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
-            db.execute(
-                "DELETE FROM chat_messages WHERE chat_id=? AND message_id=?",
-                (row["chat_id"], row["message_id"]),
-            )
-            if row["reason"].startswith("review:"):
-                try:
-                    applicant = int(row["reason"].split(":", 1)[1])
-                    user_row = get_user(applicant)
-                    if user_row:
-                        refs = json.loads(user_row["review_message_ids"] or "[]")
-                        refs = [mid for mid in refs if mid != row["message_id"]]
-                        db.execute("UPDATE users SET review_message_ids=? WHERE user_id=?", (json.dumps(refs), applicant))
-                except (ValueError, TypeError, json.JSONDecodeError):
-                    log.exception("Could not reconcile deleted review message %s", row["message_id"])
         except BadRequest as exc:
-            if "message to delete not found" in str(exc).lower() or "message not found" in str(exc).lower():
-                db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
-                db.execute(
-                    "DELETE FROM chat_messages WHERE chat_id=? AND message_id=?",
-                    (row["chat_id"], row["message_id"]),
-                )
-                if row["reason"].startswith("review:"):
-                    try:
-                        applicant = int(row["reason"].split(":", 1)[1])
-                        user_row = get_user(applicant)
-                        if user_row:
-                            refs = json.loads(user_row["review_message_ids"] or "[]")
-                            refs = [mid for mid in refs if mid != row["message_id"]]
-                            db.execute(
-                                "UPDATE users SET review_message_ids=? WHERE user_id=?",
-                                (json.dumps(refs), applicant),
-                            )
-                    except (ValueError, TypeError, json.JSONDecodeError):
-                        log.exception("Could not reconcile missing review message %s", row["message_id"])
-            else:
+            lowered = str(exc).lower()
+            if "message to delete not found" in lowered or "message not found" in lowered:
+                complete_deletion_task(row)
+                continue
+            with db.transaction():
                 record_deletion_failure(row, exc)
-                if row["reason"] == "applicant_identity_upload" and (
-                    "48 hours" in str(exc).lower() or "48-hour" in str(exc).lower()
-                ):
-                    try:
-                        await send_ui_message(
-                            row["chat_id"],
-                            "<h2>PRIVACY ACTION REQUIRED</h2>"
-                            "<p>Telegram no longer allows the bot to delete one of your older ID or selfie messages. "
-                            "Please delete that upload manually from this private chat.</p>"
-                            "<p>Your verification status is unchanged.</p>",
-                        )
-                    except TelegramError:
-                        log.exception("Could not notify applicant %s about an old identity upload", row["chat_id"])
-        except TelegramError as exc:
-            record_deletion_failure(row, exc)
             if row["reason"] == "applicant_identity_upload" and (
-                "48 hours" in str(exc).lower() or "48-hour" in str(exc).lower()
+                "48 hours" in lowered or "48-hour" in lowered
             ):
                 try:
                     await send_ui_message(
@@ -989,7 +967,25 @@ async def retry_deletions(context, limit=100):
                     )
                 except TelegramError:
                     log.exception("Could not notify applicant %s about an old identity upload", row["chat_id"])
-    db.commit()
+        except TelegramError as exc:
+            lowered = str(exc).lower()
+            with db.transaction():
+                record_deletion_failure(row, exc)
+            if row["reason"] == "applicant_identity_upload" and (
+                "48 hours" in lowered or "48-hour" in lowered
+            ):
+                try:
+                    await send_ui_message(
+                        row["chat_id"],
+                        "<h2>PRIVACY ACTION REQUIRED</h2>"
+                        "<p>Telegram no longer allows the bot to delete one of your older ID or selfie messages. "
+                        "Please delete that upload manually from this private chat.</p>"
+                        "<p>Your verification status is unchanged.</p>",
+                    )
+                except TelegramError:
+                    log.exception("Could not notify applicant %s about an old identity upload", row["chat_id"])
+        else:
+            complete_deletion_task(row)
 
 
 def record_deletion_failure(row, error):
