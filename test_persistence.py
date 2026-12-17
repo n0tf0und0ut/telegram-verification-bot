@@ -48,7 +48,8 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("driver's license", text)
         self.assertIn("selfie", text)
         self.assertIn("manual review", text)
-        self.assertIn("not end-to-end encrypted", text)
+        self.assertIn("Your materials go directly to the administrator for manual review.", text)
+        self.assertNotIn("encrypt", text.lower())
         self.assertNotIn("authenticity", text)
         self.assertNotIn("liveness", text)
 
