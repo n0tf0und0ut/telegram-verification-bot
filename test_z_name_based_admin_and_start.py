@@ -18,6 +18,7 @@ from bot import (
 class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         db.execute("DELETE FROM user_profiles WHERE user_id BETWEEN 880000 AND 880099")
+        db.execute("DELETE FROM review_evidence WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM users WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM sessions WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM community_removal_tasks WHERE user_id BETWEEN 880000 AND 880099")
