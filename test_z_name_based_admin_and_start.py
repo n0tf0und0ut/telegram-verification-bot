@@ -495,8 +495,10 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
             effective_message=message,
         )
         context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(return_value=True)), args=[])
+        set_setting("admin_dashboard_cleanup_v1", "done")
         with patch("bot.telegram_api", new=AsyncMock(return_value=True)) as api, \
-             patch("bot.send_home", new=AsyncMock()) as home:
+             patch("bot.edit_ui_message", new=AsyncMock()) as edit, \
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
             await start(update, context)
         api.assert_awaited_once()
         self.assertEqual(api.await_args.args[0], "editMessageReplyMarkup")
@@ -504,7 +506,9 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.await_args.args[1]["reply_markup"], {"inline_keyboard": []})
         context.bot.delete_message.assert_awaited_once_with(chat_id=ADMIN_ID, message_id=988)
         self.assertEqual(get_setting(f"ui_message:{ADMIN_ID}:home"), "987")
-        home.assert_awaited_once_with(message, ADMIN_ID)
+        edit.assert_awaited_once()
+        self.assertEqual(edit.await_args.args[0:2], (ADMIN_ID, 987))
+        send.assert_not_awaited()
 
 
     async def test_first_dashboard_refresh_removes_legacy_button_interfaces_but_preserves_review_albums(self):
