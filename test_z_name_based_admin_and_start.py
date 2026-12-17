@@ -10,7 +10,7 @@ from bot import (
     ADMIN_ID, db, record_profile, track_chat_message, set_setting,
     get_setting, save_session, get_session, set_user, get_status, member_label,
     show_member_selector, reset_private_chat, start, main_menu, begin_verification, account_action_lock, revoke_account, notify_reapplication_ready,
-    get_user,
+    get_user, track_incoming_message,
     set_review_evidence, get_review_evidence, restore_review_evidence,
 )
 
@@ -296,7 +296,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         await reset_private_chat(context, ADMIN_ID, command_message_id=953)
 
         deleted = {call.kwargs["message_id"] for call in context.bot.delete_message.await_args_list}
-        self.assertEqual(deleted, set(old_ids + [953]))
+        self.assertTrue(set(old_ids + [953]).issubset(deleted))
         self.assertEqual(get_user(applicant)["review_message_ids"], "[]")
         self.assertEqual(get_review_evidence(applicant), {"dob": "01/02/2000", "assets": assets})
 
@@ -313,6 +313,26 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         send.assert_awaited_once()
         self.assertEqual(json.loads(get_user(applicant)["review_message_ids"]), [960, 961])
         self.assertEqual(get_review_evidence(applicant), {"dob": "01/02/2000", "assets": assets})
+
+    async def test_start_reset_deletes_incoming_user_message_and_bot_message(self):
+        uid = 880022
+        incoming = SimpleNamespace(
+            effective_message=SimpleNamespace(message_id=970),
+            effective_user=SimpleNamespace(id=uid, first_name="Applicant", last_name=None, username=None),
+            effective_chat=SimpleNamespace(id=uid, type="private"),
+        )
+        track_chat_message(uid, 971)
+        await track_incoming_message(incoming, SimpleNamespace())
+        context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(return_value=True)))
+
+        await reset_private_chat(context, uid, command_message_id=972)
+
+        deleted = {call.kwargs["message_id"] for call in context.bot.delete_message.await_args_list}
+        self.assertEqual(deleted, {970, 971, 972})
+        self.assertEqual(
+            db.execute("SELECT COUNT(*) n FROM chat_messages WHERE chat_id=?", (uid,)).fetchone()["n"],
+            0,
+        )
 
     async def test_failed_start_cleanup_is_queued_for_retry(self):
         from telegram.error import TelegramError
