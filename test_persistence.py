@@ -745,6 +745,7 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         failed_context = SimpleNamespace(bot=FailingBot())
         success_context = SimpleNamespace(bot=WorkingBot())
+        track_chat_message(chat_id, message_id)
         result = await delete_message_tracked(
             failed_context, chat_id, message_id, "test-retry"
         )
@@ -764,6 +765,10 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
             ).fetchone()["n"],
             0,
         )
+        self.assertIsNone(db.execute(
+            "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone())
 
     async def test_already_missing_message_clears_tracking_without_retry(self):
         chat_id, message_id = 10002, 987656
