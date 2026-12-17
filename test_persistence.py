@@ -2755,6 +2755,27 @@ class ApplicantStatusNotificationTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
 
+    async def test_permanent_dashboard_replacement_rejections_are_terminal(self):
+        # A permanent rejection can occur while disabling or deleting an
+        # existing dashboard, before sendMessage is attempted. Both paths must
+        # preserve Telegram's Forbidden error for terminal classification.
+        for uid, failing_step in ((799997117, "disable"), (799997118, "delete")):
+            set_user(uid, "banned")
+            set_setting(f"user_status_notice:{uid}:banned", "pending")
+            set_setting(f"ui_message:{uid}:home", "1601")
+            permanent_error = TelegramError("Forbidden: bot was blocked by the user")
+            with patch("bot.disable_message_keyboard", new=AsyncMock(
+                side_effect=permanent_error if failing_step == "disable" else None
+            )), patch("bot.delete_message_api_tracked", new=AsyncMock(
+                side_effect=permanent_error if failing_step == "delete" else None
+            )), patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 1602})):
+                self.assertFalse(await deliver_user_status_notice(uid, "banned"))
+            self.assertEqual(get_setting(f"user_status_notice:{uid}:banned"), "undeliverable")
+            db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
+            db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{uid}:home",))
+        db.commit()
+
     async def test_status_notification_reuses_dashboard_when_telegram_48_hour_limit_blocks_delete(self):
         uid = 799997107
         old_id = 1303
