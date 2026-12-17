@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 
 # Isolate the bot's module-level SQLite connection from any real deployment data.
 _TEST_DIR = tempfile.TemporaryDirectory()
