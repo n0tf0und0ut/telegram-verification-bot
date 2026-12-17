@@ -2738,112 +2738,172 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     uid = update.effective_user.id
     if is_admin(uid):
         return
+
     await delete_message_tracked(context, uid, update.message.message_id, "applicant_identity_upload")
-    stage, payload = get_session(uid)
-    if get_status(uid) not in ("new", "expired"):
-        await send_ui_message(uid, "<h2>REQUEST ALREADY RECORDED</h2><p>Your account already has an application or decision on file.</p>", reply_markup=main_menu(uid))
-        return
-    if stage not in ("license", "selfie"):
-        await send_ui_message(update.effective_chat.id, "<p>Use the buttons below to begin verification.</p>", reply_markup=main_menu(uid))
-        return
-    # Revalidate every resumed upload session against the current 21+ rule.
-    # Legacy sessions used YYYY-MM-DD and are intentionally invalidated so they
-    # cannot bypass the new age gate after an upgrade.
-    if not session_dob_is_eligible(payload.get("dob"), local_community_date()):
-        clear_session(uid)
-        await send_ui_message(
-            uid,
-            "<h2>VERIFICATION UPDATE</h2><p>Age requirements have changed. Restart verification and select your date of birth again.</p>",
-            reply_markup=main_menu(uid),
-        )
-        return
-    if stage == "license":
-        payload["license_file"] = file_ref
-        await edit_prompt(
-            context, uid, payload,
-            "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>"
-            "Tap the attachment icon (📎), select Gallery or Photos, and upload a clear selfie showing your face. "
-            "</p><footer>Send as a photo or image file to preserve original quality.</footer>",
-            cancel_button())
-        save_session(uid, "selfie", payload)
-        return
-    license_file = payload.get("license_file")
-    if not license_file and payload.get("license_file_id"):
-        license_file = {"kind": "photo", "file_id": payload["license_file_id"]}
-    dob = payload.get("dob")
-    if not license_file or not dob:
-        clear_session(uid)
-        await send_ui_message(uid, "<h2>SESSION INCOMPLETE</h2><p>Start again from the main screen.</p>", reply_markup=main_menu(uid))
-        return
-    # Ensure first-time applicants have a row before the compare-and-set.
-    if not get_user(uid):
-        set_user(uid, "new")
-    # Reserve submission before the external album send. A repeated final upload
-    # cannot create a second review record while Telegram is processing.
-    # Only an account that is still new/expired may reserve submission.
-    # Never derive the expected state from a fresh read: that can turn a
-    # concurrent approval/pending state into an unintended submitting state.
-    reserved = transition_user(uid, "new", "submitting")
-    if not reserved:
-        reserved = transition_user(uid, "expired", "submitting")
-    if not reserved:
-        await send_ui_message(uid, "<h2>REQUEST ALREADY RECORDED</h2><p>Your submission is already being processed.</p>", reply_markup=main_menu(uid))
-        return
-    user = update.effective_user
-    username = "@" + user.username if user.username else "(no username)"
-    review_ids = []
-    try:
-        record_profile(user)
-        review_html = (
-            "<b>NEW APPLICATION</b>\n"
-            + "CASE ID · <code>" + str(uid) + "</code>\n"
-            + escape(user.full_name) + "\n"
-            + escape(username) + "\n"
-            + "DOB · <code>" + escape(dob) + "</code>\n"
-            + "<i>Manual review only · authenticity and liveness are not verified.</i>"
-        )
-        caption, caption_entities = rich_content(review_html)
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}"),
-             InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
-        ])
-        set_review_evidence(uid, dob, (license_file, file_ref))
-        review_ids.extend(await send_review_album(
-            ADMIN_ID, (license_file, file_ref), caption, caption_entities, keyboard
-        ))
-        # Persist Telegram IDs while still submitting so crash recovery can
-        # enqueue deletion of a completed album before resetting the state.
-        db.execute(
-            "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=? AND status='submitting'",
-            (json.dumps(review_ids), now(), uid),
-        )
-        db.commit()
-        if not transition_user(uid, "submitting", "pending", review_ids):
-            # A concurrent withdrawal or state change won. Remove the review
-            # material rather than resurrecting the application.
+
+    async with submission_lock(uid):
+        status = get_status(uid)
+        stage, payload = get_session(uid)
+        if status not in ("new", "expired"):
+            await send_ui_message(
+                uid,
+                "<h2>REQUEST ALREADY RECORDED</h2><p>Your account already has an application or decision on file.</p>",
+                reply_markup=main_menu(uid),
+            )
+            return
+        if stage not in ("license", "selfie"):
+            await send_ui_message(
+                uid,
+                "<p>Use the buttons below to begin verification.</p>",
+                reply_markup=main_menu(uid),
+            )
+            return
+        if not session_dob_is_eligible(payload.get("dob"), local_community_date()):
+            clear_session(uid)
+            await send_ui_message(
+                uid,
+                "<h2>VERIFICATION UPDATE</h2><p>Age requirements have changed. Restart verification and select your date of birth again.</p>",
+                reply_markup=main_menu(uid),
+            )
+            return
+
+        if stage == "license":
+            payload["license_file"] = file_ref
+            # Persist the new stage before updating Telegram so a transient edit
+            # failure cannot leave the applicant's saved state one step behind.
+            save_session(uid, "selfie", payload)
+            await edit_prompt(
+                context,
+                uid,
+                payload,
+                "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>"
+                "Tap the attachment icon (📎), select Gallery or Photos, and upload a clear selfie showing your face. "
+                "</p><footer>Send as a photo or image file to preserve original quality.</footer>",
+                cancel_button(),
+            )
+            return
+
+        license_file = payload.get("license_file")
+        if not license_file and payload.get("license_file_id"):
+            license_file = {"kind": "photo", "file_id": payload["license_file_id"]}
+        dob = payload.get("dob")
+        if not license_file or not dob:
+            clear_session(uid)
+            await send_ui_message(
+                uid,
+                "<h2>SESSION INCOMPLETE</h2><p>Start again from the main screen.</p>",
+                reply_markup=main_menu(uid),
+            )
+            return
+
+        # Ensure first-time applicants have a row before the compare-and-set.
+        if not get_user(uid):
+            set_user(uid, "new")
+
+        # Reserve and complete this applicant's submission under a per-user lock.
+        # Recovery and cancellation use the same lock, so they cannot mistake a
+        # live Telegram upload for a crashed worker or cancel half a submission.
+        reserved = transition_user(uid, "new", "submitting")
+        if not reserved:
+            reserved = transition_user(uid, "expired", "submitting")
+        if not reserved:
+            await send_ui_message(
+                uid,
+                "<h2>REQUEST ALREADY RECORDED</h2><p>Your submission is already being processed.</p>",
+                reply_markup=main_menu(uid),
+            )
+            return
+
+        user = update.effective_user
+        username = "@" + user.username if user.username else "(no username)"
+        review_ids = []
+        try:
+            record_profile(user)
+            review_html = (
+                "<b>NEW APPLICATION</b>\n"
+                + "CASE ID · <code>" + str(uid) + "</code>\n"
+                + escape(user.full_name) + "\n"
+                + escape(username) + "\n"
+                + "DOB · <code>" + escape(dob) + "</code>\n"
+                + "<i>Manual review only · authenticity and liveness are not verified.</i>"
+            )
+            caption, caption_entities = rich_content(review_html)
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}"),
+                 InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
+            ])
+            set_review_evidence(uid, dob, (license_file, file_ref))
+            review_ids.extend(await send_review_album(
+                ADMIN_ID, (license_file, file_ref), caption, caption_entities, keyboard
+            ))
+            # Persist Telegram IDs while still submitting so crash recovery can
+            # enqueue deletion of a completed album before resetting the state.
+            db.execute(
+                "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=? AND status='submitting'",
+                (json.dumps(review_ids), now(), uid),
+            )
+            db.commit()
+            if not transition_user(uid, "submitting", "pending", review_ids):
+                # A concurrent withdrawal or state change won. Remove the review
+                # material rather than resurrecting the application.
+                for mid in review_ids:
+                    await delete_message_tracked(context, ADMIN_ID, mid, f"review:{uid}")
+                clear_review_evidence(uid)
+                clear_session(uid)
+                return
+            clear_session(uid)
+            try:
+                audit(uid, uid, "application_submitted")
+            except Exception:
+                # The pending state and review evidence are already committed.
+                log.exception("Application %s is pending but its audit event failed", uid)
+        except Exception:
+            # Once pending is committed, never roll back or delete its review
+            # album because a later notification/audit operation failed.
+            if get_status(uid) == "pending":
+                clear_session(uid)
+                log.exception("Application %s is pending; post-submit processing failed", uid)
+                return
+            log.exception("Could not submit review for applicant %s", uid)
             for mid in review_ids:
-                await delete_message_tracked(context, ADMIN_ID, mid, f"review:{uid}")
+                await delete_message_tracked(context, ADMIN_ID, mid, f"failed_submission:{uid}")
+            transition_user(uid, "submitting", "new")
             clear_review_evidence(uid)
             clear_session(uid)
+            try:
+                await send_ui_message(
+                    uid,
+                    "<h2>SUBMISSION NOT SENT</h2><p>Your application was not recorded. Please try again later.</p>",
+                    reply_markup=main_menu(uid),
+                )
+            except Exception:
+                log.exception("Could not notify applicant %s that submission failed", uid)
             return
-        clear_session(uid)
-        audit(uid, uid, "application_submitted")
+
+    # Applicant confirmation is deliberately outside the submission critical
+    # section. Failure to edit the old prompt must not roll back a pending case.
+    try:
         await edit_prompt(
-            context, uid, payload,
+            context,
+            uid,
+            payload,
             "<h2>REQUEST RECEIVED</h2>"
             "<p>Your materials are with the administrator for review.</p>"
             "<footer>You will receive a message when a decision is made.</footer>",
-            main_menu(uid))
+            main_menu(uid),
+        )
     except Exception:
-        log.exception("Could not submit review for applicant %s", uid)
-        for mid in review_ids:
-            await delete_message_tracked(context, ADMIN_ID, mid, f"failed_submission:{uid}")
-        transition_user(uid, "submitting", "new")
-        clear_review_evidence(uid)
-        await edit_prompt(
-            context, uid, payload,
-            "<h2>SUBMISSION NOT SENT</h2><p>Your application was not recorded. Please try again later.</p>",
-            main_menu(uid))
+        log.exception("Application %s is pending but its confirmation prompt could not be updated", uid)
+        try:
+            await upsert_ui_message(
+                uid,
+                uid,
+                "home",
+                "<h2>REQUEST RECEIVED</h2><p>Your materials are with the administrator for review.</p>",
+                main_menu(uid),
+            )
+        except Exception:
+            log.exception("Could not send fallback submission confirmation to applicant %s", uid)
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
