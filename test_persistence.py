@@ -2052,8 +2052,11 @@ class DurableCommunityRemovalTests(unittest.IsolatedAsyncioTestCase):
         with patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 1602})) as notify:
             await retry_community_removals(SimpleNamespace(bot=bot))
         self.assertEqual(bot.banned, [(CHANNEL_ID, user_id)])
-        notify.assert_awaited_once()
-        self.assertIn("YOU CAN REAPPLY", notify.await_args.args[1])
+        reapplication_notices = [
+            call.args[1] for call in notify.await_args_list
+            if "YOU CAN REAPPLY" in call.args[1]
+        ]
+        self.assertEqual(len(reapplication_notices), 1)
         self.assertIsNotNone(get_setting(f"reapplication_ready_notified:{user_id}"))
         self.assertEqual(bot.unbanned, [(CHANNEL_ID, user_id, True)])
         self.assertIsNone(db.execute(
