@@ -571,5 +571,35 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
 
 
+    async def test_admin_start_preserves_review_cleanup_reference_when_telegram_refuses_old_deletion(self):
+        from bot import reset_private_chat
+        applicant = 880033
+        old_ids = [996, 997]
+        set_user(applicant, "pending", review_ids=old_ids)
+        for message_id in old_ids:
+            track_chat_message(ADMIN_ID, message_id)
+
+        async def delete_message(chat_id, message_id):
+            if message_id in old_ids:
+                raise TelegramError("Message can't be deleted for more than 48 hours")
+            return True
+
+        context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(side_effect=delete_message)))
+        await reset_private_chat(context, ADMIN_ID, command_message_id=998)
+
+        self.assertEqual(json.loads(get_user(applicant)["review_message_ids"]), old_ids)
+        for message_id in old_ids:
+            task = db.execute(
+                "SELECT reason,attempts FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                (ADMIN_ID, message_id),
+            ).fetchone()
+            self.assertEqual(task["reason"], f"review:{applicant}")
+            self.assertEqual(task["attempts"], 0)
+            self.assertIsNotNone(db.execute(
+                "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+                (ADMIN_ID, message_id),
+            ).fetchone())
+
+
 if __name__ == "__main__":
     unittest.main()
