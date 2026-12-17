@@ -375,5 +375,61 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(member_label(target), "Grace Hopper · @grace")
 
 
+    async def test_admin_text_reuses_the_single_dashboard_instead_of_sending_another(self):
+        from bot import handle_text
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=ADMIN_ID, type="private"),
+            effective_user=SimpleNamespace(id=ADMIN_ID, first_name="Admin", last_name=None, username="admin"),
+            effective_message=SimpleNamespace(message_id=980),
+        )
+        with patch("bot.upsert_admin_dashboard", new=AsyncMock(return_value=981)) as upsert, \\
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            await handle_text(update, SimpleNamespace())
+        upsert.assert_awaited_once()
+        self.assertEqual(upsert.await_args.args[0], ADMIN_ID)
+        self.assertEqual(upsert.await_args.args[2], main_menu(ADMIN_ID))
+        send.assert_not_awaited()
+
+    async def test_stale_admin_dashboard_buttons_are_rejected_and_message_removed(self):
+        from bot import admin_callback
+        set_setting(f"ui_message:{ADMIN_ID}:home", "982")
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=981),
+            answer=AsyncMock(),
+        )
+        context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(return_value=True)))
+        with patch("bot.show_pending", new=AsyncMock()) as pending:
+            await admin_callback(query, context, "pending", ["admin", "pending", "0"])
+        query.answer.assert_awaited_once()
+        self.assertTrue(query.answer.await_args.kwargs.get("show_alert"))
+        self.assertIn("replaced", query.answer.await_args.args[0])
+        context.bot.delete_message.assert_awaited_once_with(chat_id=ADMIN_ID, message_id=981)
+        pending.assert_not_awaited()
+
+    async def test_approval_result_reuses_dashboard_instead_of_creating_second_button_message(self):
+        from bot import admin_callback
+        applicant = 880031
+        set_user(applicant, "pending")
+        set_setting(f"ui_message:{ADMIN_ID}:home", "983")
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=983),
+            answer=AsyncMock(),
+        )
+        context = SimpleNamespace()
+        with patch("bot.delete_review_messages", new=AsyncMock()), \\
+             patch("bot.clear_review_evidence", new=AsyncMock()), \\
+             patch("bot.send_invitation", new=AsyncMock(return_value="sent")), \\
+             patch("bot.upsert_admin_dashboard", new=AsyncMock(return_value=983)) as dashboard, \\
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            await admin_callback(query, context, "approve", ["admin", "approve", str(applicant)])
+        dashboard.assert_awaited_once()
+        self.assertEqual(dashboard.await_args.args[0], ADMIN_ID)
+        self.assertIn("APPROVED", dashboard.await_args.args[1])
+        send.assert_not_awaited()
+        self.assertEqual(get_status(applicant), "approved")
+
+
 if __name__ == "__main__":
     unittest.main()
