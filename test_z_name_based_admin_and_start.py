@@ -442,8 +442,8 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
             if method == "deleteMessage":
                 raise TelegramError("temporary delete failure")
             return True
-        with patch("bot.edit_ui_message", new=AsyncMock(side_effect=TelegramError("message cannot be edited"))), \\
-             patch("bot.telegram_api", new=AsyncMock(side_effect=api)), \\
+        with patch("bot.edit_ui_message", new=AsyncMock(side_effect=TelegramError("message cannot be edited"))), \
+             patch("bot.telegram_api", new=AsyncMock(side_effect=api)), \
              patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 985})) as send:
             result = await upsert_ui_message(ADMIN_ID, ADMIN_ID, "home", "New dashboard", main_menu(ADMIN_ID))
         self.assertEqual(result, 985)
@@ -459,8 +459,8 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         from telegram.error import TelegramError
         key = f"ui_message:{ADMIN_ID}:home"
         set_setting(key, "986")
-        with patch("bot.edit_ui_message", new=AsyncMock(side_effect=TelegramError("message cannot be edited"))), \\
-             patch("bot.telegram_api", new=AsyncMock(side_effect=TelegramError("network unavailable"))), \\
+        with patch("bot.edit_ui_message", new=AsyncMock(side_effect=TelegramError("message cannot be edited"))), \
+             patch("bot.telegram_api", new=AsyncMock(side_effect=TelegramError("network unavailable"))), \
              patch("bot.send_ui_message", new=AsyncMock()) as send:
             with self.assertRaises(TelegramError):
                 await upsert_ui_message(ADMIN_ID, ADMIN_ID, "home", "New dashboard", main_menu(ADMIN_ID))
