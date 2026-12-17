@@ -2646,6 +2646,7 @@ async def expire_pending_applications(context, days=1):
         uid = stale["user_id"]
         recovered = False
         recovered_album_ids = False
+        recovered_evidence = False
         # Reconcile any album whose Telegram send completed before a worker crash.
         with db.transaction():
             row = db.execute(
@@ -2674,6 +2675,7 @@ async def expire_pending_applications(context, days=1):
                     db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
                     recovered = True
                     recovered_album_ids = True
+                    recovered_evidence = bool(evidence)
                     recovery_event = "submission_recovered_for_admin_review"
             elif evidence:
                 # The Telegram send may have completed just before the worker
@@ -2703,10 +2705,15 @@ async def expire_pending_applications(context, days=1):
             audit(ADMIN_ID, uid, recovery_event)
             if recovery_event == "submission_recovered_for_admin_review":
                 try:
-                    if recovered_album_ids:
+                    if recovered_album_ids and recovered_evidence:
                         detail = (
                             "The original review album and its stored evidence were preserved. "
                             "Continue reviewing that existing album; do not restore a duplicate."
+                        )
+                    elif recovered_album_ids:
+                        detail = (
+                            "The original review album was preserved, but its database evidence record "
+                            "is missing. Inspect the existing Telegram album; do not restore a duplicate."
                         )
                     else:
                         detail = (
