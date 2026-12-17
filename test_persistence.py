@@ -2597,6 +2597,22 @@ class ApplicantStatusNotificationTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
         db.commit()
 
+    async def test_permanently_undeliverable_notice_is_not_retried_each_sweep(self):
+        uid = 799997116
+        set_user(uid, "banned")
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
+        permanent_error = TelegramError("Forbidden: bot can't initiate conversation with a user")
+        with patch("bot.replace_user_dashboard", new=AsyncMock(side_effect=permanent_error)) as replace:
+            self.assertFalse(await deliver_user_status_notice(uid, "banned"))
+            self.assertEqual(get_setting(f"user_status_notice:{uid}:banned"), "undeliverable")
+            await retry_pending_user_status_notices()
+            await retry_pending_user_status_notices()
+        replace.assert_awaited_once()
+        self.assertEqual(get_setting(f"user_status_notice:{uid}:banned"), "undeliverable")
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
+        db.commit()
+
     async def test_ambiguous_telegram_send_is_not_automatically_duplicated(self):
         uid = 799997113
         set_user(uid, "banned")
@@ -2617,10 +2633,12 @@ class ApplicantStatusNotificationTests(unittest.IsolatedAsyncioTestCase):
         uid = 799997112
         set_user(uid, "new")
         set_setting(f"user_status_notice:{uid}:banned", "pending")
+        set_setting(f"user_status_notice:{uid}:reinstated", "sent")
         with patch("bot.replace_user_dashboard", new=AsyncMock()) as replace:
             await retry_pending_user_status_notices()
         replace.assert_not_awaited()
         self.assertIsNone(get_setting(f"user_status_notice:{uid}:banned"))
+        self.assertEqual(get_setting(f"user_status_notice:{uid}:reinstated"), "sent")
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
 
