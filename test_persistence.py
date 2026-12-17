@@ -2441,7 +2441,7 @@ class CommunityRemovalFailureAlertTests(unittest.IsolatedAsyncioTestCase):
 class ApplicantStatusNotificationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         # Isolate the global notice outbox from earlier test classes.
-        db.execute("DELETE FROM settings WHERE key LIKE 'user_status_notice:%'")
+        db.execute("DELETE FROM settings WHERE key LIKE ?", ("user_status_notice:%",))
         db.commit()
 
     async def test_ban_notice_creates_dashboard_for_user_who_never_applied(self):
