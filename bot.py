@@ -2975,63 +2975,64 @@ async def expire_pending_applications(context, days=1):
     ).fetchall()
     for stale in stale_submissions:
         uid = stale["user_id"]
-        recovered = False
-        recovered_album_ids = False
-        recovered_evidence = False
-        # Reconcile any album whose Telegram send completed before a worker crash.
-        with db.transaction():
-            row = db.execute(
-                "SELECT review_message_ids FROM users WHERE user_id=? AND status='submitting'",
-                (uid,),
-            ).fetchone()
-            if not row:
-                continue
-            try:
-                ids = json.loads(row["review_message_ids"] or "[]")
-            except (TypeError, json.JSONDecodeError):
-                ids = []
-            evidence = db.execute(
-                "SELECT 1 FROM review_evidence WHERE user_id=?", (uid,)
-            ).fetchone()
-            if ids:
-                # The album IDs were committed before the worker crashed. Keep
-                # the delivered review album and evidence; deleting either here
-                # would silently discard a successfully submitted application.
-                changed = db.execute(
-                    "UPDATE users SET status='pending',updated_at=? "
-                    "WHERE user_id=? AND status='submitting'",
-                    (now(), uid),
-                ).rowcount
-                if changed == 1:
-                    db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-                    recovered = True
-                    recovered_album_ids = True
-                    recovered_evidence = bool(evidence)
-                    recovery_event = "submission_recovered_for_admin_review"
-            elif evidence:
-                # The Telegram send may have completed just before the worker
-                # died, but its message IDs were not committed. Preserve the
-                # evidence and move the case to pending so an admin can restore
-                # the review album instead of silently losing the application.
-                changed = db.execute(
-                    "UPDATE users SET status='pending',review_message_ids='[]',updated_at=? "
-                    "WHERE user_id=? AND status='submitting'",
-                    (now(), uid),
-                ).rowcount
-                if changed == 1:
-                    db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-                    recovered = True
-                    recovery_event = "submission_recovered_for_admin_review"
-            else:
-                changed = db.execute(
-                    "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',updated_at=? "
-                    "WHERE user_id=? AND status='submitting'",
-                    (now(), uid),
-                ).rowcount
-                if changed == 1:
-                    db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-                    recovered = True
-                    recovery_event = "submission_reservation_expired"
+        async with submission_lock(uid):
+            recovered = False
+            recovered_album_ids = False
+            recovered_evidence = False
+            # Reconcile any album whose Telegram send completed before a worker crash.
+            with db.transaction():
+                row = db.execute(
+                    "SELECT review_message_ids FROM users WHERE user_id=? AND status='submitting'",
+                    (uid,),
+                ).fetchone()
+                if not row:
+                    continue
+                try:
+                    ids = json.loads(row["review_message_ids"] or "[]")
+                except (TypeError, json.JSONDecodeError):
+                    ids = []
+                evidence = db.execute(
+                    "SELECT 1 FROM review_evidence WHERE user_id=?", (uid,)
+                ).fetchone()
+                if ids:
+                    # The album IDs were committed before the worker crashed. Keep
+                    # the delivered review album and evidence; deleting either here
+                    # would silently discard a successfully submitted application.
+                    changed = db.execute(
+                        "UPDATE users SET status='pending',updated_at=? "
+                        "WHERE user_id=? AND status='submitting'",
+                        (now(), uid),
+                    ).rowcount
+                    if changed == 1:
+                        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                        recovered = True
+                        recovered_album_ids = True
+                        recovered_evidence = bool(evidence)
+                        recovery_event = "submission_recovered_for_admin_review"
+                elif evidence:
+                    # The Telegram send may have completed just before the worker
+                    # died, but its message IDs were not committed. Preserve the
+                    # evidence and move the case to pending so an admin can restore
+                    # the review album instead of silently losing the application.
+                    changed = db.execute(
+                        "UPDATE users SET status='pending',review_message_ids='[]',updated_at=? "
+                        "WHERE user_id=? AND status='submitting'",
+                        (now(), uid),
+                    ).rowcount
+                    if changed == 1:
+                        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                        recovered = True
+                        recovery_event = "submission_recovered_for_admin_review"
+                else:
+                    changed = db.execute(
+                        "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',updated_at=? "
+                        "WHERE user_id=? AND status='submitting'",
+                        (now(), uid),
+                    ).rowcount
+                    if changed == 1:
+                        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                        recovered = True
+                        recovery_event = "submission_reservation_expired"
         if recovered:
             audit(ADMIN_ID, uid, recovery_event)
             if recovery_event == "submission_recovered_for_admin_review":
