@@ -21,6 +21,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM review_evidence WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM users WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM sessions WHERE user_id BETWEEN 880000 AND 880099")
+        db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{ADMIN_ID}:home",))
         db.execute("DELETE FROM community_removal_tasks WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM invite_links WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM audit_events WHERE target_id BETWEEN 880000 AND 880099")
@@ -468,6 +469,28 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_setting(key), "986")
         db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=986", (ADMIN_ID,))
         db.commit()
+
+
+    async def test_admin_start_disables_previous_dashboard_before_refresh(self):
+        set_setting(f"ui_message:{ADMIN_ID}:home", "987")
+        track_chat_message(ADMIN_ID, 987)
+        message = SimpleNamespace(message_id=988)
+        user = SimpleNamespace(id=ADMIN_ID, first_name="Admin", last_name=None, username="admin")
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=ADMIN_ID, type="private"),
+            effective_user=user,
+            effective_message=message,
+        )
+        context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(return_value=True)), args=[])
+        with patch("bot.telegram_api", new=AsyncMock(return_value=True)) as api, \
+             patch("bot.send_home", new=AsyncMock()) as home:
+            await start(update, context)
+        api.assert_awaited_once()
+        self.assertEqual(api.await_args.args[0], "editMessageReplyMarkup")
+        self.assertEqual(api.await_args.args[1]["message_id"], 987)
+        self.assertEqual(api.await_args.args[1]["reply_markup"], {"inline_keyboard": []})
+        context.bot.delete_message.assert_any_await(chat_id=ADMIN_ID, message_id=987)
+        home.assert_awaited_once_with(message, ADMIN_ID)
 
 
 if __name__ == "__main__":
