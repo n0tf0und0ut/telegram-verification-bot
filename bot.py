@@ -14,11 +14,11 @@ from telegram.constants import ParseMode
 from telegram.ext import Defaults
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
-    Application, CallbackQueryHandler, ChatJoinRequestHandler,
+    Application, CallbackQueryHandler, ChatJoinRequestHandler, ChatMemberHandler,
     CommandHandler, ContextTypes, MessageHandler, filters,
 )
 from age_check import community_today, parse_dob_and_age, session_dob_is_eligible
-from admission import join_request_decision
+from admission import direct_membership_decision, join_request_decision
 
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
@@ -1194,49 +1194,62 @@ def claim_expiration_and_queue_cleanup(uid):
 
 
 async def restore_review_evidence(context, uid):
-    """Rebuild a pending applicant's review album after the admin chat was reset."""
-    row = get_user(uid)
-    if not row or row["status"] != "pending":
-        return False
-    try:
-        existing_ids = json.loads(row["review_message_ids"] or "[]")
-    except (TypeError, json.JSONDecodeError):
-        existing_ids = []
-    if existing_ids:
-        tracked = {
-            int(item["message_id"]) for item in db.execute(
-                "SELECT message_id FROM chat_messages WHERE chat_id=?", (ADMIN_ID,)
-            ).fetchall()
-        }
-        if all(int(mid) in tracked for mid in existing_ids):
-            return True
-    evidence = get_review_evidence(uid)
-    if not evidence:
-        return False
-    user = db.execute("SELECT first_name,last_name,username FROM user_profiles WHERE user_id=?", (uid,)).fetchone()
-    name = " ".join(part for part in (user["first_name"], user["last_name"]) if part) if user else "Unknown applicant"
-    username = "@" + user["username"] if user and user["username"] else "(no username)"
-    review_html = (
-        "<b>NEW APPLICATION · RESTORED</b>\n"
-        + escape(name) + "\n"
-        + escape(username) + "\n"
-        + "DOB · <code>" + escape(evidence["dob"]) + "</code>\n"
-        + "<i>Manual review only · authenticity and liveness are not verified.</i>"
-    )
-    caption, caption_entities = rich_content(review_html)
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}"),
-         InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
-    ])
-    message_ids = await send_review_album(
-        ADMIN_ID, evidence["assets"], caption, caption_entities, keyboard
-    )
-    db.execute(
-        "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=? AND status='pending'",
-        (json.dumps(message_ids), now(), uid),
-    )
-    db.commit()
-    return True
+    """Rebuild a pending applicant's review album under the account-action lock."""
+    async with account_action_lock():
+        """Rebuild a pending applicant's review album after the admin chat was reset."""
+        row = get_user(uid)
+        if not row or row["status"] != "pending":
+            return False
+        try:
+            existing_ids = json.loads(row["review_message_ids"] or "[]")
+        except (TypeError, json.JSONDecodeError):
+            existing_ids = []
+        if existing_ids:
+            tracked = {
+                int(item["message_id"]) for item in db.execute(
+                    "SELECT message_id FROM chat_messages WHERE chat_id=?", (ADMIN_ID,)
+                ).fetchall()
+            }
+            if all(int(mid) in tracked for mid in existing_ids):
+                return True
+        evidence = get_review_evidence(uid)
+        if not evidence:
+            return False
+        user = db.execute("SELECT first_name,last_name,username FROM user_profiles WHERE user_id=?", (uid,)).fetchone()
+        name = " ".join(part for part in (user["first_name"], user["last_name"]) if part) if user else "Unknown applicant"
+        username = "@" + user["username"] if user and user["username"] else "(no username)"
+        review_html = (
+            "<b>NEW APPLICATION · RESTORED</b>\n"
+            + escape(name) + "\n"
+            + escape(username) + "\n"
+            + "DOB · <code>" + escape(evidence["dob"]) + "</code>\n"
+            + "<i>Manual review only · authenticity and liveness are not verified.</i>"
+        )
+        caption, caption_entities = rich_content(review_html)
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}"),
+             InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
+        ])
+        message_ids = await send_review_album(
+            ADMIN_ID, evidence["assets"], caption, caption_entities, keyboard
+        )
+        # The lock serializes restoration against approval, rejection, and revocation.
+        # Recheck anyway: never leave a newly-sent album attached to a decided case.
+        current = get_user(uid)
+        if not current or current["status"] != "pending":
+            for message_id in message_ids:
+                await delete_message_tracked(context, ADMIN_ID, message_id, f"late_restore:{uid}")
+            return False
+        cursor = db.execute(
+            "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=? AND status='pending'",
+            (json.dumps(message_ids), now(), uid),
+        )
+        db.commit()
+        if cursor.rowcount != 1:
+            for message_id in message_ids:
+                await delete_message_tracked(context, ADMIN_ID, message_id, f"late_restore:{uid}")
+            return False
+        return True
 
 
 async def make_request_link(context, expires_hours=24):
@@ -2561,6 +2574,33 @@ async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE):
         log.exception("Could not deliver error alert to administrator")
 
 
+async def handle_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Remove users added directly to the private community without approval."""
+    change = update.chat_member
+    if not change or change.chat.id != CHANNEL_ID:
+        return
+    member = change.new_chat_member
+    user = member.user
+    if user.is_bot or user.id == ADMIN_ID:
+        return
+    is_present = member.status in ("member", "administrator", "creator") or (
+        member.status == "restricted" and getattr(member, "is_member", False)
+    )
+    if not is_present:
+        return
+    record_profile(user)
+    async with account_action_lock():
+        if direct_membership_decision(get_status(user.id)) == "keep":
+            return
+        try:
+            await context.bot.ban_chat_member(CHANNEL_ID, user.id)
+            await context.bot.unban_chat_member(CHANNEL_ID, user.id)
+            audit(ADMIN_ID, user.id, "unauthorized_direct_join_removed")
+            log.warning("Removed unapproved direct channel addition for account %s", user.id)
+        except TelegramError:
+            log.exception("Could not remove unauthorized direct channel addition for %s", user.id)
+
+
 async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
     request = update.chat_join_request
     if request.chat.id != CHANNEL_ID:
@@ -2592,6 +2632,7 @@ def main():
     app.add_handler(CommandHandler("start", start, filters=private_chat))
     app.add_handler(CallbackQueryHandler(callback_router, pattern=r"^(user|admin):"))
     app.add_handler(ChatJoinRequestHandler(handle_join_request))
+    app.add_handler(ChatMemberHandler(handle_chat_member, ChatMemberHandler.CHAT_MEMBER))
     app.post_init = startup_maintenance
     app.post_shutdown = close_api_client
     # Explicitly scope every applicant message handler to private chats.
@@ -2602,7 +2643,7 @@ def main():
     # This bot only needs private messages, callbacks, and join requests.
     # Excluding channel_post/edited_channel_post prevents ordinary channel
     # publishing from entering the applicant workflow at all.
-    app.run_polling(allowed_updates=["message", "callback_query", "chat_join_request"])
+    app.run_polling(allowed_updates=["message", "callback_query", "chat_join_request", "chat_member"])
 
 
 if __name__ == "__main__":

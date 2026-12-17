@@ -83,7 +83,7 @@ The community must remain private. The bot creates join-request invitations, nev
 
 ## Telegram permissions
 
-**Private community:** the bot needs administrator permissions to manage invite links, approve join requests, and ban users (for removal on revocation).
+**Private community:** the bot needs administrator permissions to manage invite links, approve join requests, and ban users (for removal on revocation and enforcement against direct additions). The bot also listens for membership updates and removes any account that enters without an approved status. Telegram only sends these updates while the bot is an administrator and `chat_member` updates are enabled.
 
 There is no verification channel. Applicants start in the bot directly.
 
