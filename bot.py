@@ -560,6 +560,57 @@ def audit(actor_id, target_id, event, detail=None):
     db.commit()
 
 
+def reapplication_cleanup_pending(uid):
+    """All revocation, invitation, and review-media cleanup must finish first."""
+    pending = db.execute(
+        "SELECT 1 FROM community_removal_tasks WHERE user_id=? UNION ALL "
+        "SELECT 1 FROM invite_links WHERE user_id=? UNION ALL "
+        "SELECT 1 FROM deletion_tasks WHERE reason=? LIMIT 1",
+        (uid, uid, f"review:{uid}"),
+    ).fetchone()
+    if pending:
+        return True
+    user = get_user(uid)
+    try:
+        review_ids = json.loads(user["review_message_ids"] or "[]") if user else []
+    except (TypeError, json.JSONDecodeError):
+        review_ids = []
+    return bool(review_ids)
+
+
+async def notify_reapplication_ready(context, uid):
+    """Serialize readiness checks and delivery against concurrent account actions."""
+    async with account_action_lock():
+        return await _notify_reapplication_ready_locked(context, uid)
+
+
+async def _notify_reapplication_ready_locked(context, uid):
+    """Notify a revoked user once, but only after every removal artifact is gone."""
+    if get_status(uid) != "revoked" or reapplication_cleanup_pending(uid):
+        return False
+    notification_key = f"reapplication_ready_notified:{uid}"
+    if get_setting(notification_key):
+        return False
+    markup = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Reapply for verification", callback_data="user:start")
+    ]])
+    try:
+        await send_ui_message(
+            uid,
+            "<h2>YOU CAN REAPPLY</h2>"
+            "<p>Your previous access removal is complete. You may now submit a fresh verification application.</p>",
+            reply_markup=markup,
+        )
+    except Exception as exc:
+        # Notification delivery must never interrupt privacy cleanup or the
+        # maintenance loop. Leave the durable marker unset so the next sweep retries.
+        log.warning("Could not notify revoked user %s that reapplication is ready: %s", uid, type(exc).__name__)
+        return False
+    set_setting(notification_key, now())
+    audit(ADMIN_ID, uid, "reapplication_ready_notified")
+    return True
+
+
 def enqueue_deletion(chat_id, message_id, reason):
     db.execute("""INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at)
                   VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING""",
@@ -656,6 +707,16 @@ async def retry_community_removals(context, limit=50):
                 log.error("%s cleanup for %s remains queued; retry %s/%s scheduled.", action, uid, attempts, MAX_DELETION_ATTEMPTS)
             db.commit()
 
+    # Sweep eligible revoked users as well as the task just retried. This also
+    # catches successful cleanup after a restart and retries failed notifications.
+    ready_users = db.execute(
+        "SELECT u.user_id FROM users u "
+        "WHERE u.status='revoked'"
+    ).fetchall()
+    for ready in ready_users:
+        await notify_reapplication_ready(context, ready["user_id"])
+
+
 async def retry_deletions(context, limit=100):
     rows = db.execute(
         "SELECT id,chat_id,message_id,reason,attempts FROM deletion_tasks "
@@ -680,6 +741,19 @@ async def retry_deletions(context, limit=100):
         except BadRequest as exc:
             if "message to delete not found" in str(exc).lower() or "message not found" in str(exc).lower():
                 db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+                if row["reason"].startswith("review:"):
+                    try:
+                        applicant = int(row["reason"].split(":", 1)[1])
+                        user_row = get_user(applicant)
+                        if user_row:
+                            refs = json.loads(user_row["review_message_ids"] or "[]")
+                            refs = [mid for mid in refs if mid != row["message_id"]]
+                            db.execute(
+                                "UPDATE users SET review_message_ids=? WHERE user_id=?",
+                                (json.dumps(refs), applicant),
+                            )
+                    except (ValueError, TypeError, json.JSONDecodeError):
+                        log.exception("Could not reconcile missing review message %s", row["message_id"])
             else:
                 record_deletion_failure(row, exc)
         except TelegramError as exc:
@@ -776,7 +850,7 @@ def main_menu(uid):
     status = get_status(uid)
     stage, _ = get_session(uid)
     buttons = []
-    if status in ("new", "expired", "revoked"):
+    if status in ("new", "expired") or (status == "revoked" and not reapplication_cleanup_pending(uid)):
         buttons.append([InlineKeyboardButton(
             "Reapply for verification" if status == "revoked" else ("Continue verification" if stage else "Start verification"),
             callback_data="user:start" if status == "revoked" else ("user:resume" if stage else "user:start"))])
@@ -973,7 +1047,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             message = "<h2>ACCESS APPROVED</h2><p>Your invitation is being prepared. Please check again shortly.</p>"
         await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
     elif status == "revoked":
-        message = "<h2>ACCESS REVOKED</h2><p>You may submit a fresh verification application. Select the button below once removal cleanup has completed.</p>"
+        if reapplication_cleanup_pending(uid):
+            message = "<h2>ACCESS REVOKED</h2><p>We will message you when removal and privacy cleanup are complete and you can submit a fresh verification application.</p>"
+        else:
+            message = "<h2>ACCESS REVOKED</h2><p>Removal and privacy cleanup are complete. You may submit a fresh verification application using the button below.</p>"
         await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
     elif status in ("rejected", "banned", "unbanning", "expired"):
         message = {
@@ -1242,11 +1319,7 @@ async def begin_verification(q, uid):
     async with account_action_lock():
         status = get_status(uid)
         if status == "revoked":
-            cleanup_pending = db.execute(
-                "SELECT 1 FROM community_removal_tasks WHERE user_id=? UNION ALL "
-                "SELECT 1 FROM invite_links WHERE user_id=? LIMIT 1", (uid, uid)
-            ).fetchone()
-            if cleanup_pending:
+            if reapplication_cleanup_pending(uid):
                 outcome = "cleanup_pending"
             else:
                 # Atomically release the revoked state and discard any session
@@ -1522,7 +1595,7 @@ async def admin_callback(q, context, action, parts):
         stage = "admin_ban_confirm" if is_ban else "admin_revoke_confirm"
         confirm = "ban_confirm" if is_ban else "revoke_confirm"
         cancel = "ban_cancel" if is_ban else "revoke_cancel"
-        save_session(uid, stage, {"target_id": target, "target_name": member_label(target)})
+        save_session(uid, stage, {"target_id": target, "target_name": member_label(target), "target_status": get_status(target)})
         status = get_status(target)
         verb = "PERMANENT BAN" if is_ban else "ACCESS REVOCATION"
         await edit_query(q, f"<h2>CONFIRM {verb}</h2><p>Selected person: <b>{member_label(target)}</b></p><p>Current status: <b>{escape(status.upper())}</b></p><footer>Confirm only if this is the intended Telegram account.</footer>",
@@ -1535,7 +1608,8 @@ async def admin_callback(q, context, action, parts):
             pending_target = int(payload.get("target_id", 0))
         except (IndexError, TypeError, ValueError):
             target = pending_target = 0
-        if stage != "admin_revoke_confirm" or target <= 0 or target != pending_target:
+        if (stage != "admin_revoke_confirm" or target <= 0 or target != pending_target
+                or get_status(target) != payload.get("target_status")):
             clear_session(uid)
             await edit_query(q, "<h2>CONFIRMATION EXPIRED</h2><p>No access was changed. Start the revoke action again if needed.</p>", reply_markup=admin_menu())
             return
@@ -1564,7 +1638,8 @@ async def admin_callback(q, context, action, parts):
             pending_target = int(payload.get("target_id", 0))
         except (IndexError, TypeError, ValueError):
             target = pending_target = 0
-        if stage != "admin_ban_confirm" or target <= 0 or target != pending_target or target == ADMIN_ID:
+        if (stage != "admin_ban_confirm" or target <= 0 or target != pending_target
+                or target == ADMIN_ID or get_status(target) != payload.get("target_status")):
             clear_session(uid)
             await edit_query(q, "<h2>INVALID BAN TARGET</h2><p>The owner account is protected and cannot be banned.</p>", reply_markup=admin_menu())
             return
@@ -1881,7 +1956,12 @@ async def revoke_account(context, target_id, actor_id=ADMIN_ID):
     if actor_id != ADMIN_ID:
         raise PermissionError("Only the configured administrator may revoke access.")
     async with account_action_lock():
-        return await _revoke_account_locked(context, target_id, actor_id)
+        result = await _revoke_account_locked(context, target_id, actor_id)
+    # Notify outside the account lock; the notification helper acquires it
+    # independently to serialize delivery with reapplication and retry sweeps.
+    if result.get("removed") and result.get("invite_revoked"):
+        await notify_reapplication_ready(context, target_id)
+    return result
 
 
 async def _revoke_account_locked(context, target_id, actor_id):
@@ -1900,6 +1980,9 @@ async def _revoke_account_locked(context, target_id, actor_id):
         # Revocation invalidates the applicant's in-progress verification data.
         # Reapplication also clears legacy sessions atomically at its state change.
         db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
+        # A later revocation after a successful reapplication must generate a
+        # fresh readiness notification rather than inheriting the old marker.
+        db.execute("DELETE FROM settings WHERE key=?", (f"reapplication_ready_notified:{target_id}",))
         db.execute(
             "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
             "VALUES(?,0,?,?,'remove') ON CONFLICT(user_id) DO UPDATE SET attempts=0,last_error=NULL,next_attempt_at=excluded.next_attempt_at,action='remove'",
@@ -1985,6 +2068,8 @@ async def ban_account(context, target_id, actor_id=ADMIN_ID):
                 "VALUES(?,0,?,?,'ban') ON CONFLICT(user_id) DO UPDATE SET attempts=0,last_error=NULL,next_attempt_at=excluded.next_attempt_at,action='ban'",
                 (target_id, now(), now()),
             )
+            # A permanent ban also invalidates any in-progress applicant payload.
+            db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
         await delete_review_messages(context, target_id)
         invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target_id,)).fetchone()
         invite_revoked = invite is None

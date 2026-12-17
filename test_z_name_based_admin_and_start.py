@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 from bot import (
     ADMIN_ID, db, record_profile, track_chat_message, set_setting,
     get_setting, save_session, get_session, set_user, get_status, member_label,
-    show_member_selector, reset_private_chat, start, main_menu, begin_verification, account_action_lock, revoke_account,
+    show_member_selector, reset_private_chat, start, main_menu, begin_verification, account_action_lock, revoke_account, notify_reapplication_ready,
 )
 
 
@@ -19,6 +19,9 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM sessions WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM community_removal_tasks WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM invite_links WHERE user_id BETWEEN 880000 AND 880099")
+        db.execute("DELETE FROM audit_events WHERE target_id BETWEEN 880000 AND 880099")
+        notification_prefix = "reapplication_ready_notified:8800"
+        db.execute("DELETE FROM settings WHERE substr(key,1,?)=?", (len(notification_prefix), notification_prefix))
         db.commit()
 
     async def test_member_selector_displays_names_not_numeric_ids(self):
@@ -51,6 +54,8 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
             (uid,),
         )
         db.commit()
+        pending_buttons = [button for row in main_menu(uid).inline_keyboard for button in row]
+        self.assertFalse(any(button.text == "Reapply for verification" for button in pending_buttons))
         query = SimpleNamespace(
             message=SimpleNamespace(chat=SimpleNamespace(id=uid), message_id=910),
             answer=AsyncMock(),
@@ -62,11 +67,119 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
 
         db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
         db.commit()
+        ready_buttons = [button for row in main_menu(uid).inline_keyboard for button in row]
+        self.assertTrue(any(button.text == "Reapply for verification" and button.callback_data == "user:start" for button in ready_buttons))
         with patch("bot.edit_query", new=AsyncMock()) as edit:
             await begin_verification(query, uid)
         self.assertEqual(get_status(uid), "new")
         self.assertEqual(get_session(uid)[0], "consent")
         self.assertIn("Before you begin", edit.await_args.args[1])
+
+    async def test_revocation_notifies_user_when_cleanup_completes(self):
+        uid = 880013
+        set_user(uid, "approved")
+        context = SimpleNamespace(bot=SimpleNamespace(
+            ban_chat_member=AsyncMock(return_value=True),
+            unban_chat_member=AsyncMock(return_value=True),
+        ))
+        with patch("bot.delete_review_messages", new=AsyncMock()), \
+             patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 919})) as send:
+            result = await revoke_account(context, uid)
+        self.assertTrue(result["removed"])
+        send.assert_awaited_once()
+        self.assertEqual(send.await_args.args[0], uid)
+        button = send.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+        self.assertEqual(button.text, "Reapply for verification")
+        self.assertEqual(button.callback_data, "user:start")
+        self.assertEqual(
+            db.execute("SELECT COUNT(*) n FROM audit_events WHERE target_id=? AND event='reapplication_ready_notified'", (uid,)).fetchone()["n"],
+            1,
+        )
+
+    async def test_each_new_revocation_resets_the_notification_marker(self):
+        uid = 880018
+        set_user(uid, "approved")
+        set_setting(f"reapplication_ready_notified:{uid}", "previous-revocation")
+        context = SimpleNamespace(bot=SimpleNamespace(
+            ban_chat_member=AsyncMock(return_value=True),
+            unban_chat_member=AsyncMock(return_value=True),
+        ))
+        with patch("bot.delete_review_messages", new=AsyncMock()), \
+             patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 924})) as send:
+            await revoke_account(context, uid)
+        send.assert_awaited_once()
+        self.assertTrue(get_setting(f"reapplication_ready_notified:{uid}"))
+
+    async def test_reapplication_notice_waits_for_cleanup_and_is_not_duplicated(self):
+        uid = 880014
+        set_user(uid, "revoked")
+        db.execute(
+            "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) VALUES(?,0,'now','now','remove')",
+            (uid,),
+        )
+        db.commit()
+        with patch("bot.send_ui_message", new=AsyncMock()) as send:
+            self.assertFalse(await notify_reapplication_ready(SimpleNamespace(), uid))
+            send.assert_not_awaited()
+            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+            db.commit()
+            set_user(uid, "revoked", review_ids=[920])
+            db.execute(
+                "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) VALUES(?,?,?,?,?)",
+                (ADMIN_ID, 920, f"review:{uid}", "now", "now"),
+            )
+            db.commit()
+            self.assertFalse(await notify_reapplication_ready(SimpleNamespace(), uid))
+            send.assert_not_awaited()
+            db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (ADMIN_ID, 920))
+            set_user(uid, "revoked", review_ids=[])
+            self.assertTrue(await notify_reapplication_ready(SimpleNamespace(), uid))
+            self.assertFalse(await notify_reapplication_ready(SimpleNamespace(), uid))
+            send.assert_awaited_once()
+
+    async def test_reapplication_is_blocked_until_old_review_media_is_cleared(self):
+        uid = 880016
+        set_user(uid, "revoked", review_ids=[921])
+        db.execute(
+            "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) VALUES(?,?,?,?,?)",
+            (ADMIN_ID, 921, f"review:{uid}", "now", "now"),
+        )
+        db.commit()
+        query = SimpleNamespace(
+            message=SimpleNamespace(chat=SimpleNamespace(id=uid), message_id=922),
+            answer=AsyncMock(),
+        )
+        with patch("bot.edit_query", new=AsyncMock()) as edit:
+            await begin_verification(query, uid)
+        self.assertEqual(get_status(uid), "revoked")
+        self.assertIn("REAPPLICATION NOT READY", edit.await_args.args[1])
+        self.assertEqual(get_session(uid)[0], None)
+
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (ADMIN_ID, 921))
+        db.commit()
+        set_user(uid, "revoked", review_ids=[])
+        with patch("bot.edit_query", new=AsyncMock()) as edit:
+            await begin_verification(query, uid)
+        self.assertEqual(get_status(uid), "new")
+        self.assertEqual(get_session(uid)[0], "consent")
+
+    async def test_notification_delivery_failure_is_retried_without_breaking_cleanup(self):
+        uid = 880017
+        set_user(uid, "revoked")
+        with patch("bot.send_ui_message", new=AsyncMock(side_effect=RuntimeError("temporary send failure"))) as send:
+            self.assertFalse(await notify_reapplication_ready(SimpleNamespace(), uid))
+            self.assertFalse(get_setting(f"reapplication_ready_notified:{uid}"))
+            send.assert_awaited_once()
+        with patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 923})) as send:
+            self.assertTrue(await notify_reapplication_ready(SimpleNamespace(), uid))
+            send.assert_awaited_once()
+
+    async def test_reapplication_notice_is_not_sent_to_permanently_banned_user(self):
+        uid = 880015
+        set_user(uid, "banned")
+        with patch("bot.send_ui_message", new=AsyncMock()) as send:
+            self.assertFalse(await notify_reapplication_ready(SimpleNamespace(), uid))
+            send.assert_not_awaited()
 
     async def test_legacy_revoked_account_discards_stale_session_before_reapplying(self):
         uid = 880011

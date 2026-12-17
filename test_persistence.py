@@ -1451,7 +1451,7 @@ class AdminRevocationConfirmationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_revoke_confirmation_executes_only_matching_pending_target(self):
         target = 799995001
-        save_session(ADMIN_ID, "admin_revoke_confirm", {"target_id": target})
+        save_session(ADMIN_ID, "admin_revoke_confirm", {"target_id": target, "target_status": get_status(target)})
         update, query = self.make_update(f"admin:revoke_confirm:{target}")
         result = {"status": "revoked", "removed": True, "invite_revoked": True}
         with patch("bot.revoke_account", new=AsyncMock(return_value=result)) as revoke, \
@@ -1561,7 +1561,7 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ban_confirmation_executes_only_matching_target(self):
         target = 799996001
-        save_session(ADMIN_ID, "admin_ban_confirm", {"target_id": target})
+        save_session(ADMIN_ID, "admin_ban_confirm", {"target_id": target, "target_status": get_status(target)})
         update, query = self.make_update(f"admin:ban_confirm:{target}")
         with patch("bot.ban_account", new=AsyncMock(return_value={"banned": True})) as ban, patch("bot.telegram_api", new=AsyncMock(return_value=True)):
             await callback_router(update, SimpleNamespace())

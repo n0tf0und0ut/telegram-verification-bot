@@ -7,7 +7,7 @@ import test_persistence  # noqa: F401
 from telegram.error import TelegramError
 from bot import (
     ADMIN_ID, db, admin_menu, ban_account, get_session, get_status,
-    record_profile, retry_community_removals, save_session, set_user, show_member_selector,
+    admin_callback, record_profile, retry_community_removals, save_session, set_user, show_member_selector,
     unban_account,
 )
 
@@ -26,6 +26,60 @@ class OwnerAndUnbanRegressionTests(unittest.IsolatedAsyncioTestCase):
         record_profile(SimpleNamespace(
             id=uid, first_name=name, last_name="", username=username,
         ))
+
+    async def test_stale_revoke_confirmation_is_rejected_after_status_changes(self):
+        admin = ADMIN_ID
+        target = 881004
+        set_user(target, "approved")
+        save_session(admin, "admin_revoke_confirm", {
+            "target_id": target, "target_name": "Test Member", "target_status": "approved",
+        })
+        set_user(target, "banned")
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=admin),
+            answer=AsyncMock(),
+        )
+        with (patch("bot.edit_query", new=AsyncMock()) as edit,
+              patch("bot.revoke_account", new=AsyncMock()) as revoke):
+            await admin_callback(query, SimpleNamespace(), "revoke_confirm", ["admin", "revoke_confirm", str(target)])
+        revoke.assert_not_awaited()
+        self.assertIn("CONFIRMATION EXPIRED", edit.await_args.args[1])
+        self.assertIsNone(get_session(admin)[0])
+
+    async def test_stale_ban_confirmation_is_rejected_after_status_changes(self):
+        admin = ADMIN_ID
+        target = 881005
+        set_user(target, "approved")
+        save_session(admin, "admin_ban_confirm", {
+            "target_id": target, "target_name": "Test Member", "target_status": "approved",
+        })
+        set_user(target, "revoked")
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=admin),
+            answer=AsyncMock(),
+        )
+        with (patch("bot.edit_query", new=AsyncMock()) as edit,
+              patch("bot.ban_account", new=AsyncMock()) as ban):
+            await admin_callback(query, SimpleNamespace(), "ban_confirm", ["admin", "ban_confirm", str(target)])
+        ban.assert_not_awaited()
+        self.assertIn("INVALID BAN TARGET", edit.await_args.args[1])
+        self.assertIsNone(get_session(admin)[0])
+
+    async def test_permanent_ban_clears_in_progress_verification_session(self):
+        target = 881006
+        set_user(target, "approved")
+        save_session(target, "selfie", {
+            "dob": "01/02/2000", "license_file": {"kind": "photo", "file_id": "private-license"},
+            "prompt_message_id": 883,
+        })
+        class FakeBot:
+            async def ban_chat_member(self, chat_id, user_id):
+                return True
+        with patch("bot.delete_review_messages", new=AsyncMock()):
+            result = await ban_account(SimpleNamespace(bot=FakeBot()), target)
+        self.assertTrue(result["banned"])
+        self.assertEqual(get_status(target), "banned")
+        self.assertIsNone(get_session(target)[0])
 
     async def test_owner_cannot_be_banned_even_if_called_directly(self):
         context = SimpleNamespace(bot=SimpleNamespace(
