@@ -65,6 +65,22 @@ class OwnerAndUnbanRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("INVALID BAN TARGET", edit.await_args.args[1])
         self.assertIsNone(get_session(admin)[0])
 
+    async def test_permanent_ban_clears_in_progress_verification_session(self):
+        target = 881006
+        set_user(target, "approved")
+        save_session(target, "selfie", {
+            "dob": "01/02/2000", "license_file": {"kind": "photo", "file_id": "private-license"},
+            "prompt_message_id": 883,
+        })
+        class FakeBot:
+            async def ban_chat_member(self, chat_id, user_id):
+                return True
+        with patch("bot.delete_review_messages", new=AsyncMock()):
+            result = await ban_account(SimpleNamespace(bot=FakeBot()), target)
+        self.assertTrue(result["banned"])
+        self.assertEqual(get_status(target), "banned")
+        self.assertIsNone(get_session(target)[0])
+
     async def test_owner_cannot_be_banned_even_if_called_directly(self):
         context = SimpleNamespace(bot=SimpleNamespace(
             ban_chat_member=AsyncMock(),
