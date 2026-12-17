@@ -773,17 +773,18 @@ async def retry_community_removals(context, limit=50, only_user_id=None):
                     (attempts, reason, retry_at, uid),
                 )
                 log.error("%s cleanup for %s remains queued; retry %s/%s scheduled.", action, uid, attempts, MAX_DELETION_ATTEMPTS)
-                if action == "direct_remove" and attempts in (1, MAX_DELETION_ATTEMPTS):
+                if action in ("direct_remove", "remove", "ban") and attempts in (1, MAX_DELETION_ATTEMPTS):
                     try:
+                        label = "permanent ban" if action == "ban" else "community removal"
                         await send_ui_message(
                             ADMIN_ID,
-                            "<h2>UNAUTHORIZED MEMBER REMOVAL NEEDS ATTENTION</h2>"
-                            f"<p>Account <code>{uid}</code> could not be removed automatically.</p>"
+                            "<h2>COMMUNITY ACCESS ENFORCEMENT NEEDS ATTENTION</h2>"
+                            f"<p>Account <code>{uid}</code> could not complete its {label} automatically.</p>"
                             f"<p>Retry {attempts} of {MAX_DELETION_ATTEMPTS}. Check the member list and bot permissions.</p>"
-                            f"<footer>{escape(reason)}</footer>",
+                            f"<footer>Action: {escape(action)} · {escape(reason)}</footer>",
                         )
                     except TelegramError:
-                        log.exception("Could not alert administrator about failed direct-member removal for %s", uid)
+                        log.exception("Could not alert administrator about failed %s for %s", action, uid)
             db.commit()
 
     # Sweep eligible revoked users as well as the task just retried. This also
@@ -2644,6 +2645,7 @@ async def expire_pending_applications(context, days=1):
     for stale in stale_submissions:
         uid = stale["user_id"]
         recovered = False
+        recovered_album_ids = False
         # Reconcile any album whose Telegram send completed before a worker crash.
         with db.transaction():
             row = db.execute(
@@ -2660,22 +2662,19 @@ async def expire_pending_applications(context, days=1):
                 "SELECT 1 FROM review_evidence WHERE user_id=?", (uid,)
             ).fetchone()
             if ids:
+                # The album IDs were committed before the worker crashed. Keep
+                # the delivered review album and evidence; deleting either here
+                # would silently discard a successfully submitted application.
                 changed = db.execute(
-                    "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',updated_at=? "
+                    "UPDATE users SET status='pending',updated_at=? "
                     "WHERE user_id=? AND status='submitting'",
                     (now(), uid),
                 ).rowcount
                 if changed == 1:
-                    for message_id in ids:
-                        db.execute(
-                            "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) "
-                            "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING",
-                            (ADMIN_ID, message_id, f"review:{uid}", now(), now()),
-                        )
-                    db.execute("DELETE FROM review_evidence WHERE user_id=?", (uid,))
                     db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
                     recovered = True
-                    recovery_event = "submission_reservation_expired"
+                    recovered_album_ids = True
+                    recovery_event = "submission_recovered_for_admin_review"
             elif evidence:
                 # The Telegram send may have completed just before the worker
                 # died, but its message IDs were not committed. Preserve the
@@ -2704,13 +2703,22 @@ async def expire_pending_applications(context, days=1):
             audit(ADMIN_ID, uid, recovery_event)
             if recovery_event == "submission_recovered_for_admin_review":
                 try:
+                    if recovered_album_ids:
+                        detail = (
+                            "The original review album and its stored evidence were preserved. "
+                            "Continue reviewing that existing album; do not restore a duplicate."
+                        )
+                    else:
+                        detail = (
+                            "The evidence was preserved, but no album IDs were saved. Restore the case "
+                            "from Review Queue, then check this chat for an earlier album with the same "
+                            "Case ID and manually delete any duplicate."
+                        )
                     await send_ui_message(
                         ADMIN_ID,
                         "<h2>SUBMISSION RECOVERED FOR REVIEW</h2>"
                         f"<p>Case <code>{uid}</code> has been restored to the review queue.</p>"
-                        "<p>A previous album may have reached Telegram before its message IDs were saved. "
-                        "Restore the case from Review Queue, then check this chat for an earlier album with "
-                        "the same Case ID and manually delete any duplicate.</p>",
+                        f"<p>{detail}</p>",
                     )
                 except TelegramError:
                     log.exception("Could not alert administrator about recovered submission %s", uid)
