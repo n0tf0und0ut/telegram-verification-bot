@@ -10,6 +10,7 @@ from bot import (
     ADMIN_ID, db, record_profile, track_chat_message, set_setting,
     get_setting, save_session, get_session, set_user, get_status, member_label,
     show_member_selector, reset_private_chat, start, main_menu, begin_verification, account_action_lock, revoke_account, notify_reapplication_ready,
+    get_user,
     set_review_evidence, get_review_evidence, restore_review_evidence,
 )
 
