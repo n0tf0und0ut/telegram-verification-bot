@@ -509,11 +509,14 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
     async def test_first_dashboard_refresh_removes_legacy_button_interfaces_but_preserves_review_albums(self):
         from bot import upsert_admin_dashboard
         applicant = 880032
+        decided_applicant = 880035
         old_dashboard, current_dashboard = 989, 990
         album_ids = [991, 992]
+        decided_album_ids = [994, 995]
         set_user(applicant, "pending", review_ids=album_ids)
+        set_user(decided_applicant, "rejected", review_ids=decided_album_ids)
         set_setting(f"ui_message:{ADMIN_ID}:home", str(current_dashboard))
-        for message_id in [old_dashboard, current_dashboard, *album_ids]:
+        for message_id in [old_dashboard, current_dashboard, *album_ids, *decided_album_ids]:
             track_chat_message(ADMIN_ID, message_id)
         calls = []
         async def api(method, payload):
@@ -534,7 +537,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
             "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
             (ADMIN_ID, old_dashboard),
         ).fetchone())
-        for message_id in [current_dashboard, *album_ids]:
+        for message_id in [current_dashboard, *album_ids, *decided_album_ids]:
             self.assertIsNotNone(db.execute(
                 "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
                 (ADMIN_ID, message_id),
