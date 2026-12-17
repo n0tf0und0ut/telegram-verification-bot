@@ -114,6 +114,28 @@ def migrate(sqlite_path, database_url):
                 )
                 counts["sessions"] = len(rows)
 
+            if table_exists(source, "user_profiles"):
+                rows = source.execute(
+                    "SELECT user_id,first_name,last_name,username,updated_at FROM user_profiles"
+                ).fetchall()
+                cur.executemany(
+                    """INSERT INTO user_profiles(user_id,first_name,last_name,username,updated_at)
+                       VALUES(%s,%s,%s,%s,%s) ON CONFLICT(user_id) DO NOTHING""",
+                    [tuple(row) for row in rows],
+                )
+                counts["user_profiles"] = len(rows)
+
+            if table_exists(source, "chat_messages"):
+                rows = source.execute(
+                    "SELECT chat_id,message_id,created_at FROM chat_messages"
+                ).fetchall()
+                cur.executemany(
+                    """INSERT INTO chat_messages(chat_id,message_id,created_at)
+                       VALUES(%s,%s,%s) ON CONFLICT(chat_id,message_id) DO NOTHING""",
+                    [tuple(row) for row in rows],
+                )
+                counts["chat_messages"] = len(rows)
+
             if table_exists(source, "settings"):
                 rows = [
                     tuple(r) for r in source.execute("SELECT key,value FROM settings").fetchall()

@@ -17,12 +17,13 @@ from telegram.ext import (
     Application, CallbackQueryHandler, ChatJoinRequestHandler,
     CommandHandler, ContextTypes, MessageHandler, filters,
 )
-from age_check import parse_dob_and_age, session_dob_is_eligible
+from age_check import community_today, parse_dob_and_age, session_dob_is_eligible
 from admission import join_request_decision
 
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
 CHANNEL_ID = int(os.environ["CHANNEL_ID"])
+COMMUNITY_TIMEZONE = os.environ.get("COMMUNITY_TIMEZONE", "America/New_York")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 DB_PATH = os.environ.get("DB_PATH", "verification.sqlite3")
 
@@ -33,6 +34,11 @@ API_CLIENT = None
 ACCOUNT_ACTION_LOCK = None
 ACCOUNT_ACTION_LOCK_LOOP = None
 MAX_DELETION_ATTEMPTS = 12
+
+
+def local_community_date():
+    """Use the configured community calendar for age eligibility."""
+    return community_today(COMMUNITY_TIMEZONE)
 
 
 async def telegram_api(method, payload):
@@ -922,7 +928,7 @@ def cancel_button():
 
 
 def dob_year_markup(page=2):
-    current_year = datetime.now(timezone.utc).date().year
+    current_year = local_community_date().year
     page = max(0, min(int(page), 12))
     newest = current_year - page * 10
     years = [newest - offset for offset in range(10) if newest - offset >= current_year - 120]
@@ -1099,7 +1105,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             message = "<h2>ACCESS REVOKED</h2><p>Removal and privacy cleanup are complete. You may submit a fresh verification application using the button below.</p>"
         await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
-    elif status in ("rejected", "banned", "unbanning", "expired"):
+    elif status in ("rejected", "banned", "unbanning"):
         message = {
             "rejected": "<h2>APPLICATION NOT APPROVED</h2><p>You may contact the administrator if you believe this is an error.</p>",
             "banned": "<h2>ACCOUNT BANNED</h2><p>This account is permanently blocked from joining.</p>",
@@ -1963,7 +1969,7 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "dobyear":
         year, page = int(parts[2]), int(parts[3])
         stage, payload = get_session(uid)
-        current_year = datetime.now(timezone.utc).date().year
+        current_year = local_community_date().year
         if stage not in ("dob_year", "dob", "dob_month", "dob_day") or year < current_year - 120 or year > current_year:
             await edit_query(q, "<h2>INVALID SELECTION</h2><p>Choose a birth year from the calendar.</p>", reply_markup=main_menu(uid))
             return
@@ -2002,7 +2008,7 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             dob = date(year, month, day)
             dob_text = dob.strftime("%m/%d/%Y")
-            _, age = parse_dob_and_age(dob_text, datetime.now(timezone.utc).date())
+            _, age = parse_dob_and_age(dob_text, local_community_date())
         except (ValueError, TypeError):
             await edit_query(q, "<h2>INVALID DATE</h2><p>Choose a valid date.</p>", reply_markup=dob_day_markup(year, month))
             return
@@ -2338,7 +2344,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     # Revalidate every resumed upload session against the current 21+ rule.
     # Legacy sessions used YYYY-MM-DD and are intentionally invalidated so they
     # cannot bypass the new age gate after an upgrade.
-    if not session_dob_is_eligible(payload.get("dob"), datetime.now(timezone.utc).date()):
+    if not session_dob_is_eligible(payload.get("dob"), local_community_date()):
         clear_session(uid)
         await send_ui_message(
             uid,
@@ -2399,6 +2405,13 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         review_ids.extend(await send_review_album(
             ADMIN_ID, (license_file, file_ref), caption, caption_entities, keyboard
         ))
+        # Persist Telegram IDs while still submitting so crash recovery can
+        # enqueue deletion of a completed album before resetting the state.
+        db.execute(
+            "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=? AND status='submitting'",
+            (json.dumps(review_ids), now(), uid),
+        )
+        db.commit()
         if not transition_user(uid, "submitting", "pending", review_ids):
             # A concurrent withdrawal or state change won. Remove the review
             # material rather than resurrecting the application.
@@ -2467,7 +2480,7 @@ async def startup_maintenance(app):
     app.create_task(maintenance_loop(app))
 
 
-async def expire_pending_applications(context, days=30):
+async def expire_pending_applications(context, days=1):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     rows = db.execute("SELECT user_id FROM users WHERE status='pending' AND updated_at < ?", (cutoff,)).fetchall()
     stale_submissions = db.execute(
@@ -2475,8 +2488,37 @@ async def expire_pending_applications(context, days=30):
         ((datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat(),),
     ).fetchall()
     for stale in stale_submissions:
-        if transition_user(stale["user_id"], "submitting", "new"):
-            audit(ADMIN_ID, stale["user_id"], "submission_reservation_expired")
+        uid = stale["user_id"]
+        recovered = False
+        # Reconcile any album whose Telegram send completed before a worker crash.
+        with db.transaction():
+            row = db.execute(
+                "SELECT review_message_ids FROM users WHERE user_id=? AND status='submitting'",
+                (uid,),
+            ).fetchone()
+            if not row:
+                continue
+            try:
+                ids = json.loads(row["review_message_ids"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                ids = []
+            changed = db.execute(
+                "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',updated_at=? "
+                "WHERE user_id=? AND status='submitting'",
+                (now(), uid),
+            ).rowcount
+            if changed == 1:
+                for message_id in ids:
+                    db.execute(
+                        "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) "
+                        "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING",
+                        (ADMIN_ID, message_id, f"review:{uid}", now(), now()),
+                    )
+                db.execute("DELETE FROM review_evidence WHERE user_id=?", (uid,))
+                db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                recovered = True
+        if recovered:
+            audit(ADMIN_ID, uid, "submission_reservation_expired")
     expired_count = 0
     for row in rows:
         uid = row["user_id"]

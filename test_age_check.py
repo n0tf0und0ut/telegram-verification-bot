@@ -1,7 +1,17 @@
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 
-from age_check import parse_dob_and_age, session_dob_is_eligible
+from age_check import community_today, parse_dob_and_age, session_dob_is_eligible
+
+
+class CommunityTimezoneTests(unittest.TestCase):
+    def test_age_boundary_uses_local_calendar_date_not_utc_date(self):
+        instant = datetime(2026, 1, 1, 2, 0, tzinfo=timezone.utc)
+        self.assertEqual(community_today("America/New_York", instant), date(2025, 12, 31))
+
+    def test_timezone_is_configurable(self):
+        instant = datetime(2026, 1, 1, 2, 0, tzinfo=timezone.utc)
+        self.assertEqual(community_today("UTC", instant), date(2026, 1, 1))
 
 
 class AgeCheckTests(unittest.TestCase):
