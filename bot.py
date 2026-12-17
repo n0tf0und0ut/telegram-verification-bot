@@ -1879,8 +1879,8 @@ async def admin_callback(q, context, action, parts):
         # Retry transient failures without resetting permanent 48-hour failures.
         db.execute(
             "UPDATE deletion_tasks SET attempts=0,next_attempt_at=? "
-            "WHERE lower(COALESCE(last_error,'')) NOT LIKE '%48 hours%' "
-            "AND lower(COALESCE(last_error,'')) NOT LIKE '%48-hour%'",
+            "WHERE POSITION('48 hours' IN LOWER(COALESCE(last_error,'')))=0 "
+            "AND POSITION('48-hour' IN LOWER(COALESCE(last_error,'')))=0",
             (now(),),
         )
         db.execute(
