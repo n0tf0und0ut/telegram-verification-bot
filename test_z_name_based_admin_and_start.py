@@ -200,6 +200,9 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         uid = 880012
         set_user(uid, "approved")
         save_session(uid, "selfie", {"prompt_message_id": 918, "dob": "01/02/2000", "file_id": "private-id"})
+        set_review_evidence(uid, "01/02/2000", [
+            {"kind": "photo", "file_id": "license"}, {"kind": "photo", "file_id": "selfie"},
+        ])
         context = SimpleNamespace(bot=SimpleNamespace(
             ban_chat_member=AsyncMock(return_value=True),
             unban_chat_member=AsyncMock(return_value=True),
@@ -208,6 +211,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
             result = await revoke_account(context, uid)
         self.assertEqual(result["status"], "revoked")
         self.assertIsNone(get_session(uid)[0])
+        self.assertIsNone(get_review_evidence(uid))
         context.bot.ban_chat_member.assert_awaited_once()
         context.bot.unban_chat_member.assert_awaited_once()
 
