@@ -1131,6 +1131,18 @@ async def cleanup_legacy_admin_dashboards(chat_id):
         message_id = int(row["message_id"])
         if str(message_id) == str(current_id) or message_id in protected_ids:
             continue
+        queued = db.execute(
+            "SELECT reason FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone()
+        if queued and queued["reason"] == "legacy_admin_dashboard":
+            try:
+                await delete_message_api_tracked(chat_id, message_id, "legacy_admin_dashboard")
+            except TelegramError:
+                raise TelegramError(
+                    "A legacy admin interface is still awaiting deletion; refusing to create a duplicate dashboard."
+                ) from None
+            continue
         try:
             # Telegram returns "message is not modified" for messages without
             # a keyboard. Such messages are ordinary chat content, not dashboards.
