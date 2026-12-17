@@ -1245,7 +1245,10 @@ async def retry_pending_user_status_notices():
             uid = int(parts[1])
         except ValueError:
             continue
-        await deliver_user_status_notice(uid, parts[2])
+        # Serialize retries with ban/unban transitions so an old pending notice
+        # cannot race a newer account state and deliver contradictory text.
+        async with account_action_lock():
+            await deliver_user_status_notice(uid, parts[2])
 
 
 
