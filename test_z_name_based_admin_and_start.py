@@ -143,6 +143,17 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_status(uid), "new")
         self.assertEqual(get_session(uid)[0], "consent")
 
+    async def test_notification_delivery_failure_is_retried_without_breaking_cleanup(self):
+        uid = 880017
+        set_user(uid, "revoked")
+        with patch("bot.send_ui_message", new=AsyncMock(side_effect=RuntimeError("temporary send failure"))) as send:
+            self.assertFalse(await notify_reapplication_ready(SimpleNamespace(), uid))
+            self.assertFalse(get_setting(f"reapplication_ready_notified:{uid}"))
+            send.assert_awaited_once()
+        with patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 923})) as send:
+            self.assertTrue(await notify_reapplication_ready(SimpleNamespace(), uid))
+            send.assert_awaited_once()
+
     async def test_reapplication_notice_is_not_sent_to_permanently_banned_user(self):
         uid = 880015
         set_user(uid, "banned")
