@@ -1179,6 +1179,7 @@ def claim_expiration_and_queue_cleanup(uid):
                 "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING",
                 (ADMIN_ID, message_id, f"review:{uid}", now(), now()),
             )
+        db.execute("DELETE FROM review_evidence WHERE user_id=?", (uid,))
     return True
 
 
@@ -1857,6 +1858,7 @@ async def withdraw_application(context, uid):
         if not transition_user(uid, "submitting", "new"):
             return "locked"
         audit(uid, uid, "submission_withdrawn")
+    clear_review_evidence(uid)
     clear_session(uid)
     return "withdrawn"
 
@@ -2369,6 +2371,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
             # material rather than resurrecting the application.
             for mid in review_ids:
                 await delete_message_tracked(context, ADMIN_ID, mid, f"review:{uid}")
+            clear_review_evidence(uid)
             clear_session(uid)
             return
         clear_session(uid)
