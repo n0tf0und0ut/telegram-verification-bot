@@ -1878,8 +1878,10 @@ async def admin_callback(q, context, action, parts):
     elif action == "cleanup":
         # Retry transient failures without resetting permanent 48-hour failures.
         db.execute(
-            "UPDATE deletion_tasks SET next_attempt_at=? WHERE attempts < ?",
-            (now(), MAX_DELETION_ATTEMPTS),
+            "UPDATE deletion_tasks SET attempts=0,next_attempt_at=? "
+            "WHERE lower(COALESCE(last_error,'')) NOT LIKE '%48 hours%' "
+            "AND lower(COALESCE(last_error,'')) NOT LIKE '%48-hour%'",
+            (now(),),
         )
         db.execute(
             "UPDATE community_removal_tasks SET attempts=0,next_attempt_at=?",
