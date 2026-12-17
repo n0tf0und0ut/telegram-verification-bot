@@ -1854,9 +1854,10 @@ async def admin_callback(q, context, action, parts):
     elif action == "cleanup_ack":
         task_id = int(parts[2])
         task = db.execute(
-            "SELECT id,message_id,reason FROM deletion_tasks WHERE id=?", (task_id,)
+            "SELECT id,message_id,reason,attempts FROM deletion_tasks WHERE id=?", (task_id,)
         ).fetchone()
-        if not task or not task["reason"].startswith("review:"):
+        if (not task or not task["reason"].startswith("review:")
+                or task["attempts"] < MAX_DELETION_ATTEMPTS):
             await edit_query(q, "<h2>CLEANUP ITEM UNAVAILABLE</h2><p>No matching review deletion is awaiting acknowledgement.</p>", reply_markup=admin_menu())
             return
         applicant = int(task["reason"].split(":", 1)[1])

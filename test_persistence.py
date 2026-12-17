@@ -1229,6 +1229,11 @@ class DeletionRetryPolicyTests(unittest.IsolatedAsyncioTestCase):
             "SELECT id FROM deletion_tasks WHERE chat_id=? AND message_id=?",
             (ADMIN_ID, message_id),
         ).fetchone()
+        db.execute(
+            "UPDATE deletion_tasks SET attempts=? WHERE id=?",
+            (MAX_DELETION_ATTEMPTS, task["id"]),
+        )
+        db.commit()
         query = SimpleNamespace(
             data=f"admin:cleanup_ack:{task['id']}",
             from_user=SimpleNamespace(id=ADMIN_ID),
