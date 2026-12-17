@@ -1890,14 +1890,15 @@ async def admin_callback(q, context, action, parts):
                 "SELECT 1 FROM chat_messages WHERE chat_id=? AND message_id=?",
                 (uid, int(message_id)),
             ).fetchone())
-        if message and registered_id and str(message_id) != registered_id and tracked_message:
-            await q.answer("This dashboard has been replaced. Open the current dashboard with /start.", show_alert=True)
-            try:
-                await disable_message_keyboard(uid, message_id)
-            except TelegramError:
-                enqueue_deletion(uid, message_id, "stale_admin_dashboard")
-                return
-            await delete_message_tracked(context, uid, message_id, "stale_admin_dashboard")
+        if message and (not registered_id or str(message_id) != registered_id):
+            await q.answer("This dashboard is no longer active. Open the current dashboard with /start.", show_alert=True)
+            if tracked_message and message_id:
+                try:
+                    await disable_message_keyboard(uid, message_id)
+                except TelegramError:
+                    enqueue_deletion(uid, message_id, "stale_admin_dashboard")
+                    return
+                await delete_message_tracked(context, uid, message_id, "stale_admin_dashboard")
             return
     await q.answer()
     if action == "home":
