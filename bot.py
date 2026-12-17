@@ -1235,28 +1235,50 @@ async def _send_invitation_locked(context, uid, force=False):
 
 
 async def begin_verification(q, uid):
-    status = get_status(uid)
-    if status == "revoked":
-        # A revoked account may reapply, but only after the previous removal and
-        # invitation cleanup has completed. This prevents stale cleanup retries
-        # from removing a newly approved account or invalidating its new invite.
-        cleanup_pending = db.execute(
-            "SELECT 1 FROM community_removal_tasks WHERE user_id=? UNION ALL "
-            "SELECT 1 FROM invite_links WHERE user_id=? LIMIT 1", (uid, uid)
-        ).fetchone()
-        if cleanup_pending:
-            await edit_query(q, "<h2>REAPPLICATION NOT READY</h2><p>Your previous access removal is still being finalized. Try again after cleanup completes.</p>", reply_markup=main_menu(uid))
-            return
-        if not transition_user(uid, "revoked", "new"):
-            await edit_query(q, "<h2>ACCOUNT STATUS CHANGED</h2><p>Refresh the bot and try again.</p>", reply_markup=main_menu(uid))
-            return
-        audit(uid, uid, "revocation_reapplication_started")
-        status = "new"
-    if status in ("pending", "submitting", "approved", "rejected", "banned", "unbanning"):
+    # Reapplication, revocation, invitation delivery, and removal retries share
+    # one lock. Keep the cleanup check, compare-and-set, and session creation in
+    # the same critical section so a removal cannot slip between them.
+    outcome = "started"
+    async with account_action_lock():
+        status = get_status(uid)
+        if status == "revoked":
+            cleanup_pending = db.execute(
+                "SELECT 1 FROM community_removal_tasks WHERE user_id=? UNION ALL "
+                "SELECT 1 FROM invite_links WHERE user_id=? LIMIT 1", (uid, uid)
+            ).fetchone()
+            if cleanup_pending:
+                outcome = "cleanup_pending"
+            elif not transition_user(uid, "revoked", "new"):
+                outcome = "status_changed"
+            else:
+                audit(uid, uid, "revocation_reapplication_started")
+                status = "new"
+
+        if outcome == "started":
+            if status in ("pending", "submitting", "approved", "rejected", "banned", "unbanning"):
+                outcome = "decision_recorded"
+            else:
+                stage, payload = get_session(uid)
+                if status == "new" and stage:
+                    # Telegram can redeliver callbacks and users can tap twice.
+                    # Preserve the existing flow rather than replacing its state.
+                    outcome = "already_started"
+                else:
+                    clear_session(uid)
+                    save_session(uid, "consent", {"prompt_message_id": q.message.message_id})
+
+    if outcome == "cleanup_pending":
+        await edit_query(q, "<h2>REAPPLICATION NOT READY</h2><p>Your previous access removal or invitation cleanup is still pending. Try again after cleanup completes. If this continues, contact the administrator.</p>", reply_markup=main_menu(uid))
+        return
+    if outcome == "status_changed":
+        await edit_query(q, "<h2>ACCOUNT STATUS CHANGED</h2><p>Refresh the bot and try again.</p>", reply_markup=main_menu(uid))
+        return
+    if outcome == "decision_recorded":
         await edit_query(q, "<h2>DECISION ALREADY RECORDED</h2><p>This account cannot start another application.</p>", reply_markup=main_menu(uid))
         return
-    clear_session(uid)
-    save_session(uid, "consent", {"prompt_message_id": q.message.message_id})
+    if outcome == "already_started":
+        await edit_query(q, "<h2>VERIFICATION ALREADY STARTED</h2><p>Continue using the existing verification prompt. Your progress has been preserved.</p>", reply_markup=main_menu(uid))
+        return
     await edit_query(q, consent_text(), consent_markup())
 
 
