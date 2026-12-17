@@ -2077,6 +2077,7 @@ async def _revoke_account_locked(context, target_id, actor_id):
         # Revocation invalidates the applicant's in-progress verification data.
         # Reapplication also clears legacy sessions atomically at its state change.
         db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
+        db.execute("DELETE FROM review_evidence WHERE user_id=?", (target_id,))
         # A later revocation after a successful reapplication must generate a
         # fresh readiness notification rather than inheriting the old marker.
         db.execute("DELETE FROM settings WHERE key=?", (f"reapplication_ready_notified:{target_id}",))
@@ -2167,6 +2168,7 @@ async def ban_account(context, target_id, actor_id=ADMIN_ID):
             )
             # A permanent ban also invalidates any in-progress applicant payload.
             db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
+            db.execute("DELETE FROM review_evidence WHERE user_id=?", (target_id,))
         await delete_review_messages(context, target_id)
         invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target_id,)).fetchone()
         invite_revoked = invite is None
@@ -2216,6 +2218,7 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
                 (now(), target_id),
             )
             db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
+            db.execute("DELETE FROM review_evidence WHERE user_id=?", (target_id,))
             db.execute(
                 "INSERT INTO community_removal_tasks(user_id,attempts,last_error,created_at,next_attempt_at,action) "
                 "VALUES(?,0,NULL,?,?,'unban') ON CONFLICT(user_id) DO UPDATE SET "
