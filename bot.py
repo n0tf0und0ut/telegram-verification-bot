@@ -1125,7 +1125,7 @@ async def cleanup_legacy_admin_dashboards(chat_id):
     current_id = get_setting(f"ui_message:{ADMIN_ID}:home")
     protected_ids = set()
     pending = db.execute(
-        "SELECT review_message_ids FROM users WHERE status IN ('pending','submitting')"
+        "SELECT review_message_ids FROM users WHERE review_message_ids IS NOT NULL AND review_message_ids<>'[]'"
     ).fetchall()
     for row in pending:
         try:
