@@ -504,6 +504,8 @@ class PostgresMigrationTests(unittest.TestCase):
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE sessions (user_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE user_profiles (user_id INTEGER PRIMARY KEY, first_name TEXT NOT NULL, last_name TEXT NOT NULL, username TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE chat_messages (chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(chat_id,message_id));
                 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE deletion_tasks (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
@@ -526,6 +528,14 @@ class PostgresMigrationTests(unittest.TestCase):
             source.execute(
                 "INSERT INTO users VALUES(?,?,?,?,?,?,?)",
                 (user_id, "approved", "1990-01-01", "2026-12-01T00:00:00+00:00", "[]", 0, "application"),
+            )
+            source.execute(
+                "INSERT INTO user_profiles VALUES(?,?,?,?,?)",
+                (user_id, "Migration", "Profile", "migration_user", "2026-12-01T00:00:00+00:00"),
+            )
+            source.execute(
+                "INSERT INTO chat_messages VALUES(?,?,?)",
+                (user_id, 654321, "2026-12-01T00:00:00+00:00"),
             )
             source.execute(
                 "INSERT INTO review_evidence VALUES(?,?,?,?)",
@@ -569,6 +579,8 @@ class PostgresMigrationTests(unittest.TestCase):
             try:
                 user = target.execute("SELECT status,dob FROM users WHERE user_id=%s", (user_id,)).fetchone()
                 session = target.execute("SELECT stage,payload FROM sessions WHERE user_id=%s", (user_id,)).fetchone()
+                profile = target.execute("SELECT first_name,last_name,username FROM user_profiles WHERE user_id=%s", (user_id,)).fetchone()
+                tracked_message = target.execute("SELECT message_id FROM chat_messages WHERE chat_id=%s", (user_id,)).fetchone()
                 evidence = target.execute("SELECT dob,assets FROM review_evidence WHERE user_id=%s", (user_id,)).fetchone()
                 setting = target.execute("SELECT value FROM settings WHERE key=%s", ("verification_channel_id",)).fetchone()
                 task = target.execute("SELECT reason FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456)).fetchone()
@@ -577,6 +589,8 @@ class PostgresMigrationTests(unittest.TestCase):
                 removal = target.execute("SELECT attempts,last_error,action FROM community_removal_tasks WHERE user_id=%s", (user_id,)).fetchone()
                 self.assertEqual((user["status"], user["dob"]), ("approved", None))
                 self.assertEqual(session["stage"], "selfie")
+                self.assertEqual((profile["first_name"], profile["last_name"], profile["username"]), ("Migration", "Profile", "migration_user"))
+                self.assertEqual(tracked_message["message_id"], 654321)
                 self.assertEqual(evidence["dob"], "01/02/2000")
                 self.assertIn("archive-license", evidence["assets"])
                 self.assertIsNone(setting)
@@ -596,6 +610,8 @@ class PostgresMigrationTests(unittest.TestCase):
                 target.execute("DELETE FROM review_evidence WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM users WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM sessions WHERE user_id=%s", (user_id,))
+                target.execute("DELETE FROM user_profiles WHERE user_id=%s", (user_id,))
+                target.execute("DELETE FROM chat_messages WHERE chat_id=%s", (user_id,))
                 target.execute("DELETE FROM settings WHERE key=%s", ("verification_channel_id",))
                 target.execute("DELETE FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456))
                 target.execute("DELETE FROM audit_events WHERE id=%s", (799991234,))

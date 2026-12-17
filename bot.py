@@ -1196,7 +1196,6 @@ def claim_expiration_and_queue_cleanup(uid):
 async def restore_review_evidence(context, uid):
     """Rebuild a pending applicant's review album under the account-action lock."""
     async with account_action_lock():
-        """Rebuild a pending applicant's review album after the admin chat was reset."""
         row = get_user(uid)
         if not row or row["status"] != "pending":
             return False
