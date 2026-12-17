@@ -2177,7 +2177,7 @@ class ReviewEvidenceRetentionTests(unittest.IsolatedAsyncioTestCase):
             data=f"admin:reject:{uid}",
             from_user=SimpleNamespace(id=ADMIN_ID),
             message=SimpleNamespace(
-                message_id=99302,
+                message_id=99301,
                 chat=SimpleNamespace(id=ADMIN_ID),
             ),
             answer=AsyncMock(),
