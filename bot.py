@@ -1571,72 +1571,73 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         clear_session(uid)
         await send_home(update.effective_message, uid)
         return
-    await reset_private_chat(context, uid, update.effective_message.message_id)
-    status = get_status(uid)
-    if status == "pending":
-        await upsert_ui_message(update.effective_chat.id, uid, "home",
-            "<h2>REQUEST RECEIVED</h2><p>Your submission is being reviewed by the administrator.</p>",
-            reply_markup=main_menu(uid))
-    elif status == "submitting":
-        await upsert_ui_message(update.effective_chat.id, uid, "home",
-            "<h2>SUBMISSION PROCESSING</h2><p>Your materials are being delivered for review.</p>",
-            reply_markup=main_menu(uid))
-    elif status == "approved":
-        invite = db.execute(
-            "SELECT invite_link,expires_at,delivery_status FROM invite_links WHERE user_id=?",
-            (uid,),
-        ).fetchone()
-        delivery = invite["delivery_status"] if invite else "pending"
-        if invite and delivery == "sent" and datetime.fromisoformat(invite["expires_at"]) > datetime.now(timezone.utc):
-            message = (
-                "<h2>VERIFICATION APPROVED</h2>"
-                "<p>Your verification has been approved.</p>"
-                "<p>You are authorized to request access to the channel using the private invitation below.</p>"
-                "<footer>This private invitation expires in 24 hours.</footer>"
-            )
-            markup = InlineKeyboardMarkup([[
-                InlineKeyboardButton("REQUEST CHANNEL ACCESS", url=invite["invite_link"])
-            ]])
-        elif delivery == "manual":
-            message = "<h2>VERIFICATION APPROVED</h2><p>Your verification is approved. Contact the administrator for your private channel invitation.</p>"
-            markup = None
-        else:
-            message = "<h2>VERIFICATION APPROVED</h2><p>Your verification is approved, but the private invitation is not currently available. Contact the administrator.</p>"
-            markup = None
-        await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=markup)
-    elif status == "revoked":
-        if reapplication_cleanup_pending(uid):
-            message = "<h2>ACCESS REVOKED</h2><p>We will message you when removal and privacy cleanup are complete and you can submit a fresh verification application.</p>"
-        else:
-            message = "<h2>ACCESS REVOKED</h2><p>Removal and privacy cleanup are complete. You may submit a fresh verification application using the button below.</p>"
-        await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
-    elif status in ("rejected", "banned", "unbanning"):
-        message = {
-            "rejected": "<h2>APPLICATION NOT APPROVED</h2><p>You may contact the administrator if you believe this is an error.</p>",
-            "banned": "<h2>ACCOUNT BANNED</h2><p>Your account is permanently blocked. You cannot submit a verification application or request access.</p>",
-            "unbanning": "<h2>UNBAN PROCESSING</h2><p>Your Telegram ban is being removed. Verification remains unavailable until the process finishes.</p>",
-            "expired": "<h2>APPLICATION EXPIRED</h2><p>You can submit a new application.</p>"
-        }[status]
-        await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
-    else:
-        if context.args and context.args[0] == "verify":
-            _, old_payload = get_session(uid)
-            old_prompt = old_payload.get("prompt_message_id")
-            clear_session(uid)
-            if old_prompt:
-                try:
-                    await edit_ui_message(uid, int(old_prompt), consent_text(), consent_markup())
-                    prompt_id = int(old_prompt)
-                except TelegramError:
-                    await delete_message_tracked(context, uid, int(old_prompt), "replaced_applicant_prompt")
-                    prompt = await send_ui_message(uid, consent_text(), consent_markup())
-                    prompt_id = prompt["message_id"]
+    async with account_action_lock():
+        await reset_private_chat(context, uid, update.effective_message.message_id)
+        status = get_status(uid)
+        if status == "pending":
+            await upsert_ui_message(update.effective_chat.id, uid, "home",
+                "<h2>REQUEST RECEIVED</h2><p>Your submission is being reviewed by the administrator.</p>",
+                reply_markup=main_menu(uid))
+        elif status == "submitting":
+            await upsert_ui_message(update.effective_chat.id, uid, "home",
+                "<h2>SUBMISSION PROCESSING</h2><p>Your materials are being delivered for review.</p>",
+                reply_markup=main_menu(uid))
+        elif status == "approved":
+            invite = db.execute(
+                "SELECT invite_link,expires_at,delivery_status FROM invite_links WHERE user_id=?",
+                (uid,),
+            ).fetchone()
+            delivery = invite["delivery_status"] if invite else "pending"
+            if invite and delivery == "sent" and datetime.fromisoformat(invite["expires_at"]) > datetime.now(timezone.utc):
+                message = (
+                    "<h2>VERIFICATION APPROVED</h2>"
+                    "<p>Your verification has been approved.</p>"
+                    "<p>You are authorized to request access to the channel using the private invitation below.</p>"
+                    "<footer>This private invitation expires in 24 hours.</footer>"
+                )
+                markup = InlineKeyboardMarkup([[
+                    InlineKeyboardButton("REQUEST CHANNEL ACCESS", url=invite["invite_link"])
+                ]])
+            elif delivery == "manual":
+                message = "<h2>VERIFICATION APPROVED</h2><p>Your verification is approved. Contact the administrator for your private channel invitation.</p>"
+                markup = None
             else:
-                prompt_id = await upsert_ui_message(uid, uid, "home", consent_text(), consent_markup())
-            save_session(uid, "consent", {"prompt_message_id": prompt_id})
+                message = "<h2>VERIFICATION APPROVED</h2><p>Your verification is approved, but the private invitation is not currently available. Contact the administrator.</p>"
+                markup = None
+            await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=markup)
+        elif status == "revoked":
+            if reapplication_cleanup_pending(uid):
+                message = "<h2>ACCESS REVOKED</h2><p>We will message you when removal and privacy cleanup are complete and you can submit a fresh verification application.</p>"
+            else:
+                message = "<h2>ACCESS REVOKED</h2><p>Removal and privacy cleanup are complete. You may submit a fresh verification application using the button below.</p>"
+            await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
+        elif status in ("rejected", "banned", "unbanning"):
+            message = {
+                "rejected": "<h2>APPLICATION NOT APPROVED</h2><p>You may contact the administrator if you believe this is an error.</p>",
+                "banned": "<h2>ACCOUNT BANNED</h2><p>Your account is permanently blocked. You cannot submit a verification application or request access.</p>",
+                "unbanning": "<h2>UNBAN PROCESSING</h2><p>Your Telegram ban is being removed. Verification remains unavailable until the process finishes.</p>",
+                "expired": "<h2>APPLICATION EXPIRED</h2><p>You can submit a new application.</p>"
+            }[status]
+            await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
         else:
-            await send_home(update.effective_message, uid)
-
+            if context.args and context.args[0] == "verify":
+                _, old_payload = get_session(uid)
+                old_prompt = old_payload.get("prompt_message_id")
+                clear_session(uid)
+                if old_prompt:
+                    try:
+                        await edit_ui_message(uid, int(old_prompt), consent_text(), consent_markup())
+                        prompt_id = int(old_prompt)
+                    except TelegramError:
+                        await delete_message_tracked(context, uid, int(old_prompt), "replaced_applicant_prompt")
+                        prompt = await send_ui_message(uid, consent_text(), consent_markup())
+                        prompt_id = prompt["message_id"]
+                else:
+                    prompt_id = await upsert_ui_message(uid, uid, "home", consent_text(), consent_markup())
+                save_session(uid, "consent", {"prompt_message_id": prompt_id})
+            else:
+                await send_home(update.effective_message, uid)
+    
 
 async def delete_review_messages(context, uid):
     row = get_user(uid)
