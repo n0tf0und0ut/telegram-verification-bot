@@ -912,6 +912,22 @@ def set_setting(key, value):
                (key, str(value)))
     db.commit()
 
+async def disable_message_keyboard(chat_id, message_id):
+    """Remove inline controls before a dashboard is retired or replaced."""
+    try:
+        await telegram_api("editMessageReplyMarkup", {
+            "chat_id": chat_id, "message_id": int(message_id),
+            "reply_markup": {"inline_keyboard": []},
+        })
+    except TelegramError as exc:
+        lowered = str(exc).lower()
+        if ("message is not modified" in lowered
+                or "message to edit not found" in lowered
+                or "message not found" in lowered):
+            return
+        raise TelegramError("Could not safely disable the previous dashboard keyboard.") from None
+
+
 async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
     """Maintain one editable top-level UI message per user and purpose."""
     key = f"ui_message:{uid}:{purpose}"
@@ -927,18 +943,12 @@ async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
             # A replacement dashboard must never coexist with an old live keyboard.
             # Disable its buttons first; if that cannot be confirmed, fail closed.
             try:
-                await telegram_api("editMessageReplyMarkup", {
-                    "chat_id": chat_id, "message_id": int(existing),
-                    "reply_markup": {"inline_keyboard": []},
-                })
-            except TelegramError as disable_error:
-                disable_text = str(disable_error).lower()
-                already_gone = "message to edit not found" in disable_text or "message not found" in disable_text
-                if "message is not modified" not in disable_text and not already_gone:
-                    enqueue_deletion(chat_id, int(existing), f"ui:{uid}:{purpose}")
-                    raise TelegramError(
-                        "The previous dashboard could not be safely disabled; refusing to create a duplicate."
-                    ) from None
+                await disable_message_keyboard(chat_id, int(existing))
+            except TelegramError:
+                enqueue_deletion(chat_id, int(existing), f"ui:{uid}:{purpose}")
+                raise TelegramError(
+                    "The previous dashboard could not be safely disabled; refusing to create a duplicate."
+                ) from None
             try:
                 await telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": int(existing)})
             except TelegramError:
@@ -1151,11 +1161,22 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     uid = update.effective_user.id
     record_profile(update.effective_user)
-    await reset_private_chat(context, uid, update.effective_message.message_id)
     if is_admin(uid):
+        # Serialize refresh against every other dashboard trigger. Disable and
+        # delete the previous dashboard before its replacement can be created.
+        async with ADMIN_DASHBOARD_LOCK:
+            dashboard_id = get_setting(f"ui_message:{uid}:home")
+            if dashboard_id:
+                try:
+                    await disable_message_keyboard(update.effective_chat.id, int(dashboard_id))
+                except TelegramError:
+                    enqueue_deletion(update.effective_chat.id, int(dashboard_id), "ui:admin:home")
+                    raise
+            await reset_private_chat(context, uid, update.effective_message.message_id)
         clear_session(uid)
         await send_home(update.effective_message, uid)
         return
+    await reset_private_chat(context, uid, update.effective_message.message_id)
     status = get_status(uid)
     if status == "pending":
         await upsert_ui_message(update.effective_chat.id, uid, "home",
