@@ -1877,10 +1877,15 @@ async def admin_callback(q, context, action, parts):
         await edit_query(q, "<h2>DELETION ACKNOWLEDGED</h2><p>The review message was marked handled. Only use this after manually deleting it from the administrator chat.</p>", reply_markup=admin_menu())
     elif action == "cleanup":
         # Retry transient failures without resetting permanent 48-hour failures.
+        permanent_failure_predicate = (
+            "POSITION('48 hours' IN LOWER(COALESCE(last_error,'')))=0 "
+            "AND POSITION('48-hour' IN LOWER(COALESCE(last_error,'')))=0"
+            if db.backend == "postgres" else
+            "instr(lower(COALESCE(last_error,'')),'48 hours')=0 "
+            "AND instr(lower(COALESCE(last_error,'')),'48-hour')=0"
+        )
         db.execute(
-            "UPDATE deletion_tasks SET attempts=0,next_attempt_at=? "
-            "WHERE POSITION('48 hours' IN LOWER(COALESCE(last_error,'')))=0 "
-            "AND POSITION('48-hour' IN LOWER(COALESCE(last_error,'')))=0",
+            "UPDATE deletion_tasks SET attempts=0,next_attempt_at=? WHERE " + permanent_failure_predicate,
             (now(),),
         )
         db.execute(
@@ -1894,7 +1899,7 @@ async def admin_callback(q, context, action, parts):
         removals = db.execute("SELECT COUNT(*) n FROM community_removal_tasks").fetchone()["n"]
         exhausted = db.execute(
             "SELECT id,message_id,reason FROM deletion_tasks WHERE attempts>=? "
-            "AND POSITION('review:' IN reason)=1 ORDER BY id LIMIT 8",
+            "AND substr(reason,1,7)='review:' ORDER BY id LIMIT 8",
             (MAX_DELETION_ATTEMPTS,),
         ).fetchall()
         ack_buttons = [[InlineKeyboardButton(
