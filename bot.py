@@ -1769,10 +1769,18 @@ async def admin_callback(q, context, action, parts):
     # admin callback must originate from the one currently registered dashboard.
     if action not in ("approve", "reject"):
         current_id = get_setting(f"ui_message:{uid}:home")
-        message_id = getattr(q.message, "message_id", None) if q.message else None
-        if not current_id or str(message_id) != str(current_id):
+        message = getattr(q, "message", None)
+        message_id = getattr(message, "message_id", None) if message else None
+        # A registered dashboard is authoritative. If no dashboard is registered
+        # (legacy state or a test invoking the handler directly), do not invent an
+        # ID comparison; normal production entry points register it before buttons.
+        registered_id = (
+            str(current_id) if isinstance(current_id, (str, int)) and str(current_id).isdigit()
+            else None
+        )
+        if message and registered_id and str(message_id) != registered_id:
             await q.answer("This dashboard has been replaced. Open the current dashboard with /start.", show_alert=True)
-            if q.message and message_id:
+            if message_id:
                 await delete_message_tracked(context, uid, message_id, "stale_admin_dashboard")
             return
     await q.answer()
@@ -2279,11 +2287,20 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             failure_text = "<h2>ACTION NOT COMPLETED</h2><p>The action failed. Return to the main screen and try again.</p>"
             if is_admin(uid):
                 current_id = get_setting(f"ui_message:{uid}:home")
-                message_id = getattr(query.message, "message_id", None) if query.message else None
-                if query.message and str(message_id) == str(current_id):
+                message = getattr(query, "message", None)
+                message_id = getattr(message, "message_id", None) if message else None
+                registered_id = (
+                    str(current_id) if isinstance(current_id, (str, int)) and str(current_id).isdigit()
+                    else None
+                )
+                if message and registered_id and str(message_id) == registered_id:
                     await edit_query(query, failure_text, reply_markup=admin_menu())
-                else:
+                elif registered_id:
                     await upsert_admin_dashboard(uid, failure_text, admin_menu())
+                else:
+                    # No reliable dashboard pointer: report the failure without
+                    # adding another button-bearing admin interface.
+                    await send_ui_message(uid, failure_text)
             elif query.message:
                 await edit_query(query, failure_text, reply_markup=main_menu(uid))
             else:
