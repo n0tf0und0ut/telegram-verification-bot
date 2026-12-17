@@ -36,7 +36,8 @@ API_CLIENT = None
 ACCOUNT_ACTION_LOCK = None
 ACCOUNT_ACTION_LOCK_LOOP = None
 MAX_DELETION_ATTEMPTS = 12
-ADMIN_DASHBOARD_LOCK = asyncio.Lock()
+ADMIN_DASHBOARD_LOCK = None
+ADMIN_DASHBOARD_LOCK_LOOP = None
 
 
 def local_community_date():
@@ -937,6 +938,16 @@ def expire_sessions(hours=24):
     return cur.rowcount
 
 
+def admin_dashboard_lock():
+    """Return the dashboard serialization lock for the current event loop."""
+    global ADMIN_DASHBOARD_LOCK, ADMIN_DASHBOARD_LOCK_LOOP
+    loop = asyncio.get_running_loop()
+    if ADMIN_DASHBOARD_LOCK is None or ADMIN_DASHBOARD_LOCK_LOOP is not loop:
+        ADMIN_DASHBOARD_LOCK = asyncio.Lock()
+        ADMIN_DASHBOARD_LOCK_LOOP = loop
+    return ADMIN_DASHBOARD_LOCK
+
+
 def is_admin(uid):
     return uid == ADMIN_ID
 
@@ -1067,7 +1078,7 @@ async def cleanup_legacy_admin_dashboards(chat_id):
 
 async def upsert_admin_dashboard(chat_id, html, reply_markup=None):
     """Serialize all admin dashboard creation through one canonical message slot."""
-    async with ADMIN_DASHBOARD_LOCK:
+    async with admin_dashboard_lock():
         await cleanup_legacy_admin_dashboards(chat_id)
         return await upsert_ui_message(chat_id, ADMIN_ID, "home", html, reply_markup)
 
@@ -1270,7 +1281,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(uid):
         # Serialize refresh against every other dashboard trigger. Disable and
         # delete the previous dashboard before its replacement can be created.
-        async with ADMIN_DASHBOARD_LOCK:
+        async with admin_dashboard_lock():
             dashboard_id = get_setting(f"ui_message:{uid}:home")
             if dashboard_id:
                 try:
