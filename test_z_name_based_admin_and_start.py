@@ -103,6 +103,16 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
             send.assert_not_awaited()
             db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
             db.commit()
+            set_user(uid, "revoked", review_ids=[920])
+            db.execute(
+                "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) VALUES(?,?,?,?,?)",
+                (ADMIN_ID, 920, f"review:{uid}", "now", "now"),
+            )
+            db.commit()
+            self.assertFalse(await notify_reapplication_ready(SimpleNamespace(), uid))
+            send.assert_not_awaited()
+            db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (ADMIN_ID, 920))
+            set_user(uid, "revoked", review_ids=[])
             self.assertTrue(await notify_reapplication_ready(SimpleNamespace(), uid))
             self.assertFalse(await notify_reapplication_ready(SimpleNamespace(), uid))
             send.assert_awaited_once()
