@@ -2147,10 +2147,11 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
             async def ban_chat_member(self, chat_id, uid): self.banned.append((chat_id,uid))
             async def unban_chat_member(self, chat_id, uid, only_if_banned=True): self.unbanned.append((chat_id,uid,only_if_banned))
         fake=FakeBot(); set_user(target,"approved")
-        with patch("bot.delete_review_messages", AsyncMock()):
+        with patch("bot.delete_review_messages", AsyncMock()), \
+             patch("bot.replace_user_dashboard", new=AsyncMock(return_value=1204)):
             result=await ban_account(SimpleNamespace(bot=fake),target)
-        self.assertTrue(result["banned"]); self.assertEqual(get_status(target),"banned")
-        self.assertTrue(await unban_account(SimpleNamespace(bot=fake),target))
+            self.assertTrue(result["banned"]); self.assertEqual(get_status(target),"banned")
+            self.assertTrue(await unban_account(SimpleNamespace(bot=fake),target))
         self.assertEqual(get_status(target),"new")
         self.assertEqual(fake.unbanned,[(CHANNEL_ID,target,True)])
         db.execute("DELETE FROM users WHERE user_id=?",(target,)); db.commit()
@@ -2176,14 +2177,16 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
             (target, now(), now()),
         )
         db.commit()
-        self.assertEqual(await unban_account(SimpleNamespace(bot=FirstCallFailsBot()), target), "queued")
+        with patch("bot.replace_user_dashboard", new=AsyncMock(return_value=1205)):
+            self.assertEqual(await unban_account(SimpleNamespace(bot=FirstCallFailsBot()), target), "queued")
         self.assertEqual(get_status(target), "unbanning")
         task = db.execute("SELECT action,attempts FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone()
         self.assertEqual(task["action"], "unban")
         db.execute("UPDATE community_removal_tasks SET next_attempt_at=? WHERE user_id=?", (now(), target))
         db.commit()
         fake = RecoveringBot()
-        await retry_community_removals(SimpleNamespace(bot=fake))
+        with patch("bot.replace_user_dashboard", new=AsyncMock(return_value=1206)):
+            await retry_community_removals(SimpleNamespace(bot=fake))
         self.assertEqual(fake.unbanned, [(CHANNEL_ID, target, True)])
         self.assertIsNone(db.execute("SELECT user_id FROM community_removal_tasks WHERE user_id=?", (target,)).fetchone())
         self.assertEqual(get_status(target), "new")
@@ -2220,7 +2223,8 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
         class FailingBot:
             async def ban_chat_member(self, chat_id, uid): raise TelegramError("temporary")
         set_user(target,"approved")
-        with patch("bot.delete_review_messages", AsyncMock()):
+        with patch("bot.delete_review_messages", AsyncMock()), \
+             patch("bot.replace_user_dashboard", new=AsyncMock(return_value=1207)):
             result=await ban_account(SimpleNamespace(bot=FailingBot()),target)
         self.assertFalse(result["banned"]); self.assertEqual(get_status(target),"banned")
         task=db.execute("SELECT action,attempts FROM community_removal_tasks WHERE user_id=?",(target,)).fetchone()
@@ -2504,7 +2508,7 @@ class ApplicantStatusNotificationTests(unittest.IsolatedAsyncioTestCase):
         from bot import main_menu
         for uid, status in ((799997104, "banned"), (799997105, "unbanning")):
             set_user(uid, status)
-            self.assertEqual(main_menu(uid).inline_keyboard, ())
+            self.assertEqual(len(main_menu(uid).inline_keyboard), 0)
             db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
 
