@@ -582,11 +582,8 @@ async def notify_reapplication_ready(context, uid):
     """Notify a revoked user once, but only after every removal artifact is gone."""
     if get_status(uid) != "revoked" or reapplication_cleanup_pending(uid):
         return False
-    already_notified = db.execute(
-        "SELECT 1 FROM audit_events WHERE target_id=? AND event='reapplication_ready_notified' LIMIT 1",
-        (uid,),
-    ).fetchone()
-    if already_notified:
+    notification_key = f"reapplication_ready_notified:{uid}"
+    if get_setting(notification_key):
         return False
     markup = InlineKeyboardMarkup([[
         InlineKeyboardButton("Reapply for verification", callback_data="user:start")
@@ -601,6 +598,7 @@ async def notify_reapplication_ready(context, uid):
     except TelegramError as exc:
         log.warning("Could not notify revoked user %s that reapplication is ready: %s", uid, type(exc).__name__)
         return False
+    set_setting(notification_key, now())
     audit(ADMIN_ID, uid, "reapplication_ready_notified")
     return True
 
