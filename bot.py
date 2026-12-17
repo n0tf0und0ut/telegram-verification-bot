@@ -397,8 +397,7 @@ if db.backend == "postgres":
     db.execute("ALTER TABLE deletion_tasks ADD COLUMN IF NOT EXISTS next_attempt_at TEXT NOT NULL DEFAULT ''")
     db.execute("ALTER TABLE community_removal_tasks ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'remove'")
 else:
-    cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
-    for name, declaration in (
+    cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}    for name, declaration in (
         ("review_message_ids", "TEXT"),
         ("keep_review", "INTEGER NOT NULL DEFAULT 0"),
         ("source", "TEXT NOT NULL DEFAULT 'application'"),
@@ -797,8 +796,7 @@ async def retry_deletions(context, limit=100):
                             )
                     except (ValueError, TypeError, json.JSONDecodeError):
                         log.exception("Could not reconcile missing review message %s", row["message_id"])
-            else:
-                record_deletion_failure(row, exc)
+            else:                record_deletion_failure(row, exc)
         except TelegramError as exc:
             record_deletion_failure(row, exc)
     db.commit()
@@ -1197,8 +1195,7 @@ async def restore_review_evidence(context, uid):
             int(item["message_id"]) for item in db.execute(
                 "SELECT message_id FROM chat_messages WHERE chat_id=?", (ADMIN_ID,)
             ).fetchall()
-        }
-        if all(int(mid) in tracked for mid in existing_ids):
+        }        if all(int(mid) in tracked for mid in existing_ids):
             return True
     evidence = get_review_evidence(uid)
     if not evidence:
@@ -1597,8 +1594,7 @@ async def select_member(q, context, action, target, page=0):
                              [InlineKeyboardButton("Confirm", callback_data=f"admin:{confirm}:{target}")],
                              [InlineKeyboardButton("Cancel", callback_data=f"admin:{cancel}")],
                          ]))
-    else:
-        await edit_query(q, "<h2>SELECTION UNAVAILABLE</h2>", reply_markup=admin_menu())
+    else:        await edit_query(q, "<h2>SELECTION UNAVAILABLE</h2>", reply_markup=admin_menu())
 
 
 async def admin_callback(q, context, action, parts):
@@ -1904,9 +1900,9 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             page = int(payload.get("year_page", 2))
             await edit_query(q, dob_day_text(year, month), reply_markup=dob_day_markup(year, month, page))
         elif stage == "license":
-            await edit_query(q, "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>Send a clear image of the front of your driver's license.</p>", reply_markup=cancel_button())
+            await edit_query(q, "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>Tap the attachment icon (📎), select Gallery or Photos, and upload a clear photo of the front of your ID.</p>", reply_markup=cancel_button())
         elif stage == "selfie":
-            await edit_query(q, "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>Send a clear, recent selfie with your face fully visible.</p>", reply_markup=cancel_button())
+            await edit_query(q, "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>Tap the attachment icon (📎), select Gallery or Photos, and upload a clear selfie showing your face.</p>", reply_markup=cancel_button())
         else:
             await edit_query(q, "<h2>NO ACTIVE SESSION</h2><p>Start a new verification from the main screen.</p>", reply_markup=main_menu(uid))
     elif action == "consent":
@@ -1984,7 +1980,7 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         payload["dob"] = dob_text
         await edit_query(q,
             "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>"
-            "Send a clear image of the <b>front</b> of your license. "
+            "Tap the attachment icon (📎), select Gallery or Photos, and upload a clear photo of the front of your ID. "
             "The date of birth and ID photo must be readable.</p>",
             reply_markup=cancel_button())
         save_session(uid, "license", payload)
@@ -1997,8 +1993,7 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "new": "<i>No application has been submitted.</i>",
             "pending": "<h3>IN REVIEW</h3><p>Your request is awaiting an administrator decision.</p>",
             "submitting": "<h3>SUBMISSION PROCESSING</h3><p>Your materials are being delivered for review.</p>",
-            "approved": "<h3>APPROVED</h3><p>Check your private invitation message.</p>",
-            "rejected": "<h3>NOT APPROVED</h3><p>Contact the administrator if you believe this is an error.</p>",
+            "approved": "<h3>APPROVED</h3><p>Check your private invitation message.</p>",            "rejected": "<h3>NOT APPROVED</h3><p>Contact the administrator if you believe this is an error.</p>",
             "revoked": "<h2>ACCESS REVOKED</h2><p>You may reapply after removal cleanup completes.</p>",
             "expired": "<h3>EXPIRED</h3><p>You can submit a new request.</p>",
         }
@@ -2321,7 +2316,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         await edit_prompt(
             context, uid, payload,
             "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>"
-            "Send a clear, recent selfie with your face fully visible. "
+            "Tap the attachment icon (📎), select Gallery or Photos, and upload a clear selfie showing your face. "
             "</p><footer>Send as a photo or image file to preserve original quality.</footer>",
             cancel_button())
         save_session(uid, "selfie", payload)
@@ -2397,8 +2392,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
             main_menu(uid))
 
 
-async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await process_upload(update, context, {"kind": "photo", "file_id": update.message.photo[-1].file_id})
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):    await process_upload(update, context, {"kind": "photo", "file_id": update.message.photo[-1].file_id})
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
