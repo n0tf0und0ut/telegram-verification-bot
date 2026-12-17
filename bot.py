@@ -844,7 +844,7 @@ def main_menu(uid):
     status = get_status(uid)
     stage, _ = get_session(uid)
     buttons = []
-    if status in ("new", "expired", "revoked"):
+    if status in ("new", "expired") or (status == "revoked" and not reapplication_cleanup_pending(uid)):
         buttons.append([InlineKeyboardButton(
             "Reapply for verification" if status == "revoked" else ("Continue verification" if stage else "Start verification"),
             callback_data="user:start" if status == "revoked" else ("user:resume" if stage else "user:start"))])
@@ -1041,7 +1041,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             message = "<h2>ACCESS APPROVED</h2><p>Your invitation is being prepared. Please check again shortly.</p>"
         await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
     elif status == "revoked":
-        message = "<h2>ACCESS REVOKED</h2><p>You may submit a fresh verification application. Select the button below once removal cleanup has completed.</p>"
+        message = "<h2>ACCESS REVOKED</h2><p>We will message you when removal and privacy cleanup are complete and you can submit a fresh verification application.</p>"
         await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
     elif status in ("rejected", "banned", "unbanning", "expired"):
         message = {
@@ -1964,6 +1964,9 @@ async def _revoke_account_locked(context, target_id, actor_id):
         # Revocation invalidates the applicant's in-progress verification data.
         # Reapplication also clears legacy sessions atomically at its state change.
         db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
+        # A later revocation after a successful reapplication must generate a
+        # fresh readiness notification rather than inheriting the old marker.
+        db.execute("DELETE FROM settings WHERE key=?", (f"reapplication_ready_notified:{target_id}",))
         db.execute(
             "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
             "VALUES(?,0,?,?,'remove') ON CONFLICT(user_id) DO UPDATE SET attempts=0,last_error=NULL,next_attempt_at=excluded.next_attempt_at,action='remove'",
