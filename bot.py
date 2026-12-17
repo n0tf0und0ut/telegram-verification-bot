@@ -2591,23 +2591,52 @@ async def expire_pending_applications(context, days=1):
                 ids = json.loads(row["review_message_ids"] or "[]")
             except (TypeError, json.JSONDecodeError):
                 ids = []
-            changed = db.execute(
-                "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',updated_at=? "
-                "WHERE user_id=? AND status='submitting'",
-                (now(), uid),
-            ).rowcount
-            if changed == 1:
-                for message_id in ids:
-                    db.execute(
-                        "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) "
-                        "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING",
-                        (ADMIN_ID, message_id, f"review:{uid}", now(), now()),
-                    )
-                db.execute("DELETE FROM review_evidence WHERE user_id=?", (uid,))
-                db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-                recovered = True
+            evidence = db.execute(
+                "SELECT 1 FROM review_evidence WHERE user_id=?", (uid,)
+            ).fetchone()
+            if ids:
+                changed = db.execute(
+                    "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',updated_at=? "
+                    "WHERE user_id=? AND status='submitting'",
+                    (now(), uid),
+                ).rowcount
+                if changed == 1:
+                    for message_id in ids:
+                        db.execute(
+                            "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) "
+                            "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING",
+                            (ADMIN_ID, message_id, f"review:{uid}", now(), now()),
+                        )
+                    db.execute("DELETE FROM review_evidence WHERE user_id=?", (uid,))
+                    db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                    recovered = True
+                    recovery_event = "submission_reservation_expired"
+            elif evidence:
+                # The Telegram send may have completed just before the worker
+                # died, but its message IDs were not committed. Preserve the
+                # evidence and move the case to pending so an admin can restore
+                # the review album instead of silently losing the application.
+                changed = db.execute(
+                    "UPDATE users SET status='pending',review_message_ids='[]',updated_at=? "
+                    "WHERE user_id=? AND status='submitting'",
+                    (now(), uid),
+                ).rowcount
+                if changed == 1:
+                    db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                    recovered = True
+                    recovery_event = "submission_recovered_for_admin_review"
+            else:
+                changed = db.execute(
+                    "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',updated_at=? "
+                    "WHERE user_id=? AND status='submitting'",
+                    (now(), uid),
+                ).rowcount
+                if changed == 1:
+                    db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                    recovered = True
+                    recovery_event = "submission_reservation_expired"
         if recovered:
-            audit(ADMIN_ID, uid, "submission_reservation_expired")
+            audit(ADMIN_ID, uid, recovery_event)
     expired_count = 0
     for row in rows:
         uid = row["user_id"]

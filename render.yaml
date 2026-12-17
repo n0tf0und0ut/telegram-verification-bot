@@ -11,3 +11,7 @@ services:
         sync: false
       - key: CHANNEL_ID
         sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: COMMUNITY_TIMEZONE
+        value: America/New_York

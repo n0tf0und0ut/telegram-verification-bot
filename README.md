@@ -106,6 +106,8 @@ Required service configuration:
 
 EthioDeploy stops the old worker before starting the new one, which avoids overlapping long-polling processes. The Postgres addon survives app redeployments and has provider-managed backups.
 
+The included `render.yaml` is a Render worker manifest, not an EthioDeploy configuration. If deploying through Render, provide a persistent PostgreSQL `DATABASE_URL`; the manifest intentionally does not provision a database or contain credentials. For EthioDeploy, follow the background-worker and managed-Postgres setup above.
+
 ### Local development
 
 SQLite is supported only as an explicit local/test backend:
