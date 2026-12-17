@@ -1234,7 +1234,8 @@ async def deliver_user_status_notice(uid, status):
 
 async def retry_pending_user_status_notices():
     rows = db.execute(
-        "SELECT key FROM settings WHERE key LIKE 'user_status_notice:%' AND value='pending'"
+        "SELECT key FROM settings WHERE key LIKE ? AND value=?",
+        ("user_status_notice:%", "pending"),
     ).fetchall()
     for row in rows:
         parts = row["key"].split(":")
