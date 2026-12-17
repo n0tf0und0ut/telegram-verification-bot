@@ -1697,14 +1697,18 @@ async def admin_callback(q, context, action, parts):
             reply_markup=keyboard)
     elif action in ("approve", "reject"):
         applicant = int(parts[2])
-        row = get_user(applicant)
         status = "approved" if action == "approve" else "rejected"
-        if not row or not transition_user(applicant, "pending", status):
+        # Serialize the pending->decision transition with review restoration.
+        # A restored album cannot be sent after the decision has been claimed.
+        async with account_action_lock():
+            row = get_user(applicant)
+            claimed = bool(row and transition_user(applicant, "pending", status))
+            keep = bool(row["keep_review"]) if row else False
+        if not claimed:
             await edit_query(q, "<h2>DECISION ALREADY RECORDED</h2><p>No further action is available.</p>", reply_markup=admin_back())
             return
         # Claim the decision before external side effects; duplicate taps cannot
         # overwrite the decision or trigger a second invitation.
-        keep = bool(row["keep_review"])
         if not keep:
             await delete_review_messages(context, applicant)
             clear_review_evidence(applicant)
