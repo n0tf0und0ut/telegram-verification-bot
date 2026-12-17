@@ -2049,7 +2049,8 @@ class DurableCommunityRemovalTests(unittest.IsolatedAsyncioTestCase):
                 self.unbanned.append((chat_id, target, only_if_banned))
 
         bot = RecoveringBot()
-        with patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 1602})) as notify:
+        with patch("bot.reapplication_cleanup_pending", side_effect=lambda uid: uid != user_id), \
+             patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 1602})) as notify:
             await retry_community_removals(SimpleNamespace(bot=bot))
         self.assertEqual(bot.banned, [(CHANNEL_ID, user_id)])
         reapplication_notices = [
