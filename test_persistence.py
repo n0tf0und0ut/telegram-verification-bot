@@ -2474,6 +2474,22 @@ class ApplicantStatusNotificationTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
         db.commit()
 
+    async def test_ambiguous_telegram_send_is_not_automatically_duplicated(self):
+        uid = 799997113
+        set_user(uid, "banned")
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
+        with patch("bot.replace_user_dashboard", new=AsyncMock(
+            side_effect=TelegramError("STATUS_NOTICE_DELIVERY_AMBIGUOUS")
+        )) as replace:
+            self.assertFalse(await deliver_user_status_notice(uid, "banned"))
+            self.assertEqual(get_setting(f"user_status_notice:{uid}:banned"), "sending")
+            await retry_pending_user_status_notices()
+        replace.assert_awaited_once()
+        self.assertEqual(get_setting(f"user_status_notice:{uid}:banned"), "sending")
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
+        db.commit()
+
     async def test_stale_ban_notice_is_discarded_after_account_is_reinstated(self):
         uid = 799997112
         set_user(uid, "new")
