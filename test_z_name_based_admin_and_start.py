@@ -22,6 +22,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM users WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM sessions WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{ADMIN_ID}:home",))
+        db.execute("DELETE FROM settings WHERE key='admin_dashboard_cleanup_v1'")
         db.execute("DELETE FROM community_removal_tasks WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM invite_links WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM audit_events WHERE target_id BETWEEN 880000 AND 880099")
@@ -494,6 +495,56 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.await_args.args[1]["reply_markup"], {"inline_keyboard": []})
         context.bot.delete_message.assert_any_await(chat_id=ADMIN_ID, message_id=987)
         home.assert_awaited_once_with(message, ADMIN_ID)
+
+
+    async def test_first_dashboard_refresh_removes_legacy_button_interfaces_but_preserves_review_albums(self):
+        from bot import upsert_admin_dashboard
+        applicant = 880032
+        old_dashboard, current_dashboard = 989, 990
+        album_ids = [991, 992]
+        set_user(applicant, "pending", review_ids=album_ids)
+        set_setting(f"ui_message:{ADMIN_ID}:home", str(current_dashboard))
+        for message_id in [old_dashboard, current_dashboard, *album_ids]:
+            track_chat_message(ADMIN_ID, message_id)
+        calls = []
+        async def api(method, payload):
+            calls.append((method, payload))
+            return True
+        with patch("bot.telegram_api", new=AsyncMock(side_effect=api)), \
+             patch("bot.edit_ui_message", new=AsyncMock()) as edit, \
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            result = await upsert_admin_dashboard(ADMIN_ID, "Updated dashboard", main_menu(ADMIN_ID))
+        self.assertEqual(result, current_dashboard)
+        self.assertEqual([method for method, _ in calls], ["editMessageReplyMarkup", "deleteMessage"])
+        self.assertEqual(calls[0][1]["message_id"], old_dashboard)
+        self.assertEqual(calls[1][1]["message_id"], old_dashboard)
+        edit.assert_awaited_once()
+        send.assert_not_awaited()
+        self.assertIsNotNone(get_setting("admin_dashboard_cleanup_v1"))
+        self.assertIsNone(db.execute(
+            "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, old_dashboard),
+        ).fetchone())
+        for message_id in [current_dashboard, *album_ids]:
+            self.assertIsNotNone(db.execute(
+                "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+                (ADMIN_ID, message_id),
+            ).fetchone())
+
+    async def test_legacy_dashboard_cleanup_fails_closed_on_telegram_api_failure(self):
+        from bot import upsert_admin_dashboard
+        from telegram.error import TelegramError
+        legacy_id = 993
+        track_chat_message(ADMIN_ID, legacy_id)
+        with patch("bot.telegram_api", new=AsyncMock(side_effect=TelegramError("network unavailable"))), \
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            with self.assertRaises(TelegramError):
+                await upsert_admin_dashboard(ADMIN_ID, "New dashboard", main_menu(ADMIN_ID))
+        send.assert_not_awaited()
+        self.assertIsNone(get_setting("admin_dashboard_cleanup_v1"))
+        db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (ADMIN_ID, legacy_id))
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (ADMIN_ID, legacy_id))
+        db.commit()
 
 
 if __name__ == "__main__":
