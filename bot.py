@@ -2933,6 +2933,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         user = update.effective_user
         username = "@" + user.username if user.username else "(no username)"
         review_ids = []
+        submission_committed = False
         try:
             record_profile(user)
             review_html = (
@@ -2967,6 +2968,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
                 clear_review_evidence(uid)
                 clear_session(uid)
                 return
+            submission_committed = True
             clear_session(uid)
             try:
                 audit(uid, uid, "application_submitted")
@@ -2976,9 +2978,12 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         except Exception:
             # Once pending is committed, never roll back or delete its review
             # album because a later notification/audit operation failed.
-            if get_status(uid) == "pending":
-                clear_session(uid)
-                log.exception("Application %s is pending; post-submit processing failed", uid)
+            if submission_committed or get_status(uid) in ("pending", "approved", "rejected", "revoked", "banned", "unbanning"):
+                try:
+                    clear_session(uid)
+                except Exception:
+                    log.exception("Could not clear residual session after committed submission for %s", uid)
+                log.exception("Application %s was already committed; post-submit processing failed", uid)
                 return
             log.exception("Could not submit review for applicant %s", uid)
             for mid in review_ids:
