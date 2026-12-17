@@ -921,6 +921,8 @@ async def retry_community_removals(context, limit=50, only_user_id=None):
                     except TelegramError:
                         log.exception("Could not alert administrator about failed %s for %s", action, uid)
             db.commit()
+            if succeeded and invite_revoked and action == "unban" and get_status(uid) == "new":
+                await deliver_user_status_notice(uid, "reinstated")
 
     # Sweep eligible revoked users as well as the task just retried. This also
     # catches successful cleanup after a restart and retries failed notifications.
@@ -2848,6 +2850,11 @@ async def ban_account(context, target_id, actor_id=ADMIN_ID):
     if target_id <= 0 or target_id == ADMIN_ID:
         raise ValueError("Invalid ban target.")
     async with account_action_lock():
+        previous_status = get_status(target_id)
+        if previous_status != "banned":
+            db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:banned",))
+        db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:reinstated",))
+        db.commit()
         with db.transaction():
             db.execute(
                 "INSERT INTO users(user_id,status,dob,updated_at,review_message_ids,keep_review,source) "
@@ -2907,6 +2914,8 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
     async with account_action_lock():
         if get_status(target_id) != "banned":
             return False
+        db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:reinstated",))
+        db.commit()
         # Keep admission closed while Telegram processes the unban. Once the
         # unban succeeds, reset the account to a clean new-applicant state.
         with db.transaction():
