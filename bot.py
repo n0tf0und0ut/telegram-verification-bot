@@ -2383,10 +2383,13 @@ async def admin_callback(q, context, action, parts):
         except (IndexError, TypeError, ValueError):
             target = pending_target = 0
         if (stage != "admin_ban_confirm" or target <= 0 or target != pending_target
-                or target == ADMIN_ID or get_status(target) != payload.get("target_status")
-                or not has_interacted_with_bot(target)):
+                or target == ADMIN_ID or get_status(target) != payload.get("target_status")):
             clear_session(uid)
-            await edit_query(q, "<h2>INVALID BAN TARGET</h2><p>The owner account is protected and cannot be banned.</p>", reply_markup=admin_menu())
+            await edit_query(q, "<h2>INVALID BAN TARGET</h2><p>The confirmation is invalid or the account status changed. No ban was applied.</p>", reply_markup=admin_menu())
+            return
+        if not has_interacted_with_bot(target):
+            clear_session(uid)
+            await edit_query(q, "<h2>ACCOUNT NOT KNOWN</h2><p>This person has never interacted with the bot. No ban was applied.</p>", reply_markup=admin_menu())
             return
         clear_session(uid)
         result = await ban_account(context, target, actor_id=uid)
