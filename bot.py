@@ -874,10 +874,12 @@ async def retry_community_removals(context, limit=50, only_user_id=None):
 
     # Sweep eligible revoked users as well as the task just retried. This also
     # catches successful cleanup after a restart and retries failed notifications.
-    ready_users = db.execute(
-        "SELECT u.user_id FROM users u "
-        "WHERE u.status='revoked'"
-    ).fetchall()
+    ready_query = "SELECT u.user_id FROM users u WHERE u.status='revoked'"
+    ready_params = ()
+    if only_user_id is not None:
+        ready_query += " AND u.user_id=?"
+        ready_params = (only_user_id,)
+    ready_users = db.execute(ready_query, ready_params).fetchall()
     for ready in ready_users:
         await notify_reapplication_ready(context, ready["user_id"])
 
