@@ -919,12 +919,13 @@ async def disable_message_keyboard(chat_id, message_id):
             "chat_id": chat_id, "message_id": int(message_id),
             "reply_markup": {"inline_keyboard": []},
         })
+        return True
     except TelegramError as exc:
         lowered = str(exc).lower()
         if ("message is not modified" in lowered
                 or "message to edit not found" in lowered
                 or "message not found" in lowered):
-            return
+            return False
         raise TelegramError("Could not safely disable the previous dashboard keyboard.") from None
 
 
@@ -988,7 +989,9 @@ async def cleanup_legacy_admin_dashboards(chat_id):
         try:
             # Telegram returns "message is not modified" for messages without
             # a keyboard. Such messages are ordinary chat content, not dashboards.
-            await disable_message_keyboard(chat_id, message_id)
+            keyboard_removed = await disable_message_keyboard(chat_id, message_id)
+            if not keyboard_removed:
+                continue
         except TelegramError as exc:
             lowered = str(exc).lower()
             if any(phrase in lowered for phrase in (
