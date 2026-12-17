@@ -623,6 +623,36 @@ class PostgresMigrationTests(unittest.TestCase):
 
 
 class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stale_submission_with_archived_evidence_becomes_reviewable_pending_case(self):
+        user_id = 700008
+        set_user(user_id, "submitting", [])
+        db.execute(
+            "INSERT INTO review_evidence(user_id,dob,assets,created_at) VALUES(?,?,?,?)",
+            (user_id, "01/01/2000", '[{"kind":"photo","file_id":"stale-license"},{"kind":"photo","file_id":"stale-selfie"}]', now()),
+        )
+        db.execute(
+            "UPDATE users SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?",
+            (user_id,),
+        )
+        db.commit()
+        context = SimpleNamespace(bot=SimpleNamespace())
+
+        await expire_pending_applications(context)
+
+        self.assertEqual(get_status(user_id), "pending")
+        evidence = db.execute(
+            "SELECT dob,assets FROM review_evidence WHERE user_id=?", (user_id,)
+        ).fetchone()
+        self.assertIsNotNone(evidence)
+        self.assertEqual(evidence["dob"], "01/01/2000")
+        self.assertEqual(db.execute(
+            "SELECT COUNT(*) n FROM deletion_tasks WHERE reason=?", (f"review:{user_id}",)
+        ).fetchone()["n"], 0)
+        db.execute("DELETE FROM review_evidence WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+        db.commit()
+
     async def test_failed_message_deletion_is_retried_and_cleared(self):
         chat_id, message_id = 10002, 987655
 
