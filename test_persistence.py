@@ -21,7 +21,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, set_setting, main_menu, rich_content, rich_reply_markup, record_deletion_failure, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, set_setting, main_menu, rich_content, rich_reply_markup, record_deletion_failure, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message, handle_chat_member)
 
 
 def open_secondary_connection():
@@ -1931,6 +1931,56 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.banned,[(CHANNEL_ID,target)]); self.assertEqual(fake.unbanned,[])
         db.execute("DELETE FROM users WHERE user_id=?",(target,)); db.commit()
 
+
+
+class DirectMembershipRemovalRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_transient_direct_join_removal_is_persisted_and_retried(self):
+        uid = 700011
+        set_user(uid, "pending")
+        user = SimpleNamespace(
+            id=uid, is_bot=False, first_name="Direct", last_name="Join",
+            username="direct_join_test",
+        )
+        change = SimpleNamespace(
+            chat=SimpleNamespace(id=CHANNEL_ID),
+            new_chat_member=SimpleNamespace(user=user, status="member", is_member=True),
+        )
+        update = SimpleNamespace(chat_member=change)
+        fake_bot = SimpleNamespace(
+            ban_chat_member=AsyncMock(side_effect=[
+                TelegramError("temporary Telegram failure"), True,
+            ]),
+            unban_chat_member=AsyncMock(return_value=True),
+            revoke_chat_invite_link=AsyncMock(return_value=True),
+        )
+        context = SimpleNamespace(bot=fake_bot)
+
+        with patch("bot.send_ui_message", AsyncMock()):
+            await handle_chat_member(update, context)
+
+        queued = db.execute(
+            "SELECT action,attempts FROM community_removal_tasks WHERE user_id=?",
+            (uid,),
+        ).fetchone()
+        self.assertEqual((queued["action"], queued["attempts"]), ("direct_remove", 1))
+
+        db.execute(
+            "UPDATE community_removal_tasks SET next_attempt_at='' WHERE user_id=?",
+            (uid,),
+        )
+        db.commit()
+        await retry_community_removals(context, only_user_id=uid)
+
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (uid,)
+        ).fetchone())
+        self.assertEqual(fake_bot.ban_chat_member.await_count, 2)
+        fake_bot.unban_chat_member.assert_awaited_once_with(
+            CHANNEL_ID, uid, only_if_banned=True,
+        )
+        db.execute("DELETE FROM user_profiles WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
 
 
 if __name__ == "__main__":
