@@ -21,6 +21,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM review_evidence WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM users WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM sessions WHERE user_id BETWEEN 880000 AND 880099")
+        db.execute("DELETE FROM chat_messages WHERE chat_id=?", (ADMIN_ID,))
         db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{ADMIN_ID}:home",))
         db.execute("DELETE FROM settings WHERE key='admin_dashboard_cleanup_v1'")
         db.execute("DELETE FROM community_removal_tasks WHERE user_id BETWEEN 880000 AND 880099")
