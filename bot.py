@@ -2027,7 +2027,7 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "new": "<i>No application has been submitted.</i>",
             "pending": "<h3>IN REVIEW</h3><p>Your request is awaiting an administrator decision.</p>",
             "submitting": "<h3>SUBMISSION PROCESSING</h3><p>Your materials are being delivered for review.</p>",
-            "approved": "<h3>APPROVED</h3><p>Check your private invitation message.</p>",
+            "approved": "<h3>APPROVED</h3><p>Use the REQUEST CHANNEL ACCESS button in your approval message to request channel access.</p>",
             "rejected": "<h3>NOT APPROVED</h3><p>Contact the administrator if you believe this is an error.</p>",
             "revoked": "<h2>ACCESS REVOKED</h2><p>You may reapply after removal cleanup completes.</p>",
             "expired": "<h3>EXPIRED</h3><p>You can submit a new request.</p>",
