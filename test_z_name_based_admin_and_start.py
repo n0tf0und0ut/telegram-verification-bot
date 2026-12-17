@@ -502,7 +502,8 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.await_args.args[0], "editMessageReplyMarkup")
         self.assertEqual(api.await_args.args[1]["message_id"], 987)
         self.assertEqual(api.await_args.args[1]["reply_markup"], {"inline_keyboard": []})
-        context.bot.delete_message.assert_any_await(chat_id=ADMIN_ID, message_id=987)
+        context.bot.delete_message.assert_awaited_once_with(chat_id=ADMIN_ID, message_id=988)
+        self.assertEqual(get_setting(f"ui_message:{ADMIN_ID}:home"), "987")
         home.assert_awaited_once_with(message, ADMIN_ID)
 
 
