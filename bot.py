@@ -579,6 +579,12 @@ def reapplication_cleanup_pending(uid):
 
 
 async def notify_reapplication_ready(context, uid):
+    """Serialize readiness checks and delivery against concurrent account actions."""
+    async with account_action_lock():
+        return await _notify_reapplication_ready_locked(context, uid)
+
+
+async def _notify_reapplication_ready_locked(context, uid):
     """Notify a revoked user once, but only after every removal artifact is gone."""
     if get_status(uid) != "revoked" or reapplication_cleanup_pending(uid):
         return False
@@ -1948,7 +1954,12 @@ async def revoke_account(context, target_id, actor_id=ADMIN_ID):
     if actor_id != ADMIN_ID:
         raise PermissionError("Only the configured administrator may revoke access.")
     async with account_action_lock():
-        return await _revoke_account_locked(context, target_id, actor_id)
+        result = await _revoke_account_locked(context, target_id, actor_id)
+    # Notify outside the account lock; the notification helper acquires it
+    # independently to serialize delivery with reapplication and retry sweeps.
+    if result.get("removed") and result.get("invite_revoked"):
+        await notify_reapplication_ready(context, target_id)
+    return result
 
 
 async def _revoke_account_locked(context, target_id, actor_id):
@@ -2029,8 +2040,6 @@ async def _revoke_account_locked(context, target_id, actor_id):
         "access_revoked",
         f"removed={removed};invite_revoked={invite_revoked}",
     )
-    if removed and invite_revoked:
-        await notify_reapplication_ready(context, target_id)
     return {
         "status": "revoked",
         "removed": removed,
