@@ -21,7 +21,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, set_setting, main_menu, rich_content, rich_reply_markup, record_deletion_failure, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, set_review_evidence, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message, handle_chat_member)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, get_user, track_chat_message, set_setting, main_menu, rich_content, rich_reply_markup, record_deletion_failure, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, set_review_evidence, get_review_evidence, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message, handle_chat_member)
 
 
 def open_secondary_connection():
@@ -274,7 +274,16 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
             result = await upsert_ui_message(700091, 700091, "home", "<h2>Replacement</h2>")
         self.assertEqual(result, 5432)
         self.assertEqual(get_setting("ui_message:700091:home"), "5432")
-        api.assert_awaited_once_with("deleteMessage", {"chat_id": 700091, "message_id": 4322})
+        self.assertEqual(api.await_count, 2)
+        self.assertEqual(api.await_args_list[0].args[0], "editMessageReplyMarkup")
+        self.assertEqual(
+            api.await_args_list[0].args[1],
+            {"chat_id": 700091, "message_id": 4322, "reply_markup": {"inline_keyboard": []}},
+        )
+        self.assertEqual(
+            api.await_args_list[1].args,
+            ("deleteMessage", {"chat_id": 700091, "message_id": 4322}),
+        )
         send.assert_awaited_once()
         db.execute("DELETE FROM settings WHERE key=?", ("ui_message:700091:home",))
         db.commit()
@@ -403,13 +412,17 @@ class InvitationDeliveryTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
         api = AsyncMock(side_effect=[
             True,
+            True,
             {"message_id": 3000},
         ])
         with patch("bot.telegram_api", api):
             result = await send_approval_notification(user_id)
         self.assertEqual(result, "sent")
-        self.assertEqual([call.args[0] for call in api.await_args_list], ["deleteMessage", "sendMessage"])
-        sent_payload = api.await_args_list[1].args[1]
+        self.assertEqual(
+            [call.args[0] for call in api.await_args_list],
+            ["editMessageReplyMarkup", "deleteMessage", "sendMessage"],
+        )
+        sent_payload = api.await_args_list[2].args[1]
         self.assertIn("Your verification has been approved.", sent_payload["text"])
         self.assertIn("authorized to request access", sent_payload["text"])
         self.assertNotIn("check back", sent_payload["text"].lower())
@@ -430,6 +443,47 @@ class InvitationDeliveryTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.execute("DELETE FROM settings WHERE key=?", (home_key,))
         db.execute("DELETE FROM chat_messages WHERE chat_id=?", (user_id,))
+        db.commit()
+
+    async def test_approval_dm_is_not_sent_if_old_status_message_cannot_be_deleted(self):
+        user_id = 799991235
+        home_key = f"ui_message:{user_id}:home"
+        set_user(user_id, "approved", [], source="application")
+        db.execute(
+            "INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status,notification_status) "
+            "VALUES(?,?,?,?,?,?)",
+            (user_id, "https://t.me/+old-message-cleanup",
+             (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
+             now(), "sent", "pending"),
+        )
+        db.commit()
+        set_setting(home_key, "2998")
+
+        async def api(method, payload):
+            if method == "deleteMessage":
+                raise TelegramError("temporary delete failure")
+            return True
+
+        with patch("bot.telegram_api", new=AsyncMock(side_effect=api)) as request:
+            result = await send_approval_notification(user_id)
+        self.assertEqual(result, "failed")
+        self.assertEqual([call.args[0] for call in request.await_args_list], [
+            "editMessageReplyMarkup", "deleteMessage",
+        ])
+        self.assertEqual(get_setting(home_key), "2998")
+        task = db.execute(
+            "SELECT reason FROM deletion_tasks WHERE chat_id=? AND message_id=2998",
+            (user_id,),
+        ).fetchone()
+        self.assertEqual(task["reason"], "approved_status_replaced")
+        row = db.execute(
+            "SELECT notification_status FROM invite_links WHERE user_id=?", (user_id,)
+        ).fetchone()
+        self.assertEqual(row["notification_status"], "failed")
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=2998", (user_id,))
+        db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM settings WHERE key=?", (home_key,))
         db.commit()
 
     async def test_approval_dm_failure_is_recorded_and_explicitly_retryable(self):
@@ -736,6 +790,7 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         failed_context = SimpleNamespace(bot=FailingBot())
         success_context = SimpleNamespace(bot=WorkingBot())
+        track_chat_message(chat_id, message_id)
         result = await delete_message_tracked(
             failed_context, chat_id, message_id, "test-retry"
         )
@@ -755,6 +810,57 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
             ).fetchone()["n"],
             0,
         )
+        self.assertIsNone(db.execute(
+            "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone())
+
+    async def test_review_deletion_upgrades_existing_generic_retry_reason(self):
+        from bot import enqueue_deletion, delete_message_tracked
+        chat_id, message_id, applicant = 10003, 987657, 700099
+        track_chat_message(chat_id, message_id)
+        enqueue_deletion(chat_id, message_id, "start_chat_reset")
+
+        class FailingBot:
+            async def delete_message(self, **kwargs):
+                raise TelegramError("temporary network failure")
+
+        result = await delete_message_tracked(
+            SimpleNamespace(bot=FailingBot()), chat_id, message_id, f"review:{applicant}"
+        )
+        self.assertFalse(result)
+        task = db.execute(
+            "SELECT reason FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone()
+        self.assertEqual(task["reason"], f"review:{applicant}")
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        db.commit()
+
+
+    async def test_already_missing_message_clears_tracking_without_retry(self):
+        chat_id, message_id = 10002, 987656
+        track_chat_message(chat_id, message_id)
+        enqueue_deletion(chat_id, message_id, "review:700099")
+
+        class AlreadyMissingBot:
+            async def delete_message(self, **kwargs):
+                raise BadRequest("Message to delete not found")
+
+        result = await delete_message_tracked(
+            SimpleNamespace(bot=AlreadyMissingBot()), chat_id, message_id, "review:700099"
+        )
+        self.assertTrue(result)
+        self.assertIsNone(db.execute(
+            "SELECT id FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone())
+        self.assertIsNone(db.execute(
+            "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone())
+
 
     async def test_stale_pending_application_expires_and_is_no_longer_admissible(self):
         user_id = 700006
@@ -1124,6 +1230,100 @@ class ApplicantUploadFlowTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
         db.commit()
 
+    async def test_post_submit_prompt_failure_does_not_rollback_pending_application(self):
+        uid = 799992304
+        set_user(uid, "new", [])
+        save_session(uid, "selfie", {
+            "dob": "01/01/2000",
+            "license_file": {"kind": "photo", "file_id": "license-file"},
+        })
+        deletion = AsyncMock()
+        with patch("bot.delete_message_tracked", deletion), \
+             patch("bot.send_review_album", new=AsyncMock(return_value=[7361, 7362])), \
+             patch("bot.edit_prompt", new=AsyncMock(side_effect=TelegramError("prompt edit failed"))), \
+             patch("bot.upsert_ui_message", new=AsyncMock()) as fallback:
+            await process_upload(
+                self.update(uid, 7363),
+                SimpleNamespace(bot=SimpleNamespace()),
+                {"kind": "photo", "file_id": "selfie-file"},
+            )
+        self.assertEqual(get_status(uid), "pending")
+        self.assertEqual(json.loads(get_user(uid)["review_message_ids"]), [7361, 7362])
+        self.assertIsNotNone(get_review_evidence(uid))
+        self.assertEqual(deletion.await_count, 1)  # only the applicant's upload
+        fallback.assert_awaited_once()
+        db.execute("DELETE FROM review_evidence WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_cancel_waits_for_final_upload_and_cannot_claim_it_was_cancelled(self):
+        uid = 799992305
+        set_user(uid, "new", [])
+        save_session(uid, "selfie", {
+            "dob": "01/01/2000",
+            "license_file": {"kind": "photo", "file_id": "license-file"},
+        })
+        upload_started = asyncio.Event()
+        finish_upload = asyncio.Event()
+
+        async def blocked_album(*args, **kwargs):
+            upload_started.set()
+            await finish_upload.wait()
+            return [7371, 7372]
+
+        query = SimpleNamespace(
+            data="user:cancel",
+            from_user=SimpleNamespace(id=uid),
+            message=SimpleNamespace(message_id=7373, chat=SimpleNamespace(id=uid)),
+            answer=AsyncMock(),
+        )
+        with patch("bot.delete_message_tracked", new=AsyncMock()), \
+             patch("bot.send_review_album", new=AsyncMock(side_effect=blocked_album)), \
+             patch("bot.edit_prompt", new=AsyncMock()), \
+             patch("bot.edit_query", new=AsyncMock()) as edit:
+            upload = asyncio.create_task(process_upload(
+                self.update(uid, 7374),
+                SimpleNamespace(bot=SimpleNamespace()),
+                {"kind": "photo", "file_id": "selfie-file"},
+            ))
+            await upload_started.wait()
+            cancel = asyncio.create_task(callback_router(
+                SimpleNamespace(callback_query=query), SimpleNamespace(bot=SimpleNamespace())
+            ))
+            await asyncio.sleep(0)
+            finish_upload.set()
+            await asyncio.gather(upload, cancel)
+
+        self.assertEqual(get_status(uid), "pending")
+        self.assertEqual(json.loads(get_user(uid)["review_message_ids"]), [7371, 7372])
+        self.assertIsNotNone(get_review_evidence(uid))
+        self.assertIn("REQUEST ALREADY RECORDED", edit.await_args.args[1])
+        db.execute("DELETE FROM review_evidence WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_submission_recovery_rechecks_state_after_waiting_for_live_upload(self):
+        from bot import submission_lock
+        uid = 799992306
+        album_ids = [7381, 7382]
+        set_user(uid, "submitting", album_ids)
+        db.execute(
+            "UPDATE users SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?",
+            (uid,),
+        )
+        db.commit()
+        async with submission_lock(uid):
+            recovery = asyncio.create_task(expire_pending_applications(SimpleNamespace(bot=SimpleNamespace())))
+            await asyncio.sleep(0)
+            self.assertTrue(transition_user(uid, "submitting", "pending", album_ids))
+        await recovery
+        self.assertEqual(get_status(uid), "pending")
+        self.assertEqual(json.loads(get_user(uid)["review_message_ids"]), album_ids)
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
     async def test_duplicate_final_upload_cannot_create_second_review_album(self):
         uid = 799992301
         set_user(uid, "pending", [7201, 7202])
@@ -1224,6 +1424,15 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
         query.answer.assert_awaited_once_with("Not authorized.", show_alert=True)
         edit.assert_not_awaited()
         self.assertEqual(get_status(uid), "pending")
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
+    def test_ensure_user_never_overwrites_existing_ban_or_decision(self):
+        from bot import ensure_user
+        uid = 799992399
+        set_user(uid, "banned", [])
+        ensure_user(uid)
+        self.assertEqual(get_status(uid), "banned")
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
 
@@ -1328,6 +1537,7 @@ class DeletionRetryPolicyTests(unittest.IsolatedAsyncioTestCase):
             (MAX_DELETION_ATTEMPTS, task["id"]),
         )
         db.commit()
+        set_setting(f"ui_message:{ADMIN_ID}:home", "99204")
         query = SimpleNamespace(
             data=f"admin:cleanup_ack:{task['id']}",
             from_user=SimpleNamespace(id=ADMIN_ID),
@@ -1361,6 +1571,7 @@ class DeletionRetryPolicyTests(unittest.IsolatedAsyncioTestCase):
             (MAX_DELETION_ATTEMPTS, chat_id, message_id),
         )
         db.commit()
+        set_setting(f"ui_message:{ADMIN_ID}:home", "99203")
         query = SimpleNamespace(
             data="admin:cleanup",
             from_user=SimpleNamespace(id=10001),
@@ -1528,7 +1739,7 @@ class InvitationIdempotencyTests(unittest.IsolatedAsyncioTestCase):
             resent = await send_invitation(context, user_id, force=True)
             self.assertEqual(resent, "sent")
             self.assertEqual(fake.created, 1)
-            self.assertEqual(api.await_count, 3)  # delete prior approval DM, then send one replacement DM
+            self.assertEqual(api.await_count, 4)  # first send, then disable/delete prior DM and send one replacement
 
         row = db.execute(
             "SELECT delivery_status,notification_status FROM invite_links WHERE user_id=?", (user_id,)
@@ -1699,6 +1910,7 @@ class RevocationSafetyTests(unittest.IsolatedAsyncioTestCase):
 
 class AdminRevocationConfirmationTests(unittest.IsolatedAsyncioTestCase):
     def make_update(self, callback_data):
+        set_setting(f"ui_message:{ADMIN_ID}:home", "991")
         query = SimpleNamespace(
             data=callback_data,
             from_user=SimpleNamespace(id=ADMIN_ID),
@@ -1813,6 +2025,7 @@ class DurableCommunityRemovalTests(unittest.IsolatedAsyncioTestCase):
 
 class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
     def make_update(self, callback_data):
+        set_setting(f"ui_message:{ADMIN_ID}:home", "992")
         query = SimpleNamespace(data=callback_data, from_user=SimpleNamespace(id=ADMIN_ID),
             message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=992), answer=AsyncMock())
         return SimpleNamespace(callback_query=query), query
@@ -2038,7 +2251,7 @@ class ReviewEvidenceRetentionTests(unittest.IsolatedAsyncioTestCase):
             data=f"admin:reject:{uid}",
             from_user=SimpleNamespace(id=ADMIN_ID),
             message=SimpleNamespace(
-                message_id=99302,
+                message_id=99301,
                 chat=SimpleNamespace(id=ADMIN_ID),
             ),
             answer=AsyncMock(),

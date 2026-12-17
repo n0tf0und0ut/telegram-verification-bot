@@ -5,6 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from telegram.error import TelegramError
+
 # test_persistence.py initializes the shared isolated SQLite database first.
 from bot import (
     ADMIN_ID, db, record_profile, track_chat_message, set_setting,
@@ -21,6 +23,10 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM review_evidence WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM users WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM sessions WHERE user_id BETWEEN 880000 AND 880099")
+        db.execute("DELETE FROM chat_messages WHERE chat_id=?", (ADMIN_ID,))
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id BETWEEN 950 AND 999", (ADMIN_ID,))
+        db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{ADMIN_ID}:home",))
+        db.execute("DELETE FROM settings WHERE key='admin_dashboard_cleanup_v1'")
         db.execute("DELETE FROM community_removal_tasks WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM invite_links WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM audit_events WHERE target_id BETWEEN 880000 AND 880099")
@@ -373,6 +379,422 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         home.assert_awaited_once_with(message, ADMIN_ID)
         context.bot.delete_message.assert_any_await(chat_id=ADMIN_ID, message_id=909)
         self.assertEqual(member_label(target), "Grace Hopper · @grace")
+
+
+    async def test_admin_text_reuses_the_single_dashboard_instead_of_sending_another(self):
+        from bot import handle_text
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=ADMIN_ID, type="private"),
+            effective_user=SimpleNamespace(id=ADMIN_ID, first_name="Admin", last_name=None, username="admin"),
+            effective_message=SimpleNamespace(message_id=980),
+        )
+        with patch("bot.upsert_admin_dashboard", new=AsyncMock(return_value=981)) as upsert, \
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            await handle_text(update, SimpleNamespace())
+        upsert.assert_awaited_once()
+        self.assertEqual(upsert.await_args.args[0], ADMIN_ID)
+        self.assertEqual(upsert.await_args.args[2], main_menu(ADMIN_ID))
+        send.assert_not_awaited()
+
+    async def test_stale_admin_dashboard_buttons_are_rejected_and_message_removed(self):
+        from bot import admin_callback
+        set_setting(f"ui_message:{ADMIN_ID}:home", "982")
+        track_chat_message(ADMIN_ID, 981)
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=981),
+            answer=AsyncMock(),
+        )
+        context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(return_value=True)))
+        with patch("bot.show_pending", new=AsyncMock()) as pending, \
+             patch("bot.telegram_api", new=AsyncMock(return_value=True)) as api:
+            await admin_callback(query, context, "pending", ["admin", "pending", "0"])
+        api.assert_awaited_once()
+        self.assertEqual(api.await_args.args[0], "editMessageReplyMarkup")
+        query.answer.assert_awaited_once()
+        self.assertTrue(query.answer.await_args.kwargs.get("show_alert"))
+        self.assertIn("no longer active", query.answer.await_args.args[0])
+        context.bot.delete_message.assert_awaited_once_with(chat_id=ADMIN_ID, message_id=981)
+        pending.assert_not_awaited()
+
+    async def test_approval_result_reuses_dashboard_instead_of_creating_second_button_message(self):
+        from bot import admin_callback
+        applicant = 880031
+        set_user(applicant, "pending")
+        set_setting(f"ui_message:{ADMIN_ID}:home", "983")
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=983),
+            answer=AsyncMock(),
+        )
+        context = SimpleNamespace()
+        with patch("bot.delete_review_messages", new=AsyncMock()), \
+             patch("bot.send_invitation", new=AsyncMock(return_value="sent")), \
+             patch("bot.upsert_admin_dashboard", new=AsyncMock(return_value=983)) as dashboard, \
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            await admin_callback(query, context, "approve", ["admin", "approve", str(applicant)])
+        dashboard.assert_awaited_once()
+        self.assertEqual(dashboard.await_args.args[0], ADMIN_ID)
+        self.assertIn("APPROVED", dashboard.await_args.args[1])
+        send.assert_not_awaited()
+        self.assertEqual(get_status(applicant), "approved")
+
+
+    async def test_dashboard_replacement_refuses_new_instance_until_old_message_is_deleted(self):
+        from bot import upsert_ui_message
+        from telegram.error import TelegramError
+        key = f"ui_message:{ADMIN_ID}:home"
+        set_setting(key, "984")
+        calls = []
+        async def api(method, payload):
+            calls.append((method, payload))
+            if method == "deleteMessage":
+                raise TelegramError("temporary delete failure")
+            return True
+        with patch("bot.edit_ui_message", new=AsyncMock(side_effect=TelegramError("message cannot be edited"))), \
+             patch("bot.telegram_api", new=AsyncMock(side_effect=api)), \
+             patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 985})) as send:
+            with self.assertRaisesRegex(TelegramError, "could not be removed"):
+                await upsert_ui_message(ADMIN_ID, ADMIN_ID, "home", "New dashboard", main_menu(ADMIN_ID))
+        self.assertEqual([method for method, _ in calls], ["editMessageReplyMarkup", "deleteMessage"])
+        self.assertEqual(calls[0][1]["reply_markup"], {"inline_keyboard": []})
+        send.assert_not_awaited()
+        self.assertEqual(get_setting(key), "984")
+        task = db.execute(
+            "SELECT reason FROM deletion_tasks WHERE chat_id=? AND message_id=984",
+            (ADMIN_ID,),
+        ).fetchone()
+        self.assertEqual(task["reason"], f"ui:{ADMIN_ID}:home")
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=984", (ADMIN_ID,))
+        db.commit()
+
+    async def test_dashboard_replacement_fails_closed_if_old_keyboard_cannot_be_disabled(self):
+        from bot import upsert_ui_message
+        from telegram.error import TelegramError
+        key = f"ui_message:{ADMIN_ID}:home"
+        set_setting(key, "986")
+        with patch("bot.edit_ui_message", new=AsyncMock(side_effect=TelegramError("message cannot be edited"))), \
+             patch("bot.telegram_api", new=AsyncMock(side_effect=TelegramError("network unavailable"))), \
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            with self.assertRaises(TelegramError):
+                await upsert_ui_message(ADMIN_ID, ADMIN_ID, "home", "New dashboard", main_menu(ADMIN_ID))
+        send.assert_not_awaited()
+        self.assertEqual(get_setting(key), "986")
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=986", (ADMIN_ID,))
+        db.commit()
+
+
+    async def test_admin_start_disables_previous_dashboard_before_refresh(self):
+        set_setting(f"ui_message:{ADMIN_ID}:home", "987")
+        track_chat_message(ADMIN_ID, 987)
+        message = SimpleNamespace(message_id=988, chat=SimpleNamespace(id=ADMIN_ID))
+        user = SimpleNamespace(id=ADMIN_ID, first_name="Admin", last_name=None, username="admin")
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=ADMIN_ID, type="private"),
+            effective_user=user,
+            effective_message=message,
+        )
+        context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(return_value=True)), args=[])
+        set_setting("admin_dashboard_cleanup_v1", "done")
+        with patch("bot.telegram_api", new=AsyncMock(return_value=True)) as api, \
+             patch("bot.edit_ui_message", new=AsyncMock()) as edit, \
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            await start(update, context)
+        api.assert_awaited_once()
+        self.assertEqual(api.await_args.args[0], "editMessageReplyMarkup")
+        self.assertEqual(api.await_args.args[1]["message_id"], 987)
+        self.assertEqual(api.await_args.args[1]["reply_markup"], {"inline_keyboard": []})
+        context.bot.delete_message.assert_awaited_once_with(chat_id=ADMIN_ID, message_id=988)
+        self.assertEqual(get_setting(f"ui_message:{ADMIN_ID}:home"), "987")
+        edit.assert_awaited_once()
+        self.assertEqual(edit.await_args.args[0:2], (ADMIN_ID, 987))
+        send.assert_not_awaited()
+
+
+    async def test_first_dashboard_refresh_removes_legacy_button_interfaces_but_preserves_review_albums(self):
+        from bot import upsert_admin_dashboard
+        applicant = 880032
+        decided_applicant = 880035
+        old_dashboard, current_dashboard = 989, 990
+        album_ids = [991, 992]
+        decided_album_ids = [994, 995]
+        set_user(applicant, "pending", review_ids=album_ids)
+        set_user(decided_applicant, "rejected", review_ids=decided_album_ids)
+        set_setting(f"ui_message:{ADMIN_ID}:home", str(current_dashboard))
+        for message_id in [old_dashboard, current_dashboard, *album_ids, *decided_album_ids]:
+            track_chat_message(ADMIN_ID, message_id)
+        calls = []
+        async def api(method, payload):
+            calls.append((method, payload))
+            return True
+        with patch("bot.telegram_api", new=AsyncMock(side_effect=api)), \
+             patch("bot.edit_ui_message", new=AsyncMock()) as edit, \
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            result = await upsert_admin_dashboard(ADMIN_ID, "Updated dashboard", main_menu(ADMIN_ID))
+        self.assertEqual(result, current_dashboard)
+        self.assertEqual([method for method, _ in calls], ["editMessageReplyMarkup", "deleteMessage"])
+        self.assertEqual(calls[0][1]["message_id"], old_dashboard)
+        self.assertEqual(calls[1][1]["message_id"], old_dashboard)
+        edit.assert_awaited_once()
+        send.assert_not_awaited()
+        self.assertIsNotNone(get_setting("admin_dashboard_cleanup_v1"))
+        self.assertIsNone(db.execute(
+            "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, old_dashboard),
+        ).fetchone())
+        for message_id in [current_dashboard, *album_ids, *decided_album_ids]:
+            self.assertIsNotNone(db.execute(
+                "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+                (ADMIN_ID, message_id),
+            ).fetchone())
+
+    async def test_legacy_dashboard_cleanup_fails_closed_on_telegram_api_failure(self):
+        from bot import upsert_admin_dashboard
+        from telegram.error import TelegramError
+        legacy_id = 993
+        track_chat_message(ADMIN_ID, legacy_id)
+        with patch("bot.telegram_api", new=AsyncMock(side_effect=TelegramError("network unavailable"))), \
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            with self.assertRaises(TelegramError):
+                await upsert_admin_dashboard(ADMIN_ID, "New dashboard", main_menu(ADMIN_ID))
+        send.assert_not_awaited()
+        self.assertIsNone(get_setting("admin_dashboard_cleanup_v1"))
+        db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (ADMIN_ID, legacy_id))
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (ADMIN_ID, legacy_id))
+        db.commit()
+
+
+    async def test_legacy_cleanup_does_not_queue_unclassified_message_for_deletion(self):
+        from bot import upsert_admin_dashboard
+        from telegram.error import TelegramError
+        incoming_message_id = 994
+        track_chat_message(ADMIN_ID, incoming_message_id)
+        with patch("bot.telegram_api", new=AsyncMock(side_effect=TelegramError("temporary network failure"))), \
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            with self.assertRaisesRegex(TelegramError, "safely inspect"):
+                await upsert_admin_dashboard(ADMIN_ID, "New dashboard", main_menu(ADMIN_ID))
+        send.assert_not_awaited()
+        task = db.execute(
+            "SELECT id FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, incoming_message_id),
+        ).fetchone()
+        self.assertIsNone(task)
+        self.assertIsNotNone(db.execute(
+            "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, incoming_message_id),
+        ).fetchone())
+        db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (ADMIN_ID, incoming_message_id))
+        db.commit()
+
+
+    async def test_admin_start_preserves_review_cleanup_reference_when_telegram_refuses_old_deletion(self):
+        from bot import reset_private_chat
+        applicant = 880033
+        old_ids = [996, 997]
+        set_user(applicant, "rejected", review_ids=old_ids)
+        for message_id in old_ids:
+            track_chat_message(ADMIN_ID, message_id)
+
+        async def delete_message(chat_id, message_id):
+            if message_id in old_ids:
+                raise TelegramError("Message can't be deleted for more than 48 hours")
+            return True
+
+        context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(side_effect=delete_message)))
+        await reset_private_chat(context, ADMIN_ID, command_message_id=998)
+
+        self.assertEqual(json.loads(get_user(applicant)["review_message_ids"]), old_ids)
+        for message_id in old_ids:
+            task = db.execute(
+                "SELECT reason,attempts FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                (ADMIN_ID, message_id),
+            ).fetchone()
+            self.assertEqual(task["reason"], f"review:{applicant}")
+            self.assertEqual(task["attempts"], 0)
+            self.assertIsNotNone(db.execute(
+                "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+                (ADMIN_ID, message_id),
+            ).fetchone())
+
+
+    async def test_unregistered_legacy_dashboard_callback_is_rejected(self):
+        from bot import admin_callback
+        stale_id = 999
+        track_chat_message(ADMIN_ID, stale_id)
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=stale_id),
+            answer=AsyncMock(),
+        )
+        context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(return_value=True)))
+        with patch("bot.show_pending", new=AsyncMock()) as pending, \
+             patch("bot.telegram_api", new=AsyncMock(return_value=True)) as api:
+            await admin_callback(query, context, "pending", ["admin", "pending", "0"])
+        pending.assert_not_awaited()
+        query.answer.assert_awaited_once()
+        self.assertTrue(query.answer.await_args.kwargs.get("show_alert"))
+        self.assertIn("no longer active", query.answer.await_args.args[0])
+        api.assert_awaited_once()
+        context.bot.delete_message.assert_awaited_once_with(chat_id=ADMIN_ID, message_id=stale_id)
+
+    async def test_concurrent_dashboard_triggers_create_only_one_message(self):
+        from bot import upsert_admin_dashboard
+        set_setting("admin_dashboard_cleanup_v1", "done")
+        with patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 1000})) as send, \
+             patch("bot.edit_ui_message", new=AsyncMock()) as edit:
+            results = await asyncio.gather(
+                upsert_admin_dashboard(ADMIN_ID, "Dashboard A", main_menu(ADMIN_ID)),
+                upsert_admin_dashboard(ADMIN_ID, "Dashboard B", main_menu(ADMIN_ID)),
+            )
+        self.assertEqual(results, [1000, 1000])
+        send.assert_awaited_once()
+        edit.assert_awaited_once()
+        self.assertEqual(get_setting(f"ui_message:{ADMIN_ID}:home"), "1000")
+
+
+    async def test_late_callback_updates_canonical_dashboard_not_retired_message(self):
+        from bot import edit_query
+        set_setting(f"ui_message:{ADMIN_ID}:home", "1002")
+        stale_query = SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=1001),
+            data="admin:pending:0",
+        )
+        with patch("bot.edit_ui_message", new=AsyncMock()) as edit:
+            await edit_query(stale_query, "Late result", main_menu(ADMIN_ID))
+        edit.assert_awaited_once_with(ADMIN_ID, 1002, "Late result", main_menu(ADMIN_ID))
+
+
+    async def test_old_dashboard_approve_button_cannot_decide_application(self):
+        from bot import admin_callback
+        applicant = 880034
+        stale_dashboard_id = 1003
+        set_user(applicant, "pending", review_ids=[1004, 1005])
+        set_setting(f"ui_message:{ADMIN_ID}:home", "1002")
+        track_chat_message(ADMIN_ID, stale_dashboard_id)
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=stale_dashboard_id),
+            answer=AsyncMock(),
+        )
+        context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(return_value=True)))
+        with patch("bot.transition_user", new=AsyncMock(return_value=True)) as transition, \
+             patch("bot.send_invitation", new=AsyncMock()) as invite, \
+             patch("bot.telegram_api", new=AsyncMock(return_value=True)):
+            await admin_callback(query, context, "approve", ["admin", "approve", str(applicant)])
+        transition.assert_not_awaited()
+        invite.assert_not_awaited()
+        self.assertEqual(get_status(applicant), "pending")
+        query.answer.assert_awaited_once()
+        self.assertIn("no longer active", query.answer.await_args.args[0])
+        context.bot.delete_message.assert_awaited_once_with(chat_id=ADMIN_ID, message_id=stale_dashboard_id)
+
+
+    async def test_legacy_dashboard_delete_failure_blocks_new_dashboard(self):
+        from bot import upsert_admin_dashboard
+        from telegram.error import TelegramError
+        legacy_id = 995
+        track_chat_message(ADMIN_ID, legacy_id)
+        calls = []
+        async def api(method, payload):
+            calls.append(method)
+            if method == "deleteMessage":
+                raise TelegramError("temporary delete failure")
+            return True
+        with patch("bot.telegram_api", new=AsyncMock(side_effect=api)), \
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            with self.assertRaisesRegex(TelegramError, "legacy admin interface"):
+                await upsert_admin_dashboard(ADMIN_ID, "New dashboard", main_menu(ADMIN_ID))
+        self.assertEqual(calls, ["editMessageReplyMarkup", "deleteMessage"])
+        send.assert_not_awaited()
+        self.assertIsNone(get_setting("admin_dashboard_cleanup_v1"))
+        task = db.execute(
+            "SELECT reason FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, legacy_id),
+        ).fetchone()
+        self.assertEqual(task["reason"], "legacy_admin_dashboard")
+        db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (ADMIN_ID, legacy_id))
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (ADMIN_ID, legacy_id))
+        db.commit()
+
+
+    async def test_legacy_cleanup_skips_uneditable_incoming_admin_message(self):
+        from bot import upsert_admin_dashboard
+        incoming_id = 998
+        track_chat_message(ADMIN_ID, incoming_id)
+        with patch("bot.telegram_api", new=AsyncMock(side_effect=TelegramError("message can't be edited"))) as api, \
+             patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 1005})) as send:
+            result = await upsert_admin_dashboard(ADMIN_ID, "Current dashboard", main_menu(ADMIN_ID))
+        self.assertEqual(result, 1005)
+        api.assert_awaited_once()
+        send.assert_awaited_once()
+        self.assertEqual(get_setting(f"ui_message:{ADMIN_ID}:home"), "1005")
+        self.assertIsNone(db.execute(
+            "SELECT id FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, incoming_id),
+        ).fetchone())
+        self.assertIsNotNone(db.execute(
+            "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, incoming_id),
+        ).fetchone())
+
+
+    async def test_existing_dashboard_is_reused_when_delete_window_has_elapsed(self):
+        from bot import upsert_ui_message
+        from telegram.error import BadRequest, TelegramError
+        key = f"ui_message:{ADMIN_ID}:home"
+        set_setting(key, "1008")
+
+        async def api(method, payload):
+            if method == "deleteMessage":
+                raise BadRequest("Message can't be deleted for more than 48 hours")
+            return True
+
+        with patch("bot.edit_ui_message", new=AsyncMock(side_effect=[
+            TelegramError("message cannot be edited"), True,
+        ])) as edit, \
+             patch("bot.telegram_api", new=AsyncMock(side_effect=api)), \
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            result = await upsert_ui_message(ADMIN_ID, ADMIN_ID, "home", "Updated dashboard", main_menu(ADMIN_ID))
+        self.assertEqual(result, 1008)
+        self.assertEqual(edit.await_count, 2)
+        edit.assert_awaited_with(ADMIN_ID, 1008, "Updated dashboard", main_menu(ADMIN_ID))
+        send.assert_not_awaited()
+        self.assertEqual(get_setting(key), "1008")
+        self.assertIsNone(db.execute(
+            "SELECT id FROM deletion_tasks WHERE chat_id=? AND message_id=1008",
+            (ADMIN_ID,),
+        ).fetchone())
+
+    async def test_legacy_dashboard_past_delete_window_is_neutralized_before_new_dashboard(self):
+        from bot import upsert_admin_dashboard
+        from telegram.error import BadRequest
+        legacy_id = 1006
+        track_chat_message(ADMIN_ID, legacy_id)
+
+        async def api(method, payload):
+            if method == "deleteMessage":
+                raise BadRequest("Message can't be deleted for more than 48 hours")
+            return True
+
+        with patch("bot.telegram_api", new=AsyncMock(side_effect=api)), \
+             patch("bot.edit_ui_message", new=AsyncMock()) as edit, \
+             patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 1007})) as send:
+            result = await upsert_admin_dashboard(ADMIN_ID, "Current dashboard", main_menu(ADMIN_ID))
+        self.assertEqual(result, 1007)
+        self.assertEqual(edit.await_count, 1)
+        self.assertIn("PREVIOUS DASHBOARD REPLACED", edit.await_args.args[2])
+        self.assertIsNone(edit.await_args.kwargs.get("reply_markup"))
+        send.assert_awaited_once()
+        self.assertEqual(get_setting(f"ui_message:{ADMIN_ID}:home"), "1007")
+        self.assertIsNone(db.execute(
+            "SELECT id FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, legacy_id),
+        ).fetchone())
+        self.assertIsNotNone(db.execute(
+            "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, legacy_id),
+        ).fetchone())
 
 
 if __name__ == "__main__":

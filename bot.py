@@ -36,6 +36,8 @@ API_CLIENT = None
 ACCOUNT_ACTION_LOCK = None
 ACCOUNT_ACTION_LOCK_LOOP = None
 MAX_DELETION_ATTEMPTS = 12
+ADMIN_DASHBOARD_LOCK = None
+ADMIN_DASHBOARD_LOCK_LOOP = None
 
 
 def local_community_date():
@@ -190,6 +192,27 @@ async def edit_ui_message(chat_id, message_id, html, reply_markup=None):
 
 
 async def edit_query(query, html, reply_markup=None):
+    uid = query.from_user.id if getattr(query, "from_user", None) else None
+    message = getattr(query, "message", None)
+    if uid == ADMIN_ID and message:
+        callback_data = getattr(query, "data", "") or ""
+        # Application decisions originate from per-case review albums, not
+        # from the singleton dashboard; those controls are intentionally separate.
+        is_review_decision = callback_data.startswith(("admin:approve:", "admin:reject:"))
+        if not is_review_decision:
+            async with admin_dashboard_lock():
+                current_id = get_setting(f"ui_message:{uid}:home")
+                if current_id:
+                    # A callback may finish after /start or another trigger has
+                    # replaced its source message. Apply the result to the
+                    # canonical dashboard, never to the retired message.
+                    return await edit_ui_message(
+                        message.chat.id, int(current_id), html, reply_markup
+                    )
+                await cleanup_legacy_admin_dashboards(message.chat.id)
+                return await upsert_ui_message(
+                    message.chat.id, uid, "home", html, reply_markup
+                )
     return await edit_ui_message(
         query.message.chat.id, query.message.message_id, html, reply_markup
     )
@@ -484,7 +507,7 @@ async def track_incoming_message(update: Update, context: ContextTypes.DEFAULT_T
     track_chat_message(chat.id, message.message_id)
 
 
-async def reset_private_chat(context, uid, command_message_id=None):
+async def reset_private_chat(context, uid, command_message_id=None, preserve_message_id=None):
     """Delete every known message in this private chat and invalidate old UI references."""
     known = {int(row["message_id"]) for row in db.execute(
         "SELECT message_id FROM chat_messages WHERE chat_id=?", (uid,)).fetchall()}
@@ -503,22 +526,69 @@ async def reset_private_chat(context, uid, command_message_id=None):
         pass
     if command_message_id:
         known.add(int(command_message_id))
+    review_ids_by_applicant = {}
+    review_owner_by_message = {}
     if uid == ADMIN_ID:
         pending = db.execute(
-            "SELECT review_message_ids FROM users WHERE status IN ('pending','submitting')"
+            "SELECT user_id,review_message_ids FROM users WHERE review_message_ids IS NOT NULL AND review_message_ids<>'[]'"
         ).fetchall()
         for row in pending:
             try:
-                known.update(int(mid) for mid in json.loads(row["review_message_ids"] or "[]"))
+                review_ids = [int(mid) for mid in json.loads(row["review_message_ids"] or "[]")]
             except (TypeError, ValueError, json.JSONDecodeError):
-                continue
+                review_ids = []
+            review_ids_by_applicant[row["user_id"]] = review_ids
+            for message_id in review_ids:
+                review_owner_by_message[message_id] = row["user_id"]
+                known.add(message_id)
+
+    failed_review_ids = {applicant: [] for applicant in review_ids_by_applicant}
     for message_id in sorted(known, reverse=True):
-        await delete_message_tracked(context, uid, message_id, "start_chat_reset")
+        if preserve_message_id is not None and int(message_id) == int(preserve_message_id):
+            continue
+        applicant = review_owner_by_message.get(message_id)
+        reason = f"review:{applicant}" if applicant is not None else "start_chat_reset"
+        if applicant is not None:
+            # Upgrade an existing generic reset task so permanent review-media
+            # failures remain attributable and can be manually acknowledged.
+            db.execute(
+                "UPDATE deletion_tasks SET reason=? WHERE chat_id=? AND message_id=?",
+                (reason, uid, message_id),
+            )
+            db.commit()
+        deleted = await delete_message_tracked(context, uid, message_id, reason)
+        if applicant is not None and not deleted:
+            failed_review_ids[applicant].append(message_id)
+
     if uid == ADMIN_ID:
-        # The durable evidence archive, not old Telegram messages, is the source
-        # of truth for pending applications after an administrator refresh.
-        db.execute("UPDATE users SET review_message_ids='[]' WHERE status IN ('pending','submitting')")
-    db.execute("DELETE FROM settings WHERE key LIKE ?", (f"ui_message:{uid}:%",))
+        # Keep references for any review media whose deletion failed. The
+        # durable review:<applicant> task then supports retries and manual
+        # acknowledgement after Telegram's 48-hour deletion limit.
+        for applicant, original_ids in review_ids_by_applicant.items():
+            current = db.execute(
+                "SELECT review_message_ids FROM users WHERE user_id=?",
+                (applicant,),
+            ).fetchone()
+            if not current:
+                continue
+            try:
+                current_ids = [int(mid) for mid in json.loads(current["review_message_ids"] or "[]")]
+            except (TypeError, ValueError, json.JSONDecodeError):
+                current_ids = []
+            original = set(original_ids)
+            failed = set(failed_review_ids[applicant])
+            remaining = [mid for mid in current_ids if mid not in original or mid in failed]
+            db.execute(
+                "UPDATE users SET review_message_ids=? WHERE user_id=?",
+                (json.dumps(remaining), applicant),
+            )
+    if preserve_message_id is not None and uid == ADMIN_ID:
+        db.execute(
+            "DELETE FROM settings WHERE key LIKE ? AND key<>?",
+            (f"ui_message:{uid}:%", f"ui_message:{uid}:home"),
+        )
+    else:
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"ui_message:{uid}:%",))
     db.commit()
 
 
@@ -529,6 +599,16 @@ def get_user(uid):
 def get_status(uid):
     row = get_user(uid)
     return row["status"] if row else "new"
+
+
+def ensure_user(uid):
+    """Create a default applicant row without overwriting a concurrent decision."""
+    db.execute(
+        "INSERT INTO users(user_id,status,dob,updated_at,review_message_ids,keep_review,source) "
+        "VALUES(?,'new',NULL,?,'[]',0,'application') ON CONFLICT(user_id) DO NOTHING",
+        (uid, now()),
+    )
+    db.commit()
 
 
 def set_user(uid, status, review_ids=None, source=None):
@@ -670,14 +750,69 @@ def enqueue_deletion(chat_id, message_id, reason):
     db.commit()
 
 
+async def delete_message_api_tracked(chat_id, message_id, reason):
+    """Delete a known bot message through the raw API and reconcile local tracking."""
+    try:
+        await telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": int(message_id)})
+    except BadRequest as exc:
+        lowered = str(exc).lower()
+        if "message to delete not found" not in lowered and "message not found" not in lowered:
+            with db.transaction():
+                db.execute(
+                    "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) "
+                    "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO UPDATE SET "
+                    "reason=excluded.reason,next_attempt_at=excluded.next_attempt_at",
+                    (chat_id, message_id, reason, now(), now()),
+                )
+            raise
+    except TelegramError:
+        with db.transaction():
+            db.execute(
+                "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO UPDATE SET "
+                "reason=excluded.reason,next_attempt_at=excluded.next_attempt_at",
+                (chat_id, message_id, reason, now(), now()),
+            )
+        raise
+    with db.transaction():
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+    return True
+
+
 async def delete_message_tracked(context, chat_id, message_id, reason):
     try:
         await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
-        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
-        db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
-        db.commit()
+        with db.transaction():
+            db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+            db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
         return True
+    except BadRequest as exc:
+        lowered = str(exc).lower()
+        if "message to delete not found" in lowered or "message not found" in lowered:
+            # Telegram confirms the target is already absent. Reconcile local
+            # tracking as success so recovery does not mistake a deleted review
+            # album for a still-visible message.
+            with db.transaction():
+                db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+                db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+            return True
+        if reason.startswith("review:"):
+            with db.transaction():
+                db.execute(
+                    "UPDATE deletion_tasks SET reason=?,next_attempt_at=? WHERE chat_id=? AND message_id=?",
+                    (reason, now(), chat_id, message_id),
+                )
+        enqueue_deletion(chat_id, message_id, reason)
+        log.warning("Deletion queued for retry (%s/%s): %s", chat_id, message_id, exc)
+        return False
     except TelegramError as exc:
+        if reason.startswith("review:"):
+            with db.transaction():
+                db.execute(
+                    "UPDATE deletion_tasks SET reason=?,next_attempt_at=? WHERE chat_id=? AND message_id=?",
+                    (reason, now(), chat_id, message_id),
+                )
         enqueue_deletion(chat_id, message_id, reason)
         log.warning("Deletion queued for retry (%s/%s): %s", chat_id, message_id, exc)
         return False
@@ -789,12 +924,37 @@ async def retry_community_removals(context, limit=50, only_user_id=None):
 
     # Sweep eligible revoked users as well as the task just retried. This also
     # catches successful cleanup after a restart and retries failed notifications.
-    ready_users = db.execute(
-        "SELECT u.user_id FROM users u "
-        "WHERE u.status='revoked'"
-    ).fetchall()
+    ready_query = "SELECT u.user_id FROM users u WHERE u.status='revoked'"
+    ready_params = ()
+    if only_user_id is not None:
+        ready_query += " AND u.user_id=?"
+        ready_params = (only_user_id,)
+    ready_users = db.execute(ready_query, ready_params).fetchall()
     for ready in ready_users:
         await notify_reapplication_ready(context, ready["user_id"])
+
+
+def complete_deletion_task(row):
+    """Atomically reconcile the outbox, chat index, and review references."""
+    with db.transaction():
+        db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+        db.execute(
+            "DELETE FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (row["chat_id"], row["message_id"]),
+        )
+        if row["reason"].startswith("review:"):
+            try:
+                applicant = int(row["reason"].split(":", 1)[1])
+                user_row = get_user(applicant)
+                if user_row:
+                    refs = json.loads(user_row["review_message_ids"] or "[]")
+                    refs = [mid for mid in refs if int(mid) != int(row["message_id"])]
+                    db.execute(
+                        "UPDATE users SET review_message_ids=? WHERE user_id=?",
+                        (json.dumps(refs), applicant),
+                    )
+            except (ValueError, TypeError, json.JSONDecodeError):
+                log.exception("Could not reconcile deleted review message %s", row["message_id"])
 
 
 async def retry_deletions(context, limit=100):
@@ -807,52 +967,15 @@ async def retry_deletions(context, limit=100):
     for row in rows:
         try:
             await context.bot.delete_message(chat_id=row["chat_id"], message_id=row["message_id"])
-            db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
-            if row["reason"].startswith("review:"):
-                try:
-                    applicant = int(row["reason"].split(":", 1)[1])
-                    user_row = get_user(applicant)
-                    if user_row:
-                        refs = json.loads(user_row["review_message_ids"] or "[]")
-                        refs = [mid for mid in refs if mid != row["message_id"]]
-                        db.execute("UPDATE users SET review_message_ids=? WHERE user_id=?", (json.dumps(refs), applicant))
-                except (ValueError, TypeError, json.JSONDecodeError):
-                    log.exception("Could not reconcile deleted review message %s", row["message_id"])
         except BadRequest as exc:
-            if "message to delete not found" in str(exc).lower() or "message not found" in str(exc).lower():
-                db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
-                if row["reason"].startswith("review:"):
-                    try:
-                        applicant = int(row["reason"].split(":", 1)[1])
-                        user_row = get_user(applicant)
-                        if user_row:
-                            refs = json.loads(user_row["review_message_ids"] or "[]")
-                            refs = [mid for mid in refs if mid != row["message_id"]]
-                            db.execute(
-                                "UPDATE users SET review_message_ids=? WHERE user_id=?",
-                                (json.dumps(refs), applicant),
-                            )
-                    except (ValueError, TypeError, json.JSONDecodeError):
-                        log.exception("Could not reconcile missing review message %s", row["message_id"])
-            else:
+            lowered = str(exc).lower()
+            if "message to delete not found" in lowered or "message not found" in lowered:
+                complete_deletion_task(row)
+                continue
+            with db.transaction():
                 record_deletion_failure(row, exc)
-                if row["reason"] == "applicant_identity_upload" and (
-                    "48 hours" in str(exc).lower() or "48-hour" in str(exc).lower()
-                ):
-                    try:
-                        await send_ui_message(
-                            row["chat_id"],
-                            "<h2>PRIVACY ACTION REQUIRED</h2>"
-                            "<p>Telegram no longer allows the bot to delete one of your older ID or selfie messages. "
-                            "Please delete that upload manually from this private chat.</p>"
-                            "<p>Your verification status is unchanged.</p>",
-                        )
-                    except TelegramError:
-                        log.exception("Could not notify applicant %s about an old identity upload", row["chat_id"])
-        except TelegramError as exc:
-            record_deletion_failure(row, exc)
             if row["reason"] == "applicant_identity_upload" and (
-                "48 hours" in str(exc).lower() or "48-hour" in str(exc).lower()
+                "48 hours" in lowered or "48-hour" in lowered
             ):
                 try:
                     await send_ui_message(
@@ -864,7 +987,25 @@ async def retry_deletions(context, limit=100):
                     )
                 except TelegramError:
                     log.exception("Could not notify applicant %s about an old identity upload", row["chat_id"])
-    db.commit()
+        except TelegramError as exc:
+            lowered = str(exc).lower()
+            with db.transaction():
+                record_deletion_failure(row, exc)
+            if row["reason"] == "applicant_identity_upload" and (
+                "48 hours" in lowered or "48-hour" in lowered
+            ):
+                try:
+                    await send_ui_message(
+                        row["chat_id"],
+                        "<h2>PRIVACY ACTION REQUIRED</h2>"
+                        "<p>Telegram no longer allows the bot to delete one of your older ID or selfie messages. "
+                        "Please delete that upload manually from this private chat.</p>"
+                        "<p>Your verification status is unchanged.</p>",
+                    )
+                except TelegramError:
+                    log.exception("Could not notify applicant %s about an old identity upload", row["chat_id"])
+        else:
+            complete_deletion_task(row)
 
 
 def record_deletion_failure(row, error):
@@ -897,6 +1038,32 @@ def expire_sessions(hours=24):
     return cur.rowcount
 
 
+def admin_dashboard_lock():
+    """Return the dashboard serialization lock for the current event loop."""
+    global ADMIN_DASHBOARD_LOCK, ADMIN_DASHBOARD_LOCK_LOOP
+    loop = asyncio.get_running_loop()
+    if ADMIN_DASHBOARD_LOCK is None or ADMIN_DASHBOARD_LOCK_LOOP is not loop:
+        ADMIN_DASHBOARD_LOCK = asyncio.Lock()
+        ADMIN_DASHBOARD_LOCK_LOOP = loop
+    return ADMIN_DASHBOARD_LOCK
+
+
+SUBMISSION_LOCKS = {}
+SUBMISSION_LOCKS_LOOP = None
+
+
+def submission_lock(uid):
+    """Return a per-applicant submission lock for the active event loop."""
+    global SUBMISSION_LOCKS, SUBMISSION_LOCKS_LOOP
+    loop = asyncio.get_running_loop()
+    if SUBMISSION_LOCKS_LOOP is not loop:
+        SUBMISSION_LOCKS = {}
+        SUBMISSION_LOCKS_LOOP = loop
+    if uid not in SUBMISSION_LOCKS:
+        SUBMISSION_LOCKS[uid] = asyncio.Lock()
+    return SUBMISSION_LOCKS[uid]
+
+
 def is_admin(uid):
     return uid == ADMIN_ID
 
@@ -911,6 +1078,24 @@ def set_setting(key, value):
                (key, str(value)))
     db.commit()
 
+async def disable_message_keyboard(chat_id, message_id):
+    """Remove inline controls before a dashboard is retired or replaced."""
+    try:
+        await telegram_api("editMessageReplyMarkup", {
+            "chat_id": chat_id, "message_id": int(message_id),
+            "reply_markup": {"inline_keyboard": []},
+        })
+        return True
+    except TelegramError as exc:
+        lowered = str(exc).lower()
+        if ("message is not modified" in lowered
+                or "message to edit not found" in lowered
+                or "message not found" in lowered
+                or "message can't be edited" in lowered):
+            return False
+        raise TelegramError("Could not safely disable the previous dashboard keyboard.") from None
+
+
 async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
     """Maintain one editable top-level UI message per user and purpose."""
     key = f"ui_message:{uid}:{purpose}"
@@ -918,18 +1103,141 @@ async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
     if existing:
         try:
             await edit_ui_message(chat_id, int(existing), html, reply_markup)
+            db.execute(
+                "DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                (chat_id, int(existing)),
+            )
+            db.commit()
             return int(existing)
         except TelegramError as exc:
             if "message is not modified" in str(exc).lower():
+                db.execute(
+                    "DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                    (chat_id, int(existing)),
+                )
+                db.commit()
                 return int(existing)
-            log.info("Replacing stale UI message %s for %s", existing, key)
+            log.info("Retiring stale UI message %s for %s", existing, key)
+            # A replacement dashboard must never coexist with an old live keyboard.
+            # Disable its buttons first; if that cannot be confirmed, fail closed.
             try:
-                await telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": int(existing)})
+                await disable_message_keyboard(chat_id, int(existing))
             except TelegramError:
                 enqueue_deletion(chat_id, int(existing), f"ui:{uid}:{purpose}")
+                raise TelegramError(
+                    "The previous dashboard could not be safely disabled; refusing to create a duplicate."
+                ) from None
+            try:
+                await delete_message_api_tracked(chat_id, int(existing), f"ui:{uid}:{purpose}")
+            except TelegramError as exc:
+                if "48 hours" in str(exc).lower() or "48-hour" in str(exc).lower():
+                    # Telegram's deletion window has elapsed. Reuse the known
+                    # bot-owned message as the replacement instead of creating
+                    # a second visible interface.
+                    await edit_ui_message(chat_id, int(existing), html, reply_markup)
+                    with db.transaction():
+                        db.execute(
+                            "DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                            (chat_id, int(existing)),
+                        )
+                    return int(existing)
+                # Do not create a replacement while the previous interface is
+                # still visible. Its keyboard is disabled and deletion is queued.
+                raise TelegramError(
+                    "The previous interface could not be removed; refusing to create a duplicate."
+                ) from None
     sent = await send_ui_message(chat_id, html, reply_markup)
     set_setting(key, sent["message_id"])
     return sent["message_id"]
+
+
+async def cleanup_legacy_admin_dashboards(chat_id):
+    """Remove pre-singleton admin keyboards once, preserving pending review controls."""
+    marker = "admin_dashboard_cleanup_v1"
+    if get_setting(marker):
+        return
+
+    current_id = get_setting(f"ui_message:{ADMIN_ID}:home")
+    protected_ids = set()
+    pending = db.execute(
+        "SELECT review_message_ids FROM users WHERE review_message_ids IS NOT NULL AND review_message_ids<>'[]'"
+    ).fetchall()
+    for row in pending:
+        try:
+            protected_ids.update(int(mid) for mid in json.loads(row["review_message_ids"] or "[]"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+
+    messages = db.execute(
+        "SELECT message_id FROM chat_messages WHERE chat_id=? ORDER BY message_id",
+        (chat_id,),
+    ).fetchall()
+    for row in messages:
+        message_id = int(row["message_id"])
+        if str(message_id) == str(current_id) or message_id in protected_ids:
+            continue
+        queued = db.execute(
+            "SELECT reason FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone()
+        if queued and queued["reason"] == "legacy_admin_dashboard":
+            try:
+                await delete_message_api_tracked(chat_id, message_id, "legacy_admin_dashboard")
+            except TelegramError:
+                raise TelegramError(
+                    "A legacy admin interface is still awaiting deletion; refusing to create a duplicate dashboard."
+                ) from None
+            continue
+        try:
+            # Telegram returns "message is not modified" for messages without
+            # a keyboard. Such messages are ordinary chat content, not dashboards.
+            keyboard_removed = await disable_message_keyboard(chat_id, message_id)
+            if not keyboard_removed:
+                continue
+        except TelegramError as exc:
+            lowered = str(exc).lower()
+            if any(phrase in lowered for phrase in (
+                "message is not modified", "message to edit not found",
+                "message not found", "message can't be edited",
+            )):
+                continue
+            # We cannot know whether this message had a keyboard: chat_messages
+            # also contains incoming admin messages and ordinary notifications.
+            # Never queue an unclassified message for deletion on an inspection error.
+            # Fail closed and retry the inspection on the next dashboard trigger.
+            raise TelegramError(
+                "Could not safely inspect a possible legacy admin interface; refusing to create another dashboard."
+            ) from None
+        try:
+            await delete_message_api_tracked(chat_id, message_id, "legacy_admin_dashboard")
+        except TelegramError as exc:
+            if "48 hours" in str(exc).lower() or "48-hour" in str(exc).lower():
+                # Telegram will not delete old messages. The keyboard is already
+                # disabled, so replace the stale dashboard text with a neutral
+                # notice and continue; it is no longer an active interface.
+                await edit_ui_message(
+                    chat_id,
+                    message_id,
+                    "<h3>PREVIOUS DASHBOARD REPLACED</h3><p>Use /start to open the current dashboard.</p>",
+                )
+                with db.transaction():
+                    db.execute(
+                        "DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                        (chat_id, message_id),
+                    )
+                continue
+            raise TelegramError(
+                "A legacy admin interface could not be removed; refusing to create a duplicate dashboard."
+            ) from None
+
+    set_setting(marker, now())
+
+
+async def upsert_admin_dashboard(chat_id, html, reply_markup=None):
+    """Serialize all admin dashboard creation through one canonical message slot."""
+    async with admin_dashboard_lock():
+        await cleanup_legacy_admin_dashboards(chat_id)
+        return await upsert_ui_message(chat_id, ADMIN_ID, "home", html, reply_markup)
 
 
 def get_session(uid):
@@ -1113,8 +1421,13 @@ async def send_home(message, uid, edit=False):
         )
     if edit:
         target = message.message if hasattr(message, "message") else message
-        await edit_ui_message(target.chat.id, target.message_id, text, main_menu(uid))
-        set_setting(f"ui_message:{uid}:home", target.message_id)
+        if is_admin(uid) and hasattr(message, "from_user"):
+            await edit_query(message, text, main_menu(uid))
+        else:
+            await edit_ui_message(target.chat.id, target.message_id, text, main_menu(uid))
+            set_setting(f"ui_message:{uid}:home", target.message_id)
+    elif is_admin(uid):
+        await upsert_admin_dashboard(message.chat.id, text, main_menu(uid))
     else:
         await upsert_ui_message(message.chat.id, uid, "home", text, main_menu(uid))
 
@@ -1125,11 +1438,25 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     uid = update.effective_user.id
     record_profile(update.effective_user)
-    await reset_private_chat(context, uid, update.effective_message.message_id)
     if is_admin(uid):
+        # Serialize refresh against every other dashboard trigger. Disable and
+        # delete the previous dashboard before its replacement can be created.
+        async with admin_dashboard_lock():
+            dashboard_id = get_setting(f"ui_message:{uid}:home")
+            preserve_dashboard_id = (
+                int(dashboard_id) if isinstance(dashboard_id, (str, int)) and str(dashboard_id).isdigit()
+                else None
+            )
+            if preserve_dashboard_id is not None:
+                await disable_message_keyboard(update.effective_chat.id, preserve_dashboard_id)
+            await reset_private_chat(
+                context, uid, update.effective_message.message_id,
+                preserve_message_id=preserve_dashboard_id,
+            )
         clear_session(uid)
         await send_home(update.effective_message, uid)
         return
+    await reset_private_chat(context, uid, update.effective_message.message_id)
     status = get_status(uid)
     if status == "pending":
         await upsert_ui_message(update.effective_chat.id, uid, "home",
@@ -1385,17 +1712,39 @@ async def send_approval_notification(uid, force=False):
     if previous_message_id:
         try:
             previous_id = int(previous_message_id)
-            try:
-                await telegram_api("deleteMessage", {"chat_id": uid, "message_id": previous_id})
-            except TelegramError as exc:
-                enqueue_deletion(uid, previous_id, "approved_status_replaced")
-                log.warning("Pending status deletion queued for applicant %s: %s", uid, type(exc).__name__)
-            else:
-                db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (uid, previous_id))
-                db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (uid, previous_id))
-                db.commit()
         except (TypeError, ValueError):
             log.warning("Invalid prior applicant home-message reference for %s", uid)
+            previous_id = None
+        if previous_id is not None:
+            try:
+                await disable_message_keyboard(uid, previous_id)
+            except TelegramError as exc:
+                db.execute(
+                    "UPDATE deletion_tasks SET reason='approved_status_replaced',next_attempt_at=? "
+                    "WHERE chat_id=? AND message_id=?",
+                    (now(), uid, previous_id),
+                )
+                db.commit()
+                enqueue_deletion(uid, previous_id, "approved_status_replaced")
+                db.execute(
+                    "UPDATE invite_links SET notification_status='failed',updated_at=? WHERE user_id=?",
+                    (now(), uid),
+                )
+                db.commit()
+                audit(ADMIN_ID, uid, "approval_notification_failed", "previous_message_keyboard_cleanup_failed")
+                log.warning("Could not disable previous status message for applicant %s: %s", uid, type(exc).__name__)
+                return "failed"
+            try:
+                await delete_message_api_tracked(uid, previous_id, "approved_status_replaced")
+            except TelegramError as exc:
+                db.execute(
+                    "UPDATE invite_links SET notification_status='failed',updated_at=? WHERE user_id=?",
+                    (now(), uid),
+                )
+                db.commit()
+                audit(ADMIN_ID, uid, "approval_notification_failed", "previous_message_deletion_failed")
+                log.warning("Could not remove previous status message for applicant %s: %s", uid, type(exc).__name__)
+                return "failed"
         db.execute("DELETE FROM settings WHERE key=?", (home_key,))
         db.commit()
 
@@ -1718,6 +2067,58 @@ async def admin_callback(q, context, action, parts):
     if not is_admin(uid):
         await q.answer("Not authorized.", show_alert=True)
         return
+    # Review-album decision buttons are separate case controls. Every other
+    # admin callback must originate from the one currently registered dashboard.
+    current_id = get_setting(f"ui_message:{uid}:home")
+    message = getattr(q, "message", None)
+    message_id = getattr(message, "message_id", None) if message else None
+    registered_id = (
+        str(current_id) if isinstance(current_id, (str, int)) and str(current_id).isdigit()
+        else None
+    )
+    tracked_message = False
+    if message_id:
+        tracked_message = bool(db.execute(
+            "SELECT 1 FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (uid, int(message_id)),
+        ).fetchone())
+
+    if message and action in ("approve", "reject"):
+        # Approve/reject controls are valid only on the Telegram messages
+        # recorded for that applicant's review album, never on an old dashboard.
+        try:
+            applicant_id = int(parts[2])
+            applicant = get_user(applicant_id)
+            review_ids = json.loads(applicant["review_message_ids"] or "[]") if applicant else []
+            valid_review_message = int(message_id) in {int(mid) for mid in review_ids}
+            valid_current_dashboard = bool(registered_id and str(message_id) == registered_id)
+        except (IndexError, TypeError, ValueError, json.JSONDecodeError):
+            valid_review_message = False
+            valid_current_dashboard = False
+        if not (valid_review_message or valid_current_dashboard):
+            await q.answer("This review control is no longer active.", show_alert=True)
+            if tracked_message and message_id:
+                try:
+                    await disable_message_keyboard(uid, message_id)
+                except TelegramError:
+                    enqueue_deletion(uid, message_id, "stale_admin_review_control")
+                    return
+                await delete_message_tracked(context, uid, message_id, "stale_admin_review_control")
+            return
+
+    elif message and (
+        (registered_id and str(message_id) != registered_id)
+        or (not registered_id and tracked_message)
+    ):
+        await q.answer("This dashboard is no longer active. Open the current dashboard with /start.", show_alert=True)
+        if tracked_message and message_id:
+            try:
+                await disable_message_keyboard(uid, message_id)
+            except TelegramError:
+                enqueue_deletion(uid, message_id, "stale_admin_dashboard")
+                return
+            await delete_message_tracked(context, uid, message_id, "stale_admin_dashboard")
+        return
     await q.answer()
     if action == "home":
         clear_session(uid)
@@ -1778,7 +2179,9 @@ async def admin_callback(q, context, action, parts):
             except TelegramError as exc:
                 log.warning("Could not notify rejected applicant %s: %s", applicant, exc)
             message = f"{member_label(applicant)}: REJECTED."
-        await send_ui_message(ADMIN_ID, message, admin_back())
+        # Decision controls may originate from a review album, not the dashboard.
+        # Reuse the canonical dashboard slot instead of sending another interface.
+        await upsert_admin_dashboard(ADMIN_ID, message, admin_menu())
     elif action == "unban_target":
         try:
             target = int(parts[2])
@@ -1917,19 +2320,19 @@ async def admin_callback(q, context, action, parts):
             await edit_query(q, "<h2>CLEANUP ITEM UNAVAILABLE</h2><p>No matching review deletion is awaiting acknowledgement.</p>", reply_markup=admin_menu())
             return
         applicant = int(task["reason"].split(":", 1)[1])
-        user_row = get_user(applicant)
-        if user_row:
-            try:
-                refs = json.loads(user_row["review_message_ids"] or "[]")
-            except (TypeError, json.JSONDecodeError):
-                refs = []
-            refs = [mid for mid in refs if int(mid) != int(task["message_id"])]
-            db.execute(
-                "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=?",
-                (json.dumps(refs), now(), applicant),
-            )
-        db.execute("DELETE FROM deletion_tasks WHERE id=?", (task_id,))
-        db.commit()
+        with db.transaction():
+            user_row = get_user(applicant)
+            if user_row:
+                try:
+                    refs = json.loads(user_row["review_message_ids"] or "[]")
+                except (TypeError, json.JSONDecodeError):
+                    refs = []
+                refs = [mid for mid in refs if int(mid) != int(task["message_id"])]
+                db.execute(
+                    "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=?",
+                    (json.dumps(refs), now(), applicant),
+                )
+            db.execute("DELETE FROM deletion_tasks WHERE id=?", (task_id,))
         audit(ADMIN_ID, applicant, "review_deletion_manually_acknowledged", str(task["message_id"]))
         await edit_query(q, "<h2>DELETION ACKNOWLEDGED</h2><p>The review message was marked handled. Only use this after manually deleting it from the administrator chat.</p>", reply_markup=admin_menu())
     elif action == "cleanup":
@@ -2164,7 +2567,6 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             # A mistaken calendar selection must not permanently reject an account.
             # The submitted ID is still manually checked before approval.
             clear_session(uid)
-            set_user(uid, "new")
             await edit_query(
                 q,
                 "<h2>DATE NOT ELIGIBLE</h2><p>The selected date is under 21. If you selected the wrong date, start again and correct it.</p>",
@@ -2179,8 +2581,28 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=cancel_button())
         save_session(uid, "license", payload)
     elif action == "cancel":
-        clear_session(uid)
-        await edit_query(q, "<h2>VERIFICATION CANCELLED</h2><p>No application was submitted.</p>", reply_markup=main_menu(uid))
+        async with submission_lock(uid):
+            status = get_status(uid)
+            stage, _ = get_session(uid)
+            if status not in ("new", "expired"):
+                await edit_query(
+                    q,
+                    "<h2>REQUEST ALREADY RECORDED</h2><p>This application has already entered processing or received a decision. Use Application status for its current state.</p>",
+                    reply_markup=main_menu(uid),
+                )
+            elif not stage:
+                await edit_query(
+                    q,
+                    "<h2>NO ACTIVE VERIFICATION</h2><p>There is no application in progress to cancel.</p>",
+                    reply_markup=main_menu(uid),
+                )
+            else:
+                clear_session(uid)
+                await edit_query(
+                    q,
+                    "<h2>VERIFICATION CANCELLED</h2><p>No application was submitted.</p>",
+                    reply_markup=main_menu(uid),
+                )
     elif action == "status":
         status = get_status(uid)
         messages = {
@@ -2217,15 +2639,15 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.exception("Button action failed (%s)", (query.data or "unknown")[:80])
         try:
             uid = query.from_user.id
-            if query.message:
-                await edit_query(
-                    query,
-                    "<h2>ACTION NOT COMPLETED</h2><p>The action failed. Return to the main screen and try again.</p>",
-                    reply_markup=main_menu(uid) if not is_admin(uid) else admin_menu(),
-                )
+            failure_text = "<h2>ACTION NOT COMPLETED</h2><p>The action failed. Return to the main screen and try again.</p>"
+            if is_admin(uid):
+                # Recover through the canonical slot; never reactivate an old
+                # dashboard or create a second button-bearing error message.
+                await upsert_admin_dashboard(uid, failure_text, admin_menu())
+            elif query.message:
+                await edit_query(query, failure_text, reply_markup=main_menu(uid))
             else:
-                await send_ui_message(uid, "<h2>ACTION NOT COMPLETED</h2><p>Return to the bot and try again.</p>",
-                                      reply_markup=main_menu(uid) if not is_admin(uid) else admin_menu())
+                await send_ui_message(uid, failure_text, reply_markup=main_menu(uid))
         except Exception:
             log.exception("Could not display button-action failure to user %s", query.from_user.id)
         try:
@@ -2463,7 +2885,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(uid):
         # Administrator actions are button-driven; typed identifiers are never accepted.
         clear_session(uid)
-        await send_ui_message(
+        await upsert_admin_dashboard(
             update.effective_chat.id,
             "<p>Use the dashboard buttons to select a person by name.</p>",
             admin_menu(),
@@ -2487,112 +2909,176 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     uid = update.effective_user.id
     if is_admin(uid):
         return
+
     await delete_message_tracked(context, uid, update.message.message_id, "applicant_identity_upload")
-    stage, payload = get_session(uid)
-    if get_status(uid) not in ("new", "expired"):
-        await send_ui_message(uid, "<h2>REQUEST ALREADY RECORDED</h2><p>Your account already has an application or decision on file.</p>", reply_markup=main_menu(uid))
-        return
-    if stage not in ("license", "selfie"):
-        await send_ui_message(update.effective_chat.id, "<p>Use the buttons below to begin verification.</p>", reply_markup=main_menu(uid))
-        return
-    # Revalidate every resumed upload session against the current 21+ rule.
-    # Legacy sessions used YYYY-MM-DD and are intentionally invalidated so they
-    # cannot bypass the new age gate after an upgrade.
-    if not session_dob_is_eligible(payload.get("dob"), local_community_date()):
-        clear_session(uid)
-        await send_ui_message(
-            uid,
-            "<h2>VERIFICATION UPDATE</h2><p>Age requirements have changed. Restart verification and select your date of birth again.</p>",
-            reply_markup=main_menu(uid),
-        )
-        return
-    if stage == "license":
-        payload["license_file"] = file_ref
-        await edit_prompt(
-            context, uid, payload,
-            "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>"
-            "Tap the attachment icon (📎), select Gallery or Photos, and upload a clear selfie showing your face. "
-            "</p><footer>Send as a photo or image file to preserve original quality.</footer>",
-            cancel_button())
-        save_session(uid, "selfie", payload)
-        return
-    license_file = payload.get("license_file")
-    if not license_file and payload.get("license_file_id"):
-        license_file = {"kind": "photo", "file_id": payload["license_file_id"]}
-    dob = payload.get("dob")
-    if not license_file or not dob:
-        clear_session(uid)
-        await send_ui_message(uid, "<h2>SESSION INCOMPLETE</h2><p>Start again from the main screen.</p>", reply_markup=main_menu(uid))
-        return
-    # Ensure first-time applicants have a row before the compare-and-set.
-    if not get_user(uid):
-        set_user(uid, "new")
-    # Reserve submission before the external album send. A repeated final upload
-    # cannot create a second review record while Telegram is processing.
-    # Only an account that is still new/expired may reserve submission.
-    # Never derive the expected state from a fresh read: that can turn a
-    # concurrent approval/pending state into an unintended submitting state.
-    reserved = transition_user(uid, "new", "submitting")
-    if not reserved:
-        reserved = transition_user(uid, "expired", "submitting")
-    if not reserved:
-        await send_ui_message(uid, "<h2>REQUEST ALREADY RECORDED</h2><p>Your submission is already being processed.</p>", reply_markup=main_menu(uid))
-        return
-    user = update.effective_user
-    username = "@" + user.username if user.username else "(no username)"
-    review_ids = []
-    try:
-        record_profile(user)
-        review_html = (
-            "<b>NEW APPLICATION</b>\n"
-            + "CASE ID · <code>" + str(uid) + "</code>\n"
-            + escape(user.full_name) + "\n"
-            + escape(username) + "\n"
-            + "DOB · <code>" + escape(dob) + "</code>\n"
-            + "<i>Manual review only · authenticity and liveness are not verified.</i>"
-        )
-        caption, caption_entities = rich_content(review_html)
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}"),
-             InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
-        ])
-        set_review_evidence(uid, dob, (license_file, file_ref))
-        review_ids.extend(await send_review_album(
-            ADMIN_ID, (license_file, file_ref), caption, caption_entities, keyboard
-        ))
-        # Persist Telegram IDs while still submitting so crash recovery can
-        # enqueue deletion of a completed album before resetting the state.
-        db.execute(
-            "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=? AND status='submitting'",
-            (json.dumps(review_ids), now(), uid),
-        )
-        db.commit()
-        if not transition_user(uid, "submitting", "pending", review_ids):
-            # A concurrent withdrawal or state change won. Remove the review
-            # material rather than resurrecting the application.
+
+    async with submission_lock(uid):
+        status = get_status(uid)
+        stage, payload = get_session(uid)
+        if status not in ("new", "expired"):
+            await send_ui_message(
+                uid,
+                "<h2>REQUEST ALREADY RECORDED</h2><p>Your account already has an application or decision on file.</p>",
+                reply_markup=main_menu(uid),
+            )
+            return
+        if stage not in ("license", "selfie"):
+            await send_ui_message(
+                uid,
+                "<p>Use the buttons below to begin verification.</p>",
+                reply_markup=main_menu(uid),
+            )
+            return
+        if not session_dob_is_eligible(payload.get("dob"), local_community_date()):
+            clear_session(uid)
+            await send_ui_message(
+                uid,
+                "<h2>VERIFICATION UPDATE</h2><p>Age requirements have changed. Restart verification and select your date of birth again.</p>",
+                reply_markup=main_menu(uid),
+            )
+            return
+
+        if stage == "license":
+            payload["license_file"] = file_ref
+            # Persist the new stage before updating Telegram so a transient edit
+            # failure cannot leave the applicant's saved state one step behind.
+            save_session(uid, "selfie", payload)
+            await edit_prompt(
+                context,
+                uid,
+                payload,
+                "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>"
+                "Tap the attachment icon (📎), select Gallery or Photos, and upload a clear selfie showing your face. "
+                "</p><footer>Send as a photo or image file to preserve original quality.</footer>",
+                cancel_button(),
+            )
+            return
+
+        license_file = payload.get("license_file")
+        if not license_file and payload.get("license_file_id"):
+            license_file = {"kind": "photo", "file_id": payload["license_file_id"]}
+        dob = payload.get("dob")
+        if not license_file or not dob:
+            clear_session(uid)
+            await send_ui_message(
+                uid,
+                "<h2>SESSION INCOMPLETE</h2><p>Start again from the main screen.</p>",
+                reply_markup=main_menu(uid),
+            )
+            return
+
+        # Ensure first-time applicants have a row before the compare-and-set.
+        ensure_user(uid)
+
+        # Reserve and complete this applicant's submission under a per-user lock.
+        # Recovery and cancellation use the same lock, so they cannot mistake a
+        # live Telegram upload for a crashed worker or cancel half a submission.
+        reserved = transition_user(uid, "new", "submitting")
+        if not reserved:
+            reserved = transition_user(uid, "expired", "submitting")
+        if not reserved:
+            await send_ui_message(
+                uid,
+                "<h2>REQUEST ALREADY RECORDED</h2><p>Your submission is already being processed.</p>",
+                reply_markup=main_menu(uid),
+            )
+            return
+
+        user = update.effective_user
+        username = "@" + user.username if user.username else "(no username)"
+        review_ids = []
+        submission_committed = False
+        try:
+            record_profile(user)
+            review_html = (
+                "<b>NEW APPLICATION</b>\n"
+                + "CASE ID · <code>" + str(uid) + "</code>\n"
+                + escape(user.full_name) + "\n"
+                + escape(username) + "\n"
+                + "DOB · <code>" + escape(dob) + "</code>\n"
+                + "<i>Manual review only · authenticity and liveness are not verified.</i>"
+            )
+            caption, caption_entities = rich_content(review_html)
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}"),
+                 InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
+            ])
+            set_review_evidence(uid, dob, (license_file, file_ref))
+            review_ids.extend(await send_review_album(
+                ADMIN_ID, (license_file, file_ref), caption, caption_entities, keyboard
+            ))
+            # Persist Telegram IDs while still submitting so crash recovery can
+            # enqueue deletion of a completed album before resetting the state.
+            db.execute(
+                "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=? AND status='submitting'",
+                (json.dumps(review_ids), now(), uid),
+            )
+            db.commit()
+            if not transition_user(uid, "submitting", "pending", review_ids):
+                # A concurrent withdrawal or state change won. Remove the review
+                # material rather than resurrecting the application.
+                for mid in review_ids:
+                    await delete_message_tracked(context, ADMIN_ID, mid, f"review:{uid}")
+                clear_review_evidence(uid)
+                clear_session(uid)
+                return
+            submission_committed = True
+            clear_session(uid)
+            try:
+                audit(uid, uid, "application_submitted")
+            except Exception:
+                # The pending state and review evidence are already committed.
+                log.exception("Application %s is pending but its audit event failed", uid)
+        except Exception:
+            # Once pending is committed, never roll back or delete its review
+            # album because a later notification/audit operation failed.
+            if submission_committed or get_status(uid) in ("pending", "approved", "rejected", "revoked", "banned", "unbanning"):
+                try:
+                    clear_session(uid)
+                except Exception:
+                    log.exception("Could not clear residual session after committed submission for %s", uid)
+                log.exception("Application %s was already committed; post-submit processing failed", uid)
+                return
+            log.exception("Could not submit review for applicant %s", uid)
             for mid in review_ids:
-                await delete_message_tracked(context, ADMIN_ID, mid, f"review:{uid}")
+                await delete_message_tracked(context, ADMIN_ID, mid, f"failed_submission:{uid}")
+            transition_user(uid, "submitting", "new")
             clear_review_evidence(uid)
             clear_session(uid)
+            try:
+                await send_ui_message(
+                    uid,
+                    "<h2>SUBMISSION NOT SENT</h2><p>Your application was not recorded. Please try again later.</p>",
+                    reply_markup=main_menu(uid),
+                )
+            except Exception:
+                log.exception("Could not notify applicant %s that submission failed", uid)
             return
-        clear_session(uid)
-        audit(uid, uid, "application_submitted")
+
+    # Applicant confirmation is deliberately outside the submission critical
+    # section. Failure to edit the old prompt must not roll back a pending case.
+    try:
         await edit_prompt(
-            context, uid, payload,
+            context,
+            uid,
+            payload,
             "<h2>REQUEST RECEIVED</h2>"
             "<p>Your materials are with the administrator for review.</p>"
             "<footer>You will receive a message when a decision is made.</footer>",
-            main_menu(uid))
+            main_menu(uid),
+        )
     except Exception:
-        log.exception("Could not submit review for applicant %s", uid)
-        for mid in review_ids:
-            await delete_message_tracked(context, ADMIN_ID, mid, f"failed_submission:{uid}")
-        transition_user(uid, "submitting", "new")
-        clear_review_evidence(uid)
-        await edit_prompt(
-            context, uid, payload,
-            "<h2>SUBMISSION NOT SENT</h2><p>Your application was not recorded. Please try again later.</p>",
-            main_menu(uid))
+        log.exception("Application %s is pending but its confirmation prompt could not be updated", uid)
+        try:
+            await upsert_ui_message(
+                uid,
+                uid,
+                "home",
+                "<h2>REQUEST RECEIVED</h2><p>Your materials are with the administrator for review.</p>",
+                main_menu(uid),
+            )
+        except Exception:
+            log.exception("Could not send fallback submission confirmation to applicant %s", uid)
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2644,63 +3130,64 @@ async def expire_pending_applications(context, days=1):
     ).fetchall()
     for stale in stale_submissions:
         uid = stale["user_id"]
-        recovered = False
-        recovered_album_ids = False
-        recovered_evidence = False
-        # Reconcile any album whose Telegram send completed before a worker crash.
-        with db.transaction():
-            row = db.execute(
-                "SELECT review_message_ids FROM users WHERE user_id=? AND status='submitting'",
-                (uid,),
-            ).fetchone()
-            if not row:
-                continue
-            try:
-                ids = json.loads(row["review_message_ids"] or "[]")
-            except (TypeError, json.JSONDecodeError):
-                ids = []
-            evidence = db.execute(
-                "SELECT 1 FROM review_evidence WHERE user_id=?", (uid,)
-            ).fetchone()
-            if ids:
-                # The album IDs were committed before the worker crashed. Keep
-                # the delivered review album and evidence; deleting either here
-                # would silently discard a successfully submitted application.
-                changed = db.execute(
-                    "UPDATE users SET status='pending',updated_at=? "
-                    "WHERE user_id=? AND status='submitting'",
-                    (now(), uid),
-                ).rowcount
-                if changed == 1:
-                    db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-                    recovered = True
-                    recovered_album_ids = True
-                    recovered_evidence = bool(evidence)
-                    recovery_event = "submission_recovered_for_admin_review"
-            elif evidence:
-                # The Telegram send may have completed just before the worker
-                # died, but its message IDs were not committed. Preserve the
-                # evidence and move the case to pending so an admin can restore
-                # the review album instead of silently losing the application.
-                changed = db.execute(
-                    "UPDATE users SET status='pending',review_message_ids='[]',updated_at=? "
-                    "WHERE user_id=? AND status='submitting'",
-                    (now(), uid),
-                ).rowcount
-                if changed == 1:
-                    db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-                    recovered = True
-                    recovery_event = "submission_recovered_for_admin_review"
-            else:
-                changed = db.execute(
-                    "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',updated_at=? "
-                    "WHERE user_id=? AND status='submitting'",
-                    (now(), uid),
-                ).rowcount
-                if changed == 1:
-                    db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-                    recovered = True
-                    recovery_event = "submission_reservation_expired"
+        async with submission_lock(uid):
+            recovered = False
+            recovered_album_ids = False
+            recovered_evidence = False
+            # Reconcile any album whose Telegram send completed before a worker crash.
+            with db.transaction():
+                row = db.execute(
+                    "SELECT review_message_ids FROM users WHERE user_id=? AND status='submitting'",
+                    (uid,),
+                ).fetchone()
+                if not row:
+                    continue
+                try:
+                    ids = json.loads(row["review_message_ids"] or "[]")
+                except (TypeError, json.JSONDecodeError):
+                    ids = []
+                evidence = db.execute(
+                    "SELECT 1 FROM review_evidence WHERE user_id=?", (uid,)
+                ).fetchone()
+                if ids:
+                    # The album IDs were committed before the worker crashed. Keep
+                    # the delivered review album and evidence; deleting either here
+                    # would silently discard a successfully submitted application.
+                    changed = db.execute(
+                        "UPDATE users SET status='pending',updated_at=? "
+                        "WHERE user_id=? AND status='submitting'",
+                        (now(), uid),
+                    ).rowcount
+                    if changed == 1:
+                        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                        recovered = True
+                        recovered_album_ids = True
+                        recovered_evidence = bool(evidence)
+                        recovery_event = "submission_recovered_for_admin_review"
+                elif evidence:
+                    # The Telegram send may have completed just before the worker
+                    # died, but its message IDs were not committed. Preserve the
+                    # evidence and move the case to pending so an admin can restore
+                    # the review album instead of silently losing the application.
+                    changed = db.execute(
+                        "UPDATE users SET status='pending',review_message_ids='[]',updated_at=? "
+                        "WHERE user_id=? AND status='submitting'",
+                        (now(), uid),
+                    ).rowcount
+                    if changed == 1:
+                        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                        recovered = True
+                        recovery_event = "submission_recovered_for_admin_review"
+                else:
+                    changed = db.execute(
+                        "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',updated_at=? "
+                        "WHERE user_id=? AND status='submitting'",
+                        (now(), uid),
+                    ).rowcount
+                    if changed == 1:
+                        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                        recovered = True
+                        recovery_event = "submission_reservation_expired"
         if recovered:
             audit(ADMIN_ID, uid, recovery_event)
             if recovery_event == "submission_recovered_for_admin_review":
