@@ -394,6 +394,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
     async def test_stale_admin_dashboard_buttons_are_rejected_and_message_removed(self):
         from bot import admin_callback
         set_setting(f"ui_message:{ADMIN_ID}:home", "982")
+        track_chat_message(ADMIN_ID, 981)
         query = SimpleNamespace(
             from_user=SimpleNamespace(id=ADMIN_ID),
             message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=981),
