@@ -413,7 +413,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.await_args.args[0], "editMessageReplyMarkup")
         query.answer.assert_awaited_once()
         self.assertTrue(query.answer.await_args.kwargs.get("show_alert"))
-        self.assertIn("replaced", query.answer.await_args.args[0])
+        self.assertIn("no longer active", query.answer.await_args.args[0])
         context.bot.delete_message.assert_awaited_once_with(chat_id=ADMIN_ID, message_id=981)
         pending.assert_not_awaited()
 
