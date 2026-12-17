@@ -735,5 +735,63 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         ).fetchone())
 
 
+    async def test_existing_dashboard_is_reused_when_delete_window_has_elapsed(self):
+        from bot import upsert_ui_message
+        from telegram.error import BadRequest, TelegramError
+        key = f"ui_message:{ADMIN_ID}:home"
+        set_setting(key, "1008")
+
+        async def api(method, payload):
+            if method == "deleteMessage":
+                raise BadRequest("Message can't be deleted for more than 48 hours")
+            return True
+
+        with patch("bot.edit_ui_message", new=AsyncMock(side_effect=[
+            TelegramError("message cannot be edited"), True,
+        ])) as edit, \
+             patch("bot.telegram_api", new=AsyncMock(side_effect=api)), \
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            result = await upsert_ui_message(ADMIN_ID, ADMIN_ID, "home", "Updated dashboard", main_menu(ADMIN_ID))
+        self.assertEqual(result, 1008)
+        self.assertEqual(edit.await_count, 2)
+        edit.assert_awaited_with(ADMIN_ID, 1008, "Updated dashboard", main_menu(ADMIN_ID))
+        send.assert_not_awaited()
+        self.assertEqual(get_setting(key), "1008")
+        self.assertIsNone(db.execute(
+            "SELECT id FROM deletion_tasks WHERE chat_id=? AND message_id=1008",
+            (ADMIN_ID,),
+        ).fetchone())
+
+    async def test_legacy_dashboard_past_delete_window_is_neutralized_before_new_dashboard(self):
+        from bot import upsert_admin_dashboard
+        from telegram.error import BadRequest
+        legacy_id = 1006
+        track_chat_message(ADMIN_ID, legacy_id)
+
+        async def api(method, payload):
+            if method == "deleteMessage":
+                raise BadRequest("Message can't be deleted for more than 48 hours")
+            return True
+
+        with patch("bot.telegram_api", new=AsyncMock(side_effect=api)), \
+             patch("bot.edit_ui_message", new=AsyncMock()) as edit, \
+             patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 1007})) as send:
+            result = await upsert_admin_dashboard(ADMIN_ID, "Current dashboard", main_menu(ADMIN_ID))
+        self.assertEqual(result, 1007)
+        self.assertEqual(edit.await_count, 1)
+        self.assertIn("PREVIOUS DASHBOARD REPLACED", edit.await_args.args[2])
+        self.assertIsNone(edit.await_args.kwargs.get("reply_markup"))
+        send.assert_awaited_once()
+        self.assertEqual(get_setting(f"ui_message:{ADMIN_ID}:home"), "1007")
+        self.assertIsNone(db.execute(
+            "SELECT id FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, legacy_id),
+        ).fetchone())
+        self.assertIsNotNone(db.execute(
+            "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, legacy_id),
+        ).fetchone())
+
+
 if __name__ == "__main__":
     unittest.main()
