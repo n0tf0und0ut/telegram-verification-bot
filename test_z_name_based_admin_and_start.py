@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 from bot import (
     ADMIN_ID, db, record_profile, track_chat_message, set_setting,
     get_setting, save_session, get_session, set_user, get_status, member_label,
-    show_member_selector, reset_private_chat, start, main_menu, begin_verification, account_action_lock, revoke_account, notify_reapplication_ready,
+    show_member_selector, reset_private_chat, track_incoming_message, start, main_menu, begin_verification, account_action_lock, revoke_account, notify_reapplication_ready,
 )
 
 
@@ -272,6 +272,28 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(get_setting(f"ui_message:{uid}:home"))
         self.assertEqual(db.execute("SELECT COUNT(*) n FROM chat_messages WHERE chat_id=?", (uid,)).fetchone()["n"], 0)
         self.assertEqual(get_session(uid)[0], "selfie")
+
+
+    async def test_start_reset_deletes_incoming_user_messages_and_bot_messages(self):
+        uid = 880019
+        incoming = SimpleNamespace(
+            effective_message=SimpleNamespace(message_id=930),
+            effective_user=SimpleNamespace(id=uid, first_name="Applicant", last_name=None, username=None),
+            effective_chat=SimpleNamespace(id=uid, type="private"),
+        )
+        outgoing_message_id = 931
+        track_chat_message(uid, outgoing_message_id)
+        await track_incoming_message(incoming, SimpleNamespace())
+        context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(return_value=True)))
+
+        await reset_private_chat(context, uid, command_message_id=932)
+
+        deleted = {call.kwargs["message_id"] for call in context.bot.delete_message.await_args_list}
+        self.assertEqual(deleted, {930, 931, 932})
+        self.assertEqual(
+            db.execute("SELECT COUNT(*) n FROM chat_messages WHERE chat_id=?", (uid,)).fetchone()["n"],
+            0,
+        )
 
     async def test_failed_start_cleanup_is_queued_for_retry(self):
         from telegram.error import TelegramError
