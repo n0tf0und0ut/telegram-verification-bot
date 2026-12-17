@@ -507,7 +507,7 @@ async def track_incoming_message(update: Update, context: ContextTypes.DEFAULT_T
     track_chat_message(chat.id, message.message_id)
 
 
-async def reset_private_chat(context, uid, command_message_id=None):
+async def reset_private_chat(context, uid, command_message_id=None, preserve_message_id=None):
     """Delete every known message in this private chat and invalidate old UI references."""
     known = {int(row["message_id"]) for row in db.execute(
         "SELECT message_id FROM chat_messages WHERE chat_id=?", (uid,)).fetchall()}
@@ -544,6 +544,8 @@ async def reset_private_chat(context, uid, command_message_id=None):
 
     failed_review_ids = {applicant: [] for applicant in review_ids_by_applicant}
     for message_id in sorted(known, reverse=True):
+        if preserve_message_id is not None and int(message_id) == int(preserve_message_id):
+            continue
         applicant = review_owner_by_message.get(message_id)
         reason = f"review:{applicant}" if applicant is not None else "start_chat_reset"
         if applicant is not None:
@@ -580,7 +582,13 @@ async def reset_private_chat(context, uid, command_message_id=None):
                 "UPDATE users SET review_message_ids=? WHERE user_id=?",
                 (json.dumps(remaining), applicant),
             )
-    db.execute("DELETE FROM settings WHERE key LIKE ?", (f"ui_message:{uid}:%",))
+    if preserve_message_id is not None and uid == ADMIN_ID:
+        db.execute(
+            "DELETE FROM settings WHERE key LIKE ? AND key<>?",
+            (f"ui_message:{uid}:%", f"ui_message:{uid}:home"),
+        )
+    else:
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"ui_message:{uid}:%",))
     db.commit()
 
 
@@ -1410,13 +1418,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # delete the previous dashboard before its replacement can be created.
         async with admin_dashboard_lock():
             dashboard_id = get_setting(f"ui_message:{uid}:home")
-            if dashboard_id:
-                try:
-                    await disable_message_keyboard(update.effective_chat.id, int(dashboard_id))
-                except TelegramError:
-                    enqueue_deletion(update.effective_chat.id, int(dashboard_id), "ui:admin:home")
-                    raise
-            await reset_private_chat(context, uid, update.effective_message.message_id)
+            preserve_dashboard_id = (
+                int(dashboard_id) if isinstance(dashboard_id, (str, int)) and str(dashboard_id).isdigit()
+                else None
+            )
+            if preserve_dashboard_id is not None:
+                await disable_message_keyboard(update.effective_chat.id, preserve_dashboard_id)
+            await reset_private_chat(
+                context, uid, update.effective_message.message_id,
+                preserve_message_id=preserve_dashboard_id,
+            )
         clear_session(uid)
         await send_home(update.effective_message, uid)
         return
