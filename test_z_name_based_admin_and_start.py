@@ -420,7 +420,6 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         )
         context = SimpleNamespace()
         with patch("bot.delete_review_messages", new=AsyncMock()), \
-             patch("bot.clear_review_evidence", new=AsyncMock()), \
              patch("bot.send_invitation", new=AsyncMock(return_value="sent")), \
              patch("bot.upsert_admin_dashboard", new=AsyncMock(return_value=983)) as dashboard, \
              patch("bot.send_ui_message", new=AsyncMock()) as send:
