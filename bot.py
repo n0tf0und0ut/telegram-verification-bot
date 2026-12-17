@@ -933,6 +933,10 @@ async def retry_community_removals(context, limit=50, only_user_id=None):
     for ready in ready_users:
         await notify_reapplication_ready(context, ready["user_id"])
 
+    # A failed direct message must not be lost merely because the account action
+    # itself already completed and no moderation task remains.
+    await retry_pending_user_status_notices()
+
 
 def complete_deletion_task(row):
     """Atomically reconcile the outbox, chat index, and review references."""
@@ -1149,6 +1153,87 @@ async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
     sent = await send_ui_message(chat_id, html, reply_markup)
     set_setting(key, sent["message_id"])
     return sent["message_id"]
+
+async def replace_user_dashboard(chat_id, uid, html, reply_markup=None):
+    """Replace the applicant dashboard for a status notification, not ordinary navigation."""
+    key = f"ui_message:{uid}:home"
+    existing = get_setting(key)
+    if existing:
+        message_id = int(existing)
+        try:
+            await disable_message_keyboard(chat_id, message_id)
+        except TelegramError:
+            raise TelegramError("The previous applicant dashboard could not be safely disabled.") from None
+        try:
+            await delete_message_api_tracked(chat_id, message_id, f"ui:{uid}:home")
+        except TelegramError as exc:
+            lowered = str(exc).lower()
+            if "48 hours" in lowered or "48-hour" in lowered:
+                # Telegram's 48-hour limit makes deletion impossible. Reuse the
+                # old message rather than leave two dashboards in the chat.
+                await edit_ui_message(chat_id, message_id, html, reply_markup)
+                with db.transaction():
+                    db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+                return message_id
+            raise TelegramError("The previous applicant dashboard could not be removed; no duplicate was created.") from None
+        db.execute("DELETE FROM settings WHERE key=?", (key,))
+        db.commit()
+    sent = await send_ui_message(chat_id, html, reply_markup)
+    set_setting(key, sent["message_id"])
+    return sent["message_id"]
+
+
+async def deliver_user_status_notice(uid, status):
+    """Use the canonical applicant dashboard as the ban/reinstatement notification."""
+    if status == "banned":
+        html = (
+            "<h2>ACCOUNT BANNED</h2>"
+            "<p>Your account has been permanently banned. You cannot submit a verification application or request access.</p>"
+        )
+        markup = None
+    elif status == "reinstated":
+        if get_status(uid) != "new":
+            return False
+        html = (
+            "<h2>ACCOUNT REINSTATED</h2>"
+            "<p>Your ban has been lifted. You may now start a new verification application.</p>"
+        )
+        markup = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Start verification", callback_data="user:start")
+        ]])
+    else:
+        raise ValueError("Unsupported applicant status notification.")
+
+    notice_key = f"user_status_notice:{uid}:{status}"
+    if get_setting(notice_key) in ("sent", "sending"):
+        return False
+    set_setting(notice_key, "sending")
+    try:
+        await replace_user_dashboard(uid, uid, html, markup)
+    except Exception as exc:
+        # A definite delivery failure remains retryable. The 'sending' marker
+        # protects against duplicate delivery after an ambiguous process crash.
+        set_setting(notice_key, "pending")
+        log.warning("Could not deliver %s notice to user %s: %s", status, uid, type(exc).__name__)
+        return False
+    set_setting(notice_key, "sent")
+    return True
+
+
+async def retry_pending_user_status_notices():
+    rows = db.execute(
+        "SELECT key FROM settings WHERE key LIKE 'user_status_notice:%' AND value='pending'"
+    ).fetchall()
+    for row in rows:
+        parts = row["key"].split(":")
+        if len(parts) != 3:
+            continue
+        try:
+            uid = int(parts[1])
+        except ValueError:
+            continue
+        await deliver_user_status_notice(uid, parts[2])
+
 
 
 async def cleanup_legacy_admin_dashboards(chat_id):
@@ -1412,12 +1497,9 @@ async def send_home(message, uid, edit=False):
         )
     else:
         text = (
-            "<h1>THE BUS STOP</h1>"
-            "<p><b>PRIVATE COMMUNITY · 21+</b></p>"
-            "<hr/>"
-            "<p>Access is by approval. Complete the age check privately in this chat. "
-            "An administrator reviews every request.</p>"
-            "<footer>Use the button below to begin.</footer>"
+            "<h2>VERIFICATION NOT STARTED</h2>"
+            "<p>You have not submitted a verification application.</p>"
+            "<p>Start verification when you are ready.</p>"
         )
     if edit:
         target = message.message if hasattr(message, "message") else message
@@ -1498,8 +1580,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif status in ("rejected", "banned", "unbanning"):
         message = {
             "rejected": "<h2>APPLICATION NOT APPROVED</h2><p>You may contact the administrator if you believe this is an error.</p>",
-            "banned": "<h2>ACCOUNT BANNED</h2><p>This account is permanently blocked from joining.</p>",
-            "unbanning": "<h2>UNBAN PROCESSING</h2><p>Your Telegram ban is being removed. Try again shortly.</p>",
+            "banned": "<h2>ACCOUNT BANNED</h2><p>Your account is permanently blocked. You cannot submit a verification application or request access.</p>",
+            "unbanning": "<h2>UNBAN PROCESSING</h2><p>Your Telegram ban is being removed. Verification remains unavailable until the process finishes.</p>",
             "expired": "<h2>APPLICATION EXPIRED</h2><p>You can submit a new application.</p>"
         }[status]
         await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
@@ -2810,6 +2892,9 @@ async def ban_account(context, target_id, actor_id=ADMIN_ID):
                 )
                 db.commit()
         audit(actor_id, target_id, 'member_banned', f'banned={banned};invite_revoked={invite_revoked}')
+        # The account-level ban is authoritative even if Telegram removal is queued.
+        # Notify users who have never submitted an application as well.
+        await deliver_user_status_notice(target_id, "banned")
         return {"banned": banned, "invite_revoked": invite_revoked}
 
 
@@ -2871,6 +2956,11 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
             )
             db.commit()
             log.warning("Unban for account %s remains queued for retry: %s", target_id, type(exc).__name__)
+        ready = get_status(target_id) == "new" and not db.execute(
+            "SELECT 1 FROM community_removal_tasks WHERE user_id=?", (target_id,)
+        ).fetchone()
+        if ready:
+            await deliver_user_status_notice(target_id, "reinstated")
         audit(actor_id, target_id, "member_unbanned", "account reset to new after Telegram unban; invitation cleanup retries if needed")
         return "queued" if db.execute("SELECT 1 FROM community_removal_tasks WHERE user_id=?", (target_id,)).fetchone() else True
 
