@@ -1500,11 +1500,26 @@ async def send_home(message, uid, edit=False):
             "<footer>Select a workspace action.</footer>"
         )
     else:
-        text = (
-            "<h2>VERIFICATION NOT STARTED</h2>"
-            "<p>You have not submitted a verification application.</p>"
-            "<p>Start verification when you are ready.</p>"
-        )
+        status = get_status(uid)
+        stage, _ = get_session(uid)
+        if status == "expired":
+            text = (
+                "<h2>APPLICATION EXPIRED</h2>"
+                "<p>Your previous application expired before submission.</p>"
+                "<p>You can start a new verification application.</p>"
+            )
+        elif stage:
+            text = (
+                "<h2>VERIFICATION IN PROGRESS</h2>"
+                "<p>Your application has not been submitted yet.</p>"
+                "<p>Continue where you left off.</p>"
+            )
+        else:
+            text = (
+                "<h2>VERIFICATION NOT STARTED</h2>"
+                "<p>You have not submitted a verification application.</p>"
+                "<p>Start verification when you are ready.</p>"
+            )
     if edit:
         target = message.message if hasattr(message, "message") else message
         if is_admin(uid) and hasattr(message, "from_user"):
