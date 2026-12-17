@@ -432,7 +432,7 @@ class InvitationDeliveryTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM chat_messages WHERE chat_id=?", (user_id,))
         db.commit()
 
-    async def test_notification_failure_is_separate_and_explicitly_retryable(self):
+    async def test_approval_dm_failure_is_recorded_and_explicitly_retryable(self):
         user_id = 799991236
         set_user(user_id, "approved", [], source="application")
         db.execute(
