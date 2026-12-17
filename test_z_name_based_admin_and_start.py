@@ -401,8 +401,11 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
             answer=AsyncMock(),
         )
         context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(return_value=True)))
-        with patch("bot.show_pending", new=AsyncMock()) as pending:
+        with patch("bot.show_pending", new=AsyncMock()) as pending, \
+             patch("bot.telegram_api", new=AsyncMock(return_value=True)) as api:
             await admin_callback(query, context, "pending", ["admin", "pending", "0"])
+        api.assert_awaited_once()
+        self.assertEqual(api.await_args.args[0], "editMessageReplyMarkup")
         query.answer.assert_awaited_once()
         self.assertTrue(query.answer.await_args.kwargs.get("show_alert"))
         self.assertIn("replaced", query.answer.await_args.args[0])
