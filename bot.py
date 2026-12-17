@@ -820,9 +820,6 @@ async def delete_message_tracked(context, chat_id, message_id, reason):
 
 async def retry_community_removals(context, limit=50, only_user_id=None):
     """Retry durable direct removals, revocations, permanent bans, and unbans."""
-    # Retry notices from a previous maintenance pass before processing new
-    # account transitions; a failed send is not retried twice in one pass.
-    await retry_pending_user_status_notices()
     query = (
         "SELECT user_id FROM community_removal_tasks "
         "WHERE attempts < ? AND (next_attempt_at='' OR next_attempt_at<=?)"
@@ -3248,6 +3245,7 @@ async def startup_maintenance(app):
         log.info("Expired %s abandoned sessions and %s stale applications.", expired, pending_expired)
     await retry_deletions(app)
     await retry_community_removals(app)
+    await retry_pending_user_status_notices()
     app.create_task(maintenance_loop(app))
 
 
@@ -3366,6 +3364,7 @@ async def maintenance_loop(app):
             pending_expired = await expire_pending_applications(app)
             await retry_deletions(app)
             await retry_community_removals(app)
+            await retry_pending_user_status_notices()
             if pending_expired:
                 log.info("Expired %s stale pending applications.", pending_expired)
             if expired:
