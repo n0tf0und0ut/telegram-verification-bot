@@ -4,6 +4,7 @@ Usage:
   SQLITE_SOURCE=/path/to/verification.sqlite3 DATABASE_URL=postgresql://... python migrate_sqlite_to_postgres.py
 
 The migration intentionally discards any legacy DOB value in the users table.
+Pending review evidence is preserved in its dedicated table so review albums can be rebuilt after chat resets.
 """
 import os
 import sqlite3
@@ -217,4 +218,4 @@ if __name__ == "__main__":
     print("Migration completed. Imported source row counts:")
     for table, count in result.items():
         print(f"  {table}: {count}")
-    print("Legacy DOB values were intentionally discarded.")
+    print("Legacy users.dob values were discarded; pending review evidence was preserved.")
