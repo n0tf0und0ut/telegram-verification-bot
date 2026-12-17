@@ -2064,6 +2064,7 @@ class DurableCommunityRemovalTests(unittest.IsolatedAsyncioTestCase):
             "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (user_id,)
         ).fetchone())
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM settings WHERE key=?", (f"reapplication_ready_notified:{user_id}",))
         db.commit()
 
 
@@ -2099,6 +2100,19 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(db.execute(
             "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (target,)
         ).fetchone())
+
+    async def test_ban_confirmation_rejects_account_without_interaction_profile(self):
+        target = 799996016
+        save_session(ADMIN_ID, "admin_ban_confirm", {"target_id": target, "target_status": "new"})
+        update, _ = self.make_update(f"admin:ban_confirm:{target}")
+        with patch("bot.edit_query", new=AsyncMock()) as edit, \
+             patch("bot.ban_account", new=AsyncMock()) as ban, \
+             patch("bot.telegram_api", new=AsyncMock(return_value=True)):
+            await callback_router(update, SimpleNamespace())
+        ban.assert_not_awaited()
+        self.assertIsNone(get_session(ADMIN_ID)[0])
+        self.assertEqual(get_status(target), "new")
+        self.assertIn("ACCOUNT NOT KNOWN", edit.await_args.args[1])
 
     async def test_forged_member_selection_cannot_confirm_unknown_ban(self):
         target = 799996015
