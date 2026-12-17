@@ -504,21 +504,60 @@ async def reset_private_chat(context, uid, command_message_id=None):
         pass
     if command_message_id:
         known.add(int(command_message_id))
+    review_ids_by_applicant = {}
+    review_owner_by_message = {}
     if uid == ADMIN_ID:
         pending = db.execute(
-            "SELECT review_message_ids FROM users WHERE status IN ('pending','submitting')"
+            "SELECT user_id,review_message_ids FROM users WHERE status IN ('pending','submitting')"
         ).fetchall()
         for row in pending:
             try:
-                known.update(int(mid) for mid in json.loads(row["review_message_ids"] or "[]"))
+                review_ids = [int(mid) for mid in json.loads(row["review_message_ids"] or "[]")]
             except (TypeError, ValueError, json.JSONDecodeError):
-                continue
+                review_ids = []
+            review_ids_by_applicant[row["user_id"]] = review_ids
+            for message_id in review_ids:
+                review_owner_by_message[message_id] = row["user_id"]
+                known.add(message_id)
+
+    failed_review_ids = {applicant: [] for applicant in review_ids_by_applicant}
     for message_id in sorted(known, reverse=True):
-        await delete_message_tracked(context, uid, message_id, "start_chat_reset")
+        applicant = review_owner_by_message.get(message_id)
+        reason = f"review:{applicant}" if applicant is not None else "start_chat_reset"
+        if applicant is not None:
+            # Upgrade an existing generic reset task so permanent review-media
+            # failures remain attributable and can be manually acknowledged.
+            db.execute(
+                "UPDATE deletion_tasks SET reason=? WHERE chat_id=? AND message_id=?",
+                (reason, uid, message_id),
+            )
+            db.commit()
+        deleted = await delete_message_tracked(context, uid, message_id, reason)
+        if applicant is not None and not deleted:
+            failed_review_ids[applicant].append(message_id)
+
     if uid == ADMIN_ID:
-        # The durable evidence archive, not old Telegram messages, is the source
-        # of truth for pending applications after an administrator refresh.
-        db.execute("UPDATE users SET review_message_ids='[]' WHERE status IN ('pending','submitting')")
+        # Keep references for any review media whose deletion failed. The
+        # durable review:<applicant> task then supports retries and manual
+        # acknowledgement after Telegram's 48-hour deletion limit.
+        for applicant, original_ids in review_ids_by_applicant.items():
+            current = db.execute(
+                "SELECT review_message_ids FROM users WHERE user_id=? AND status IN ('pending','submitting')",
+                (applicant,),
+            ).fetchone()
+            if not current:
+                continue
+            try:
+                current_ids = [int(mid) for mid in json.loads(current["review_message_ids"] or "[]")]
+            except (TypeError, ValueError, json.JSONDecodeError):
+                current_ids = []
+            original = set(original_ids)
+            failed = set(failed_review_ids[applicant])
+            remaining = [mid for mid in current_ids if mid not in original or mid in failed]
+            db.execute(
+                "UPDATE users SET review_message_ids=? WHERE user_id=? AND status IN ('pending','submitting')",
+                (json.dumps(remaining), applicant),
+            )
     db.execute("DELETE FROM settings WHERE key LIKE ?", (f"ui_message:{uid}:%",))
     db.commit()
 
