@@ -811,16 +811,22 @@ async def retry_deletions(context, limit=100):
 
 
 def record_deletion_failure(row, error):
+    error_text = str(error)[:500]
+    lowered = error_text.lower()
     attempts = row["attempts"] + 1
+    # Telegram explicitly refuses private-chat deletion after 48 hours. Retrying
+    # that task cannot succeed; surface it for administrator action immediately.
+    if "48 hours" in lowered or "48-hour" in lowered:
+        attempts = MAX_DELETION_ATTEMPTS
     delay_seconds = min(3600, 60 * (2 ** min(attempts - 1, 6)))
     retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)).isoformat()
     db.execute(
         "UPDATE deletion_tasks SET attempts=?,last_error=?,next_attempt_at=? WHERE id=?",
-        (attempts, str(error)[:500], retry_at, row["id"]),
+        (attempts, error_text, retry_at, row["id"]),
     )
     if attempts >= MAX_DELETION_ATTEMPTS:
-        log.error("Deletion task %s exhausted %s automatic attempts; manual retry is required.",
-                  row["id"], MAX_DELETION_ATTEMPTS)
+        log.error("Deletion task %s exhausted automatic retries; administrator action is required.",
+                  row["id"])
 
 
 def expire_sessions(hours=24):
@@ -1237,7 +1243,7 @@ async def restore_review_evidence(context, uid):
         current = get_user(uid)
         if not current or current["status"] != "pending":
             for message_id in message_ids:
-                await delete_message_tracked(context, ADMIN_ID, message_id, f"late_restore:{uid}")
+                await delete_message_tracked(context, ADMIN_ID, message_id, f"review:{uid}")
             return False
         cursor = db.execute(
             "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=? AND status='pending'",
@@ -1841,11 +1847,35 @@ async def admin_callback(q, context, action, parts):
             f"<p>Notification: <b>{escape(notify_state.upper())}</b></p>"
             f"<footer>Action result: {escape(result.upper())}</footer>",
             reply_markup=admin_back())
+    elif action == "cleanup_ack":
+        task_id = int(parts[2])
+        task = db.execute(
+            "SELECT id,message_id,reason FROM deletion_tasks WHERE id=?", (task_id,)
+        ).fetchone()
+        if not task or not task["reason"].startswith("review:"):
+            await edit_query(q, "<h2>CLEANUP ITEM UNAVAILABLE</h2><p>No matching review deletion is awaiting acknowledgement.</p>", reply_markup=admin_menu())
+            return
+        applicant = int(task["reason"].split(":", 1)[1])
+        user_row = get_user(applicant)
+        if user_row:
+            try:
+                refs = json.loads(user_row["review_message_ids"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                refs = []
+            refs = [mid for mid in refs if int(mid) != int(task["message_id"])]
+            db.execute(
+                "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=?",
+                (json.dumps(refs), now(), applicant),
+            )
+        db.execute("DELETE FROM deletion_tasks WHERE id=?", (task_id,))
+        db.commit()
+        audit(ADMIN_ID, applicant, "review_deletion_manually_acknowledged", str(task["message_id"]))
+        await edit_query(q, "<h2>DELETION ACKNOWLEDGED</h2><p>The review message was marked handled. Only use this after manually deleting it from the administrator chat.</p>", reply_markup=admin_menu())
     elif action == "cleanup":
-        # An administrator-triggered retry explicitly bypasses automatic backoff.
+        # Retry transient failures without resetting permanent 48-hour failures.
         db.execute(
-            "UPDATE deletion_tasks SET attempts=0,next_attempt_at=?",
-            (now(),),
+            "UPDATE deletion_tasks SET next_attempt_at=? WHERE attempts < ?",
+            (now(), MAX_DELETION_ATTEMPTS),
         )
         db.execute(
             "UPDATE community_removal_tasks SET attempts=0,next_attempt_at=?",
@@ -1856,7 +1886,20 @@ async def admin_callback(q, context, action, parts):
         await retry_community_removals(context)
         remaining = db.execute("SELECT COUNT(*) n FROM deletion_tasks").fetchone()["n"]
         removals = db.execute("SELECT COUNT(*) n FROM community_removal_tasks").fetchone()["n"]
-        await edit_query(q, f"<h2>PRIVACY CLEANUP</h2><p>Outstanding message deletions: <b>{remaining}</b></p><p>Outstanding community removals: <b>{removals}</b></p>", reply_markup=admin_back())
+        exhausted = db.execute(
+            "SELECT id,message_id,reason FROM deletion_tasks WHERE attempts>=? AND reason LIKE 'review:%' ORDER BY id LIMIT 8",
+            (MAX_DELETION_ATTEMPTS,),
+        ).fetchall()
+        ack_buttons = [[InlineKeyboardButton(
+            f"Confirm manually deleted · {row['message_id']}"[:60],
+            callback_data=f"admin:cleanup_ack:{row['id']}",
+        )] for row in exhausted]
+        ack_markup = InlineKeyboardMarkup(ack_buttons + [[InlineKeyboardButton("Dashboard", callback_data="admin:home")]])
+        notice = (
+            "<p>Some review messages cannot be deleted by the bot. Delete each listed message manually in this private chat, then confirm it below.</p>"
+            if exhausted else ""
+        )
+        await edit_query(q, f"<h2>PRIVACY CLEANUP</h2><p>Outstanding message deletions: <b>{remaining}</b></p><p>Outstanding community removals: <b>{removals}</b></p>{notice}", reply_markup=ack_markup if exhausted else admin_back())
     elif action == "audit":
         page = max(0, min(int(parts[2]) if len(parts) > 2 else 0, 10000))
         rows = db.execute(
