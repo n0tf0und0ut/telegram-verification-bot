@@ -742,6 +742,24 @@ def enqueue_deletion(chat_id, message_id, reason):
     db.commit()
 
 
+async def delete_message_api_tracked(chat_id, message_id, reason):
+    """Delete a known bot message through the raw API and reconcile local tracking."""
+    try:
+        await telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": int(message_id)})
+    except BadRequest as exc:
+        lowered = str(exc).lower()
+        if "message to delete not found" not in lowered and "message not found" not in lowered:
+            enqueue_deletion(chat_id, message_id, reason)
+            raise
+    except TelegramError:
+        enqueue_deletion(chat_id, message_id, reason)
+        raise
+    db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+    db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+    db.commit()
+    return True
+
+
 async def delete_message_tracked(context, chat_id, message_id, reason):
     try:
         await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
@@ -1056,6 +1074,11 @@ async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
     if existing:
         try:
             await edit_ui_message(chat_id, int(existing), html, reply_markup)
+            db.execute(
+                "DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                (chat_id, int(existing)),
+            )
+            db.commit()
             return int(existing)
         except TelegramError as exc:
             if "message is not modified" in str(exc).lower():
@@ -1071,11 +1094,13 @@ async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
                     "The previous dashboard could not be safely disabled; refusing to create a duplicate."
                 ) from None
             try:
-                await telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": int(existing)})
+                await delete_message_api_tracked(chat_id, int(existing), f"ui:{uid}:{purpose}")
             except TelegramError:
-                # Its keyboard is already disabled, so a replacement cannot leave
-                # two actionable dashboards visible while deletion is retried.
-                enqueue_deletion(chat_id, int(existing), f"ui:{uid}:{purpose}")
+                # Do not create a replacement while the previous interface is
+                # still visible. Its keyboard is disabled and deletion is queued.
+                raise TelegramError(
+                    "The previous interface could not be removed; refusing to create a duplicate."
+                ) from None
     sent = await send_ui_message(chat_id, html, reply_markup)
     set_setting(key, sent["message_id"])
     return sent["message_id"]
@@ -1127,21 +1152,12 @@ async def cleanup_legacy_admin_dashboards(chat_id):
                 "Could not safely inspect a possible legacy admin interface; refusing to create another dashboard."
             ) from None
         try:
-            await telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
+            await delete_message_api_tracked(chat_id, message_id, "legacy_admin_dashboard")
         except TelegramError:
-            # The keyboard is already gone. Keep the durable retry so the old
-            # interface itself disappears as soon as Telegram permits deletion.
-            enqueue_deletion(chat_id, message_id, "legacy_admin_dashboard")
-        else:
-            db.execute(
-                "DELETE FROM chat_messages WHERE chat_id=? AND message_id=?",
-                (chat_id, message_id),
-            )
-            db.execute(
-                "DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?",
-                (chat_id, message_id),
-            )
-            db.commit()
+            # Do not create a new dashboard until the legacy interface is gone.
+            raise TelegramError(
+                "A legacy admin interface could not be removed; refusing to create a duplicate dashboard."
+            ) from None
 
     set_setting(marker, now())
 
