@@ -2704,8 +2704,17 @@ async def handle_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await context.bot.unban_chat_member(CHANNEL_ID, user.id)
             audit(ADMIN_ID, user.id, "unauthorized_direct_join_removed")
             log.warning("Removed unapproved direct channel addition for account %s", user.id)
-        except TelegramError:
+        except TelegramError as exc:
             log.exception("Could not remove unauthorized direct channel addition for %s", user.id)
+            try:
+                await send_ui_message(
+                    ADMIN_ID,
+                    "<h2>DIRECT JOIN REMOVAL FAILED</h2>"
+                    f"<p>Unauthorized account <code>{user.id}</code> may still be in the community.</p>"
+                    f"<footer>{escape(str(exc)[:250])}</footer>",
+                )
+            except TelegramError:
+                log.exception("Could not alert the administrator about a failed direct-join removal")
 
 
 async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
