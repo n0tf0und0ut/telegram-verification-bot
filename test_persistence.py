@@ -765,6 +765,29 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
             0,
         )
 
+    async def test_already_missing_message_clears_tracking_without_retry(self):
+        chat_id, message_id = 10002, 987656
+        track_chat_message(chat_id, message_id)
+        enqueue_deletion(chat_id, message_id, "review:700099")
+
+        class AlreadyMissingBot:
+            async def delete_message(self, **kwargs):
+                raise BadRequest("Message to delete not found")
+
+        result = await delete_message_tracked(
+            SimpleNamespace(bot=AlreadyMissingBot()), chat_id, message_id, "review:700099"
+        )
+        self.assertTrue(result)
+        self.assertIsNone(db.execute(
+            "SELECT id FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone())
+        self.assertIsNone(db.execute(
+            "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone())
+
+
     async def test_stale_pending_application_expires_and_is_no_longer_admissible(self):
         user_id = 700006
         set_user(user_id, "pending", [])
