@@ -593,6 +593,16 @@ def get_status(uid):
     return row["status"] if row else "new"
 
 
+def ensure_user(uid):
+    """Create a default applicant row without overwriting a concurrent decision."""
+    db.execute(
+        "INSERT INTO users(user_id,status,dob,updated_at,review_message_ids,keep_review,source) "
+        "VALUES(?,'new',NULL,?,'[]',0,'application') ON CONFLICT(user_id) DO NOTHING",
+        (uid, now()),
+    )
+    db.commit()
+
+
 def set_user(uid, status, review_ids=None, source=None):
     """Unconditional administrative/import write; interactive decisions use transition_user."""
     previous = get_user(uid)
@@ -2415,7 +2425,6 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             # A mistaken calendar selection must not permanently reject an account.
             # The submitted ID is still manually checked before approval.
             clear_session(uid)
-            set_user(uid, "new")
             await edit_query(
                 q,
                 "<h2>DATE NOT ELIGIBLE</h2><p>The selected date is under 21. If you selected the wrong date, start again and correct it.</p>",
@@ -2817,8 +2826,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
             return
 
         # Ensure first-time applicants have a row before the compare-and-set.
-        if not get_user(uid):
-            set_user(uid, "new")
+        ensure_user(uid)
 
         # Reserve and complete this applicant's submission under a per-user lock.
         # Recovery and cancellation use the same lock, so they cannot mistake a
