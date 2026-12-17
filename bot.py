@@ -1897,6 +1897,9 @@ async def _revoke_account_locked(context, target_id, actor_id):
             "ON CONFLICT(user_id) DO UPDATE SET status='revoked',dob=NULL,updated_at=excluded.updated_at,source='revoked'",
             (target_id, now()),
         )
+        # Revocation invalidates the applicant's in-progress verification data.
+        # Reapplication also clears legacy sessions atomically at its state change.
+        db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
         db.execute(
             "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
             "VALUES(?,0,?,?,'remove') ON CONFLICT(user_id) DO UPDATE SET attempts=0,last_error=NULL,next_attempt_at=excluded.next_attempt_at,action='remove'",
