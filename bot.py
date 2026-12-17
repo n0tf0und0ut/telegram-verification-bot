@@ -1949,36 +1949,54 @@ async def admin_callback(q, context, action, parts):
         return
     # Review-album decision buttons are separate case controls. Every other
     # admin callback must originate from the one currently registered dashboard.
-    if action not in ("approve", "reject"):
-        current_id = get_setting(f"ui_message:{uid}:home")
-        message = getattr(q, "message", None)
-        message_id = getattr(message, "message_id", None) if message else None
-        # A registered dashboard is authoritative. If no dashboard is registered
-        # (legacy state or a test invoking the handler directly), do not invent an
-        # ID comparison; normal production entry points register it before buttons.
-        registered_id = (
-            str(current_id) if isinstance(current_id, (str, int)) and str(current_id).isdigit()
-            else None
-        )
-        tracked_message = False
-        if message_id:
-            tracked_message = bool(db.execute(
-                "SELECT 1 FROM chat_messages WHERE chat_id=? AND message_id=?",
-                (uid, int(message_id)),
-            ).fetchone())
-        if message and (
-            (registered_id and str(message_id) != registered_id)
-            or (not registered_id and tracked_message)
-        ):
-            await q.answer("This dashboard is no longer active. Open the current dashboard with /start.", show_alert=True)
+    current_id = get_setting(f"ui_message:{uid}:home")
+    message = getattr(q, "message", None)
+    message_id = getattr(message, "message_id", None) if message else None
+    registered_id = (
+        str(current_id) if isinstance(current_id, (str, int)) and str(current_id).isdigit()
+        else None
+    )
+    tracked_message = False
+    if message_id:
+        tracked_message = bool(db.execute(
+            "SELECT 1 FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (uid, int(message_id)),
+        ).fetchone())
+
+    if message and action in ("approve", "reject"):
+        # Approve/reject controls are valid only on the Telegram messages
+        # recorded for that applicant's review album, never on an old dashboard.
+        try:
+            applicant_id = int(parts[2])
+            applicant = get_user(applicant_id)
+            review_ids = json.loads(applicant["review_message_ids"] or "[]") if applicant else []
+            valid_review_message = int(message_id) in {int(mid) for mid in review_ids}
+        except (IndexError, TypeError, ValueError, json.JSONDecodeError):
+            valid_review_message = False
+        if not valid_review_message:
+            await q.answer("This review control is no longer active.", show_alert=True)
             if tracked_message and message_id:
                 try:
                     await disable_message_keyboard(uid, message_id)
                 except TelegramError:
-                    enqueue_deletion(uid, message_id, "stale_admin_dashboard")
+                    enqueue_deletion(uid, message_id, "stale_admin_review_control")
                     return
-                await delete_message_tracked(context, uid, message_id, "stale_admin_dashboard")
+                await delete_message_tracked(context, uid, message_id, "stale_admin_review_control")
             return
+
+    elif message and (
+        (registered_id and str(message_id) != registered_id)
+        or (not registered_id and tracked_message)
+    ):
+        await q.answer("This dashboard is no longer active. Open the current dashboard with /start.", show_alert=True)
+        if tracked_message and message_id:
+            try:
+                await disable_message_keyboard(uid, message_id)
+            except TelegramError:
+                enqueue_deletion(uid, message_id, "stale_admin_dashboard")
+                return
+            await delete_message_tracked(context, uid, message_id, "stale_admin_dashboard")
+        return
     await q.answer()
     if action == "home":
         clear_session(uid)
