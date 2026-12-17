@@ -481,6 +481,14 @@ def record_profile(user):
     db.commit()
 
 
+def has_interacted_with_bot(uid):
+    """A persisted Telegram profile is created only from a real user update or member event."""
+    return db.execute(
+        "SELECT 1 FROM user_profiles WHERE user_id=?",
+        (uid,),
+    ).fetchone() is not None
+
+
 def member_label(uid):
     row = db.execute("SELECT first_name,last_name,username FROM user_profiles WHERE user_id=?", (uid,)).fetchone()
     if not row:
@@ -921,6 +929,8 @@ async def retry_community_removals(context, limit=50, only_user_id=None):
                     except TelegramError:
                         log.exception("Could not alert administrator about failed %s for %s", action, uid)
             db.commit()
+            if succeeded and invite_revoked and action == "unban" and get_status(uid) == "new":
+                await deliver_user_status_notice(uid, "reinstated")
 
     # Sweep eligible revoked users as well as the task just retried. This also
     # catches successful cleanup after a restart and retries failed notifications.
@@ -932,7 +942,6 @@ async def retry_community_removals(context, limit=50, only_user_id=None):
     ready_users = db.execute(ready_query, ready_params).fetchall()
     for ready in ready_users:
         await notify_reapplication_ready(context, ready["user_id"])
-
 
 def complete_deletion_task(row):
     """Atomically reconcile the outbox, chat index, and review references."""
@@ -1150,6 +1159,134 @@ async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
     set_setting(key, sent["message_id"])
     return sent["message_id"]
 
+async def replace_user_dashboard(chat_id, uid, html, reply_markup=None):
+    """Replace the applicant dashboard for a status notification, not ordinary navigation."""
+    key = f"ui_message:{uid}:home"
+    existing = get_setting(key)
+    if existing:
+        message_id = int(existing)
+        try:
+            await disable_message_keyboard(chat_id, message_id)
+        except TelegramError:
+            # Preserve Telegram's original error so the delivery layer can
+            # distinguish permanent rejections (403/blocked chat) from transient
+            # failures. Replacing it with a generic message makes permanent
+            # failures retry forever.
+            raise
+        try:
+            await delete_message_api_tracked(chat_id, message_id, f"ui:{uid}:home")
+        except TelegramError as exc:
+            lowered = str(exc).lower()
+            if "48 hours" in lowered or "48-hour" in lowered:
+                # Telegram's 48-hour limit makes deletion impossible. Reuse the
+                # old message rather than leave two dashboards in the chat.
+                await edit_ui_message(chat_id, message_id, html, reply_markup)
+                with db.transaction():
+                    db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+                return message_id
+            # Preserve the original Telegram rejection for classification by
+            # deliver_user_status_notice; do not turn a permanent 403 into a
+            # retryable generic failure.
+            raise
+        db.execute("DELETE FROM settings WHERE key=?", (key,))
+        db.commit()
+    try:
+        sent = await send_ui_message(chat_id, html, reply_markup)
+    except TelegramError as exc:
+        if "Telegram API request failed:" in str(exc):
+            # Telegram may have accepted sendMessage before the network timed out.
+            # Do not auto-send a second copy; /start can reconstruct the dashboard.
+            raise TelegramError("STATUS_NOTICE_DELIVERY_AMBIGUOUS") from None
+        raise
+    set_setting(key, sent["message_id"])
+    return sent["message_id"]
+
+
+def is_permanent_status_notice_delivery_error(exc):
+    """Return true for Telegram rejections that cannot succeed without user action."""
+    message = str(exc).strip().lower()
+    return (
+        message.startswith("forbidden")
+        or "bot can't initiate conversation with a user" in message
+        or "bot was blocked by the user" in message
+        or "user is deactivated" in message
+        or "chat not found" in message
+        or "bot can't send messages to bots" in message
+    )
+
+
+async def deliver_user_status_notice(uid, status):
+    """Use the canonical applicant dashboard as the ban/reinstatement notification."""
+    notice_key = f"user_status_notice:{uid}:{status}"
+    if status == "banned" and get_status(uid) != "banned":
+        db.execute("DELETE FROM settings WHERE key=?", (notice_key,))
+        db.commit()
+        return False
+    if status == "reinstated" and get_status(uid) != "new":
+        db.execute("DELETE FROM settings WHERE key=?", (notice_key,))
+        db.commit()
+        return False
+    if status == "banned":
+        html = (
+            "<h2>ACCOUNT BANNED</h2>"
+            "<p>Your account has been permanently banned. You cannot submit a verification application or request access.</p>"
+        )
+        markup = None
+    elif status == "reinstated":
+        html = (
+            "<h2>ACCOUNT REINSTATED</h2>"
+            "<p>Your ban has been lifted. You may now start a new verification application.</p>"
+        )
+        markup = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Start verification", callback_data="user:start")
+        ]])
+    else:
+        raise ValueError("Unsupported applicant status notification.")
+
+    if get_setting(notice_key) in ("sent", "sending"):
+        return False
+    set_setting(notice_key, "sending")
+    try:
+        await replace_user_dashboard(uid, uid, html, markup)
+    except Exception as exc:
+        # Telegram's explicit API rejection is retryable. A network timeout while
+        # sendMessage is in flight is ambiguous, so keep 'sending' and avoid a
+        # duplicate notification that Telegram may already have delivered.
+        if "STATUS_NOTICE_DELIVERY_AMBIGUOUS" in str(exc):
+            # Telegram may have accepted the message; retrying could duplicate it.
+            pass
+        elif is_permanent_status_notice_delivery_error(exc):
+            # A 403 / nonexistent private chat cannot be fixed by a timer. Keep
+            # a terminal state until the user opens the bot; /start then renders
+            # the current account state directly in the canonical dashboard.
+            set_setting(notice_key, "undeliverable")
+        else:
+            set_setting(notice_key, "pending")
+        log.warning("Could not deliver %s notice to user %s: %s", status, uid, type(exc).__name__)
+        return False
+    set_setting(notice_key, "sent")
+    return True
+
+
+async def retry_pending_user_status_notices():
+    rows = db.execute(
+        "SELECT key FROM settings WHERE key LIKE ? AND value=?",
+        ("user_status_notice:%", "pending"),
+    ).fetchall()
+    for row in rows:
+        parts = row["key"].split(":")
+        if len(parts) != 3:
+            continue
+        try:
+            uid = int(parts[1])
+        except ValueError:
+            continue
+        # Serialize retries with ban/unban transitions so an old pending notice
+        # cannot race a newer account state and deliver contradictory text.
+        async with account_action_lock():
+            await deliver_user_status_notice(uid, parts[2])
+
+
 
 async def cleanup_legacy_admin_dashboards(chat_id):
     """Remove pre-singleton admin keyboards once, preserving pending review controls."""
@@ -1269,6 +1406,8 @@ def main_menu(uid):
         return admin_menu()
     status = get_status(uid)
     stage, _ = get_session(uid)
+    if status in ("banned", "unbanning"):
+        return InlineKeyboardMarkup([])
     buttons = []
     if status in ("new", "expired") or (status == "revoked" and not reapplication_cleanup_pending(uid)):
         buttons.append([InlineKeyboardButton(
@@ -1411,14 +1550,26 @@ async def send_home(message, uid, edit=False):
             "<footer>Select a workspace action.</footer>"
         )
     else:
-        text = (
-            "<h1>THE BUS STOP</h1>"
-            "<p><b>PRIVATE COMMUNITY · 21+</b></p>"
-            "<hr/>"
-            "<p>Access is by approval. Complete the age check privately in this chat. "
-            "An administrator reviews every request.</p>"
-            "<footer>Use the button below to begin.</footer>"
-        )
+        status = get_status(uid)
+        stage, _ = get_session(uid)
+        if status == "expired":
+            text = (
+                "<h2>APPLICATION EXPIRED</h2>"
+                "<p>Your previous application expired before submission.</p>"
+                "<p>You can start a new verification application.</p>"
+            )
+        elif stage:
+            text = (
+                "<h2>VERIFICATION IN PROGRESS</h2>"
+                "<p>Your application has not been submitted yet.</p>"
+                "<p>Continue where you left off.</p>"
+            )
+        else:
+            text = (
+                "<h2>VERIFICATION NOT STARTED</h2>"
+                "<p>You have not submitted a verification application.</p>"
+                "<p>Start verification when you are ready.</p>"
+            )
     if edit:
         target = message.message if hasattr(message, "message") else message
         if is_admin(uid) and hasattr(message, "from_user"):
@@ -1456,72 +1607,73 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         clear_session(uid)
         await send_home(update.effective_message, uid)
         return
-    await reset_private_chat(context, uid, update.effective_message.message_id)
-    status = get_status(uid)
-    if status == "pending":
-        await upsert_ui_message(update.effective_chat.id, uid, "home",
-            "<h2>REQUEST RECEIVED</h2><p>Your submission is being reviewed by the administrator.</p>",
-            reply_markup=main_menu(uid))
-    elif status == "submitting":
-        await upsert_ui_message(update.effective_chat.id, uid, "home",
-            "<h2>SUBMISSION PROCESSING</h2><p>Your materials are being delivered for review.</p>",
-            reply_markup=main_menu(uid))
-    elif status == "approved":
-        invite = db.execute(
-            "SELECT invite_link,expires_at,delivery_status FROM invite_links WHERE user_id=?",
-            (uid,),
-        ).fetchone()
-        delivery = invite["delivery_status"] if invite else "pending"
-        if invite and delivery == "sent" and datetime.fromisoformat(invite["expires_at"]) > datetime.now(timezone.utc):
-            message = (
-                "<h2>VERIFICATION APPROVED</h2>"
-                "<p>Your verification has been approved.</p>"
-                "<p>You are authorized to request access to the channel using the private invitation below.</p>"
-                "<footer>This private invitation expires in 24 hours.</footer>"
-            )
-            markup = InlineKeyboardMarkup([[
-                InlineKeyboardButton("REQUEST CHANNEL ACCESS", url=invite["invite_link"])
-            ]])
-        elif delivery == "manual":
-            message = "<h2>VERIFICATION APPROVED</h2><p>Your verification is approved. Contact the administrator for your private channel invitation.</p>"
-            markup = None
-        else:
-            message = "<h2>VERIFICATION APPROVED</h2><p>Your verification is approved, but the private invitation is not currently available. Contact the administrator.</p>"
-            markup = None
-        await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=markup)
-    elif status == "revoked":
-        if reapplication_cleanup_pending(uid):
-            message = "<h2>ACCESS REVOKED</h2><p>We will message you when removal and privacy cleanup are complete and you can submit a fresh verification application.</p>"
-        else:
-            message = "<h2>ACCESS REVOKED</h2><p>Removal and privacy cleanup are complete. You may submit a fresh verification application using the button below.</p>"
-        await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
-    elif status in ("rejected", "banned", "unbanning"):
-        message = {
-            "rejected": "<h2>APPLICATION NOT APPROVED</h2><p>You may contact the administrator if you believe this is an error.</p>",
-            "banned": "<h2>ACCOUNT BANNED</h2><p>This account is permanently blocked from joining.</p>",
-            "unbanning": "<h2>UNBAN PROCESSING</h2><p>Your Telegram ban is being removed. Try again shortly.</p>",
-            "expired": "<h2>APPLICATION EXPIRED</h2><p>You can submit a new application.</p>"
-        }[status]
-        await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
-    else:
-        if context.args and context.args[0] == "verify":
-            _, old_payload = get_session(uid)
-            old_prompt = old_payload.get("prompt_message_id")
-            clear_session(uid)
-            if old_prompt:
-                try:
-                    await edit_ui_message(uid, int(old_prompt), consent_text(), consent_markup())
-                    prompt_id = int(old_prompt)
-                except TelegramError:
-                    await delete_message_tracked(context, uid, int(old_prompt), "replaced_applicant_prompt")
-                    prompt = await send_ui_message(uid, consent_text(), consent_markup())
-                    prompt_id = prompt["message_id"]
+    async with account_action_lock():
+        await reset_private_chat(context, uid, update.effective_message.message_id)
+        status = get_status(uid)
+        if status == "pending":
+            await upsert_ui_message(update.effective_chat.id, uid, "home",
+                "<h2>REQUEST RECEIVED</h2><p>Your submission is being reviewed by the administrator.</p>",
+                reply_markup=main_menu(uid))
+        elif status == "submitting":
+            await upsert_ui_message(update.effective_chat.id, uid, "home",
+                "<h2>SUBMISSION PROCESSING</h2><p>Your materials are being delivered for review.</p>",
+                reply_markup=main_menu(uid))
+        elif status == "approved":
+            invite = db.execute(
+                "SELECT invite_link,expires_at,delivery_status FROM invite_links WHERE user_id=?",
+                (uid,),
+            ).fetchone()
+            delivery = invite["delivery_status"] if invite else "pending"
+            if invite and delivery == "sent" and datetime.fromisoformat(invite["expires_at"]) > datetime.now(timezone.utc):
+                message = (
+                    "<h2>VERIFICATION APPROVED</h2>"
+                    "<p>Your verification has been approved.</p>"
+                    "<p>You are authorized to request access to the channel using the private invitation below.</p>"
+                    "<footer>This private invitation expires in 24 hours.</footer>"
+                )
+                markup = InlineKeyboardMarkup([[
+                    InlineKeyboardButton("REQUEST CHANNEL ACCESS", url=invite["invite_link"])
+                ]])
+            elif delivery == "manual":
+                message = "<h2>VERIFICATION APPROVED</h2><p>Your verification is approved. Contact the administrator for your private channel invitation.</p>"
+                markup = None
             else:
-                prompt_id = await upsert_ui_message(uid, uid, "home", consent_text(), consent_markup())
-            save_session(uid, "consent", {"prompt_message_id": prompt_id})
+                message = "<h2>VERIFICATION APPROVED</h2><p>Your verification is approved, but the private invitation is not currently available. Contact the administrator.</p>"
+                markup = None
+            await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=markup)
+        elif status == "revoked":
+            if reapplication_cleanup_pending(uid):
+                message = "<h2>ACCESS REVOKED</h2><p>We will message you when removal and privacy cleanup are complete and you can submit a fresh verification application.</p>"
+            else:
+                message = "<h2>ACCESS REVOKED</h2><p>Removal and privacy cleanup are complete. You may submit a fresh verification application using the button below.</p>"
+            await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
+        elif status in ("rejected", "banned", "unbanning"):
+            message = {
+                "rejected": "<h2>APPLICATION NOT APPROVED</h2><p>You may contact the administrator if you believe this is an error.</p>",
+                "banned": "<h2>ACCOUNT BANNED</h2><p>Your account is permanently blocked. You cannot submit a verification application or request access.</p>",
+                "unbanning": "<h2>UNBAN PROCESSING</h2><p>Your Telegram ban is being removed. Verification remains unavailable until the process finishes.</p>",
+                "expired": "<h2>APPLICATION EXPIRED</h2><p>You can submit a new application.</p>"
+            }[status]
+            await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
         else:
-            await send_home(update.effective_message, uid)
-
+            if context.args and context.args[0] == "verify":
+                _, old_payload = get_session(uid)
+                old_prompt = old_payload.get("prompt_message_id")
+                clear_session(uid)
+                if old_prompt:
+                    try:
+                        await edit_ui_message(uid, int(old_prompt), consent_text(), consent_markup())
+                        prompt_id = int(old_prompt)
+                    except TelegramError:
+                        await delete_message_tracked(context, uid, int(old_prompt), "replaced_applicant_prompt")
+                        prompt = await send_ui_message(uid, consent_text(), consent_markup())
+                        prompt_id = prompt["message_id"]
+                else:
+                    prompt_id = await upsert_ui_message(uid, uid, "home", consent_text(), consent_markup())
+                save_session(uid, "consent", {"prompt_message_id": prompt_id})
+            else:
+                await send_home(update.effective_message, uid)
+    
 
 async def delete_review_messages(context, uid):
     row = get_user(uid)
@@ -2009,6 +2161,11 @@ async def select_member(q, context, action, target, page=0):
         return
     status = get_status(target)
     label = member_label(target)
+    if action == "ban" and not has_interacted_with_bot(target):
+        await edit_query(q, "<h2>ACCOUNT NOT KNOWN</h2><p>A person must first interact with the bot or submit a community join request before they can be banned.</p>",
+                         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back to people", callback_data=f"admin:members:ban:{page}")],
+                                                             [InlineKeyboardButton("Dashboard", callback_data="admin:home")]]))
+        return
     if action == "unban" and status != "banned":
         await edit_query(q, "<h2>NO LONGER BANNED</h2><p>This account is not in the banned list.</p>",
                          reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="admin:unban")],
@@ -2204,6 +2361,9 @@ async def admin_callback(q, context, action, parts):
             await edit_query(q, "<h2>INVALID TARGET</h2><p>This account cannot be moderated from this control.</p>", reply_markup=admin_menu())
             return
         is_ban = action == "ban_target"
+        if is_ban and not has_interacted_with_bot(target):
+            await edit_query(q, "<h2>ACCOUNT NOT KNOWN</h2><p>This person has never interacted with the bot. No ban was applied.</p>", reply_markup=admin_menu())
+            return
         stage = "admin_ban_confirm" if is_ban else "admin_revoke_confirm"
         confirm = "ban_confirm" if is_ban else "revoke_confirm"
         cancel = "ban_cancel" if is_ban else "revoke_cancel"
@@ -2253,7 +2413,11 @@ async def admin_callback(q, context, action, parts):
         if (stage != "admin_ban_confirm" or target <= 0 or target != pending_target
                 or target == ADMIN_ID or get_status(target) != payload.get("target_status")):
             clear_session(uid)
-            await edit_query(q, "<h2>INVALID BAN TARGET</h2><p>The owner account is protected and cannot be banned.</p>", reply_markup=admin_menu())
+            await edit_query(q, "<h2>INVALID BAN TARGET</h2><p>The confirmation is invalid or the account status changed. No ban was applied.</p>", reply_markup=admin_menu())
+            return
+        if not has_interacted_with_bot(target):
+            clear_session(uid)
+            await edit_query(q, "<h2>ACCOUNT NOT KNOWN</h2><p>This person has never interacted with the bot. No ban was applied.</p>", reply_markup=admin_menu())
             return
         clear_session(uid)
         result = await ban_account(context, target, actor_id=uid)
@@ -2766,6 +2930,13 @@ async def ban_account(context, target_id, actor_id=ADMIN_ID):
     if target_id <= 0 or target_id == ADMIN_ID:
         raise ValueError("Invalid ban target.")
     async with account_action_lock():
+        if not has_interacted_with_bot(target_id):
+            raise ValueError("Cannot ban an account that has never interacted with the bot.")
+        previous_status = get_status(target_id)
+        if previous_status != "banned":
+            db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:banned",))
+        db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:reinstated",))
+        db.commit()
         with db.transaction():
             db.execute(
                 "INSERT INTO users(user_id,status,dob,updated_at,review_message_ids,keep_review,source) "
@@ -2810,6 +2981,9 @@ async def ban_account(context, target_id, actor_id=ADMIN_ID):
                 )
                 db.commit()
         audit(actor_id, target_id, 'member_banned', f'banned={banned};invite_revoked={invite_revoked}')
+        # The account-level ban is authoritative even if Telegram removal is queued.
+        # Notify users who have never submitted an application as well.
+        await deliver_user_status_notice(target_id, "banned")
         return {"banned": banned, "invite_revoked": invite_revoked}
 
 
@@ -2822,6 +2996,9 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
     async with account_action_lock():
         if get_status(target_id) != "banned":
             return False
+        db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:reinstated",))
+        db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:banned",))
+        db.commit()
         # Keep admission closed while Telegram processes the unban. Once the
         # unban succeeds, reset the account to a clean new-applicant state.
         with db.transaction():
@@ -2871,6 +3048,11 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
             )
             db.commit()
             log.warning("Unban for account %s remains queued for retry: %s", target_id, type(exc).__name__)
+        ready = get_status(target_id) == "new" and not db.execute(
+            "SELECT 1 FROM community_removal_tasks WHERE user_id=?", (target_id,)
+        ).fetchone()
+        if ready:
+            await deliver_user_status_notice(target_id, "reinstated")
         audit(actor_id, target_id, "member_unbanned", "account reset to new after Telegram unban; invitation cleanup retries if needed")
         return "queued" if db.execute("SELECT 1 FROM community_removal_tasks WHERE user_id=?", (target_id,)).fetchone() else True
 
@@ -3118,6 +3300,7 @@ async def startup_maintenance(app):
         log.info("Expired %s abandoned sessions and %s stale applications.", expired, pending_expired)
     await retry_deletions(app)
     await retry_community_removals(app)
+    await retry_pending_user_status_notices()
     app.create_task(maintenance_loop(app))
 
 
@@ -3236,6 +3419,7 @@ async def maintenance_loop(app):
             pending_expired = await expire_pending_applications(app)
             await retry_deletions(app)
             await retry_community_removals(app)
+            await retry_pending_user_status_notices()
             if pending_expired:
                 log.info("Expired %s stale pending applications.", pending_expired)
             if expired:
