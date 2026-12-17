@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 from bot import (
     ADMIN_ID, db, record_profile, track_chat_message, set_setting,
     get_setting, save_session, get_session, set_user, get_status, member_label,
-    show_member_selector, reset_private_chat, start, main_menu, begin_verification, account_action_lock,
+    show_member_selector, reset_private_chat, start, main_menu, begin_verification, account_action_lock, revoke_account,
 )
 
 
@@ -67,6 +67,32 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get_status(uid), "new")
         self.assertEqual(get_session(uid)[0], "consent")
         self.assertIn("Before you begin", edit.await_args.args[1])
+
+    async def test_legacy_revoked_account_discards_stale_session_before_reapplying(self):
+        uid = 880011
+        set_user(uid, "revoked")
+        save_session(uid, "selfie", {"prompt_message_id": 916, "dob": "01/02/2000", "file_id": "old-id"})
+        query = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=uid), message_id=917), answer=AsyncMock())
+        with patch("bot.edit_query", new=AsyncMock()) as edit:
+            await begin_verification(query, uid)
+        self.assertEqual(get_status(uid), "new")
+        self.assertEqual(get_session(uid), ("consent", {"prompt_message_id": 917}))
+        self.assertIn("Before you begin", edit.await_args.args[1])
+
+    async def test_revocation_clears_in_progress_verification_session(self):
+        uid = 880012
+        set_user(uid, "approved")
+        save_session(uid, "selfie", {"prompt_message_id": 918, "dob": "01/02/2000", "file_id": "private-id"})
+        context = SimpleNamespace(bot=SimpleNamespace(
+            ban_chat_member=AsyncMock(return_value=True),
+            unban_chat_member=AsyncMock(return_value=True),
+        ))
+        with patch("bot.delete_review_messages", new=AsyncMock()):
+            result = await revoke_account(context, uid)
+        self.assertEqual(result["status"], "revoked")
+        self.assertIsNone(get_session(uid)[0])
+        context.bot.ban_chat_member.assert_awaited_once()
+        context.bot.unban_chat_member.assert_awaited_once()
 
     async def test_revoked_reapplication_waits_for_account_action_lock(self):
         uid = 880006
