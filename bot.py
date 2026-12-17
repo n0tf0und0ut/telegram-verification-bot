@@ -192,6 +192,21 @@ async def edit_ui_message(chat_id, message_id, html, reply_markup=None):
 
 
 async def edit_query(query, html, reply_markup=None):
+    uid = query.from_user.id if getattr(query, "from_user", None) else None
+    message = getattr(query, "message", None)
+    if uid == ADMIN_ID and message:
+        callback_data = getattr(query, "data", "") or ""
+        # Application decisions originate from per-case review albums, not
+        # from the singleton dashboard; those controls are intentionally separate.
+        is_review_decision = callback_data.startswith(("admin:approve:", "admin:reject:"))
+        if not is_review_decision:
+            async with admin_dashboard_lock():
+                current_id = get_setting(f"ui_message:{uid}:home")
+                if not current_id or str(message.message_id) != str(current_id):
+                    raise TelegramError("Stale admin dashboard edit suppressed.")
+                return await edit_ui_message(
+                    message.chat.id, message.message_id, html, reply_markup
+                )
     return await edit_ui_message(
         query.message.chat.id, query.message.message_id, html, reply_markup
     )
@@ -1264,8 +1279,11 @@ async def send_home(message, uid, edit=False):
         )
     if edit:
         target = message.message if hasattr(message, "message") else message
-        await edit_ui_message(target.chat.id, target.message_id, text, main_menu(uid))
-        set_setting(f"ui_message:{uid}:home", target.message_id)
+        if is_admin(uid) and hasattr(message, "from_user"):
+            await edit_query(message, text, main_menu(uid))
+        else:
+            await edit_ui_message(target.chat.id, target.message_id, text, main_menu(uid))
+            set_setting(f"ui_message:{uid}:home", target.message_id)
     elif is_admin(uid):
         await upsert_admin_dashboard(message.chat.id, text, main_menu(uid))
     else:
@@ -2414,19 +2432,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             uid = query.from_user.id
             failure_text = "<h2>ACTION NOT COMPLETED</h2><p>The action failed. Return to the main screen and try again.</p>"
             if is_admin(uid):
-                current_id = get_setting(f"ui_message:{uid}:home")
-                message = getattr(query, "message", None)
-                message_id = getattr(message, "message_id", None) if message else None
-                registered_id = (
-                    str(current_id) if isinstance(current_id, (str, int)) and str(current_id).isdigit()
-                    else None
-                )
-                if message and registered_id and str(message_id) == registered_id:
-                    await edit_query(query, failure_text, reply_markup=admin_menu())
-                else:
-                    # An error originating from a review album or stale callback
-                    # gets a plain notice, never a second button-bearing interface.
-                    await send_ui_message(uid, failure_text)
+                # Recover through the canonical slot; never reactivate an old
+                # dashboard or create a second button-bearing error message.
+                await upsert_admin_dashboard(uid, failure_text, admin_menu())
             elif query.message:
                 await edit_query(query, failure_text, reply_markup=main_menu(uid))
             else:
