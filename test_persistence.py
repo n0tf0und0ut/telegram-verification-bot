@@ -1173,6 +1173,30 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
 
 class DeletionRetryPolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_old_applicant_upload_failure_notifies_applicant_to_delete_manually(self):
+        chat_id, message_id = 10002, 99201
+        enqueue_deletion(chat_id, message_id, "applicant_identity_upload")
+        fake_bot = SimpleNamespace(
+            delete_message=AsyncMock(side_effect=BadRequest(
+                "Bad Request: message can't be deleted after 48 hours"
+            ))
+        )
+        with patch("bot.send_ui_message", AsyncMock()) as notify:
+            await retry_deletions(SimpleNamespace(bot=fake_bot))
+        notify.assert_awaited_once()
+        self.assertEqual(notify.await_args.args[0], chat_id)
+        self.assertIn("delete that upload manually", notify.await_args.args[1])
+        task = db.execute(
+            "SELECT attempts FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone()
+        self.assertEqual(task["attempts"], MAX_DELETION_ATTEMPTS)
+        db.execute(
+            "DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        )
+        db.commit()
+
     async def test_telegram_48_hour_refusal_is_marked_permanent(self):
         chat_id, message_id = 10001, 99200
         enqueue_deletion(chat_id, message_id, "review:700010")

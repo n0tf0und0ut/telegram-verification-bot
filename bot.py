@@ -834,8 +834,34 @@ async def retry_deletions(context, limit=100):
                         log.exception("Could not reconcile missing review message %s", row["message_id"])
             else:
                 record_deletion_failure(row, exc)
+                if row["reason"] == "applicant_identity_upload" and (
+                    "48 hours" in str(exc).lower() or "48-hour" in str(exc).lower()
+                ):
+                    try:
+                        await send_ui_message(
+                            row["chat_id"],
+                            "<h2>PRIVACY ACTION REQUIRED</h2>"
+                            "<p>Telegram no longer allows the bot to delete one of your older ID or selfie messages. "
+                            "Please delete that upload manually from this private chat.</p>"
+                            "<p>Your verification status is unchanged.</p>",
+                        )
+                    except TelegramError:
+                        log.exception("Could not notify applicant %s about an old identity upload", row["chat_id"])
         except TelegramError as exc:
             record_deletion_failure(row, exc)
+            if row["reason"] == "applicant_identity_upload" and (
+                "48 hours" in str(exc).lower() or "48-hour" in str(exc).lower()
+            ):
+                try:
+                    await send_ui_message(
+                        row["chat_id"],
+                        "<h2>PRIVACY ACTION REQUIRED</h2>"
+                        "<p>Telegram no longer allows the bot to delete one of your older ID or selfie messages. "
+                        "Please delete that upload manually from this private chat.</p>"
+                        "<p>Your verification status is unchanged.</p>",
+                    )
+                except TelegramError:
+                    log.exception("Could not notify applicant %s about an old identity upload", row["chat_id"])
     db.commit()
 
 
