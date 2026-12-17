@@ -1070,7 +1070,8 @@ async def disable_message_keyboard(chat_id, message_id):
         lowered = str(exc).lower()
         if ("message is not modified" in lowered
                 or "message to edit not found" in lowered
-                or "message not found" in lowered):
+                or "message not found" in lowered
+                or "message can't be edited" in lowered):
             return False
         raise TelegramError("Could not safely disable the previous dashboard keyboard.") from None
 
