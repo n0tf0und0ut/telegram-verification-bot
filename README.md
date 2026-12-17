@@ -123,7 +123,7 @@ Production startup fails if `DATABASE_URL` is missing, preventing a silent fallb
 
 ### Existing SQLite data
 
-Switching from SQLite to Postgres does not magically copy the old database. If a SQLite export is available, enable external access for the Postgres addon temporarily, then run the migration from a machine that has both the SQLite file and the Postgres connection string:
+Switching from SQLite to Postgres does not magically copy the old database. Stop the production worker first so no writes occur during the snapshot/import. Take a consistent SQLite backup and a PostgreSQL backup before migration. If a SQLite export is available, enable external access for the Postgres addon temporarily, then run the migration from a machine that has both the SQLite file and the Postgres connection string:
 
 ```sh
 SQLITE_SOURCE=/path/to/verification.sqlite3 \
@@ -131,7 +131,7 @@ DATABASE_URL='postgresql://...' \
 python migrate_sqlite_to_postgres.py
 ```
 
-The migration preserves account statuses, active sessions, outstanding message-deletion tasks, revoked-account community-removal tasks (including remove, ban, and unban actions), invite records, and audit records. It creates or upgrades the PostgreSQL moderation-task `action` column before importing queued tasks. It intentionally clears legacy DOB values stored in the permanent users table and discards obsolete verification-channel settings. After migration, turn external database access off again. If no SQLite export exists, the old records cannot be migrated by this script.
+The migration preserves account statuses, active sessions, profile/name records, tracked private-chat message IDs, outstanding message-deletion tasks, revoked-account community-removal tasks (including remove, ban, and unban actions), invite records, and audit records. It creates or upgrades the PostgreSQL moderation-task `action` column before importing queued tasks. It intentionally clears legacy DOB values stored in the permanent users table and discards obsolete verification-channel settings. Compare the imported row counts printed by the script with the source backup before restarting the worker. After migration, turn external database access off again. If no SQLite export exists, the old records cannot be migrated by this script.
 
 ## Interface implementation
 

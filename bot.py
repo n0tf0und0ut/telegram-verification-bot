@@ -1796,14 +1796,33 @@ async def admin_callback(q, context, action, parts):
             clear_session(uid)
         await edit_query(q, "<h2>BAN CANCELLED</h2><p>No account was banned.</p>", reply_markup=admin_menu())
     elif action == "approved":
-        rows = db.execute("SELECT user_id,source FROM users WHERE status='approved' ORDER BY updated_at DESC LIMIT 30").fetchall()
+        page = max(0, min(int(parts[2]) if len(parts) > 2 else 0, 10000))
+        page_size = 30
+        total = db.execute("SELECT COUNT(*) n FROM users WHERE status='approved'").fetchone()["n"]
+        rows = db.execute(
+            "SELECT user_id,source FROM users WHERE status='approved' "
+            "ORDER BY updated_at DESC,user_id DESC LIMIT ? OFFSET ?",
+            (page_size, page * page_size),
+        ).fetchall()
         buttons = [[InlineKeyboardButton(f"Resend · {member_label(r['user_id'])}"[:60], callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
+        navigation = []
+        if page > 0:
+            navigation.append(InlineKeyboardButton("Previous", callback_data=f"admin:approved:{page-1}"))
+        if (page + 1) * page_size < total:
+            navigation.append(InlineKeyboardButton("Next", callback_data=f"admin:approved:{page+1}"))
+        if navigation:
+            buttons.append(navigation)
         buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
+        start = page * page_size + 1 if rows else 0
+        end = page * page_size + len(rows)
         body = ("<ul>" + "".join(
             f"<li>{member_label(r['user_id'])} · {escape(r['source'])}</li>" for r in rows
-        ) + "</ul>") if rows else "<p>No approved accounts.</p>"
-        await edit_query(q, "<h2>APPROVED ACCOUNTS</h2><p>Resend an invitation when needed.</p><hr/>" + body,
-                         reply_markup=InlineKeyboardMarkup(buttons))
+        ) + "</ul>") if rows else "<p>No approved accounts on this page.</p>"
+        await edit_query(
+            q,
+            f"<h2>APPROVED ACCOUNTS</h2><p>Showing {start}–{end} of {total}. Select an account to resend its invitation.</p><hr/>" + body,
+            reply_markup=InlineKeyboardMarkup(buttons),
+        )
     elif action == "resend":
         target = int(parts[2])
         if get_status(target) != "approved":
@@ -2025,9 +2044,15 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await edit_query(q, "<h2>INVALID DATE</h2><p>Choose a valid date.</p>", reply_markup=dob_day_markup(year, month))
             return
         if age < 21:
+            # A mistaken calendar selection must not permanently reject an account.
+            # The submitted ID is still manually checked before approval.
             clear_session(uid)
-            set_user(uid, "rejected")
-            await edit_query(q, "<h2>AGE REQUIREMENT NOT MET</h2><p>Access is limited to people aged 21 or over.</p>", reply_markup=main_menu(uid))
+            set_user(uid, "new")
+            await edit_query(
+                q,
+                "<h2>DATE NOT ELIGIBLE</h2><p>The selected date is under 21. If you selected the wrong date, start again and correct it.</p>",
+                reply_markup=main_menu(uid),
+            )
             return
         payload["dob"] = dob_text
         await edit_query(q,
