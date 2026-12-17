@@ -2458,6 +2458,33 @@ class ApplicantStatusNotificationTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM settings WHERE key=?", (f"ui_message:{uid}:home",))
         db.commit()
 
+    async def test_failed_notice_delivery_is_retried_without_duplicate_dashboard(self):
+        uid = 799997111
+        set_user(uid, "banned")
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
+        with patch("bot.replace_user_dashboard", new=AsyncMock(side_effect=[
+            TelegramError("temporary delivery failure"), 1402,
+        ])) as replace:
+            self.assertFalse(await deliver_user_status_notice(uid, "banned"))
+            self.assertEqual(get_setting(f"user_status_notice:{uid}:banned"), "pending")
+            await retry_pending_user_status_notices()
+        self.assertEqual(replace.await_count, 2)
+        self.assertEqual(get_setting(f"user_status_notice:{uid}:banned"), "sent")
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
+        db.commit()
+
+    async def test_stale_ban_notice_is_discarded_after_account_is_reinstated(self):
+        uid = 799997112
+        set_user(uid, "new")
+        set_setting(f"user_status_notice:{uid}:banned", "pending")
+        with patch("bot.replace_user_dashboard", new=AsyncMock()) as replace:
+            await retry_pending_user_status_notices()
+        replace.assert_not_awaited()
+        self.assertIsNone(get_setting(f"user_status_notice:{uid}:banned"))
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
     async def test_reinstatement_notice_is_sent_for_user_with_no_application(self):
         uid = 799997102
         db.execute("DELETE FROM settings WHERE key LIKE ?", (f"user_status_notice:{uid}:%",))
