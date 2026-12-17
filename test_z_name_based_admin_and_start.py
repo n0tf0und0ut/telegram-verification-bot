@@ -652,5 +652,30 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         edit.assert_awaited_once_with(ADMIN_ID, 1002, "Late result", main_menu(ADMIN_ID))
 
 
+    async def test_old_dashboard_approve_button_cannot_decide_application(self):
+        from bot import admin_callback
+        applicant = 880034
+        stale_dashboard_id = 1003
+        set_user(applicant, "pending", review_ids=[1004, 1005])
+        set_setting(f"ui_message:{ADMIN_ID}:home", "1002")
+        track_chat_message(ADMIN_ID, stale_dashboard_id)
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=stale_dashboard_id),
+            answer=AsyncMock(),
+        )
+        context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(return_value=True)))
+        with patch("bot.transition_user", new=AsyncMock(return_value=True)) as transition, \
+             patch("bot.send_invitation", new=AsyncMock()) as invite, \
+             patch("bot.telegram_api", new=AsyncMock(return_value=True)):
+            await admin_callback(query, context, "approve", ["admin", "approve", str(applicant)])
+        transition.assert_not_awaited()
+        invite.assert_not_awaited()
+        self.assertEqual(get_status(applicant), "pending")
+        query.answer.assert_awaited_once()
+        self.assertIn("no longer active", query.answer.await_args.args[0])
+        context.bot.delete_message.assert_awaited_once_with(chat_id=ADMIN_ID, message_id=stale_dashboard_id)
+
+
 if __name__ == "__main__":
     unittest.main()
