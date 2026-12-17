@@ -47,7 +47,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         set_user(uid, "revoked")
         menu = main_menu(uid)
         buttons = [button for row in menu.inline_keyboard for button in row]
-        self.assertFalse(any(button.text == "Reapply for verification" for button in buttons))
+        self.assertTrue(any(button.text == "Reapply for verification" and button.callback_data == "user:start" for button in buttons))
 
         db.execute(
             "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) VALUES(?,0,'now','now','remove')",
