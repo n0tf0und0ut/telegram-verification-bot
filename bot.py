@@ -982,6 +982,22 @@ def admin_dashboard_lock():
     return ADMIN_DASHBOARD_LOCK
 
 
+SUBMISSION_LOCKS = {}
+SUBMISSION_LOCKS_LOOP = None
+
+
+def submission_lock(uid):
+    """Return a per-applicant submission lock for the active event loop."""
+    global SUBMISSION_LOCKS, SUBMISSION_LOCKS_LOOP
+    loop = asyncio.get_running_loop()
+    if SUBMISSION_LOCKS_LOOP is not loop:
+        SUBMISSION_LOCKS = {}
+        SUBMISSION_LOCKS_LOOP = loop
+    if uid not in SUBMISSION_LOCKS:
+        SUBMISSION_LOCKS[uid] = asyncio.Lock()
+    return SUBMISSION_LOCKS[uid]
+
+
 def is_admin(uid):
     return uid == ADMIN_ID
 
