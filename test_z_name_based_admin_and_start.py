@@ -556,7 +556,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         from telegram.error import TelegramError
         incoming_message_id = 994
         track_chat_message(ADMIN_ID, incoming_message_id)
-        with patch("bot.telegram_api", new=AsyncMock(side_effect=TelegramError("temporary network failure"))), \\
+        with patch("bot.telegram_api", new=AsyncMock(side_effect=TelegramError("temporary network failure"))), \
              patch("bot.send_ui_message", new=AsyncMock()) as send:
             with self.assertRaisesRegex(TelegramError, "safely inspect"):
                 await upsert_admin_dashboard(ADMIN_ID, "New dashboard", main_menu(ADMIN_ID))
