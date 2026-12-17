@@ -548,5 +548,28 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
 
 
+    async def test_legacy_cleanup_does_not_queue_unclassified_message_for_deletion(self):
+        from bot import upsert_admin_dashboard
+        from telegram.error import TelegramError
+        incoming_message_id = 994
+        track_chat_message(ADMIN_ID, incoming_message_id)
+        with patch("bot.telegram_api", new=AsyncMock(side_effect=TelegramError("temporary network failure"))), \\
+             patch("bot.send_ui_message", new=AsyncMock()) as send:
+            with self.assertRaisesRegex(TelegramError, "safely inspect"):
+                await upsert_admin_dashboard(ADMIN_ID, "New dashboard", main_menu(ADMIN_ID))
+        send.assert_not_awaited()
+        task = db.execute(
+            "SELECT id FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, incoming_message_id),
+        ).fetchone()
+        self.assertIsNone(task)
+        self.assertIsNotNone(db.execute(
+            "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, incoming_message_id),
+        ).fetchone())
+        db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (ADMIN_ID, incoming_message_id))
+        db.commit()
+
+
 if __name__ == "__main__":
     unittest.main()
