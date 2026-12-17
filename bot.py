@@ -1078,16 +1078,21 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         delivery = invite["delivery_status"] if invite else "pending"
         if invite and delivery == "sent" and datetime.fromisoformat(invite["expires_at"]) > datetime.now(timezone.utc):
             message = (
-                "<h2>ACCESS APPROVED</h2><p>Your private invitation is ready. "
-                "It expires in 24 hours.</p>"
-                f"<p><a href=\"{escape(invite['invite_link'], quote=True)}\">Request entry to The Bus Stop</a></p>"
-                "<footer>Admission is matched to the Telegram account approved by the administrator.</footer>"
+                "<h2>VERIFICATION APPROVED</h2>"
+                "<p>Your verification has been approved.</p>"
+                "<p>You are authorized to request access to the channel using the private invitation below.</p>"
+                "<footer>This private invitation expires in 24 hours.</footer>"
             )
+            markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton("REQUEST CHANNEL ACCESS", url=invite["invite_link"])
+            ]])
         elif delivery == "manual":
-            message = "<h2>ACCESS APPROVED</h2><p>The administrator will share your invitation.</p>"
+            message = "<h2>VERIFICATION APPROVED</h2><p>Your verification is approved. Contact the administrator for your private channel invitation.</p>"
+            markup = None
         else:
-            message = "<h2>ACCESS APPROVED</h2><p>Your invitation is being prepared. Please check again shortly.</p>"
-        await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=main_menu(uid))
+            message = "<h2>VERIFICATION APPROVED</h2><p>Your verification is approved, but the private invitation is not currently available. Contact the administrator.</p>"
+            markup = None
+        await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=markup)
     elif status == "revoked":
         if reapplication_cleanup_pending(uid):
             message = "<h2>ACCESS REVOKED</h2><p>We will message you when removal and privacy cleanup are complete and you can submit a fresh verification application.</p>"
@@ -1297,7 +1302,16 @@ async def send_approval_notification(uid, force=False):
     previous_message_id = get_setting(home_key)
     if previous_message_id:
         try:
-            await delete_message_tracked(None, uid, int(previous_message_id), "approved_status_replaced")
+            previous_id = int(previous_message_id)
+            try:
+                await telegram_api("deleteMessage", {"chat_id": uid, "message_id": previous_id})
+            except TelegramError as exc:
+                enqueue_deletion(uid, previous_id, "approved_status_replaced")
+                log.warning("Pending status deletion queued for applicant %s: %s", uid, type(exc).__name__)
+            else:
+                db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (uid, previous_id))
+                db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (uid, previous_id))
+                db.commit()
         except (TypeError, ValueError):
             log.warning("Invalid prior applicant home-message reference for %s", uid)
         db.execute("DELETE FROM settings WHERE key=?", (home_key,))
