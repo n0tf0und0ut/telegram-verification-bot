@@ -739,6 +739,19 @@ async def delete_message_tracked(context, chat_id, message_id, reason):
         db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
         db.commit()
         return True
+    except BadRequest as exc:
+        lowered = str(exc).lower()
+        if "message to delete not found" in lowered or "message not found" in lowered:
+            # Telegram confirms the target is already absent. Reconcile local
+            # tracking as success so recovery does not mistake a deleted review
+            # album for a still-visible message.
+            db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+            db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+            db.commit()
+            return True
+        enqueue_deletion(chat_id, message_id, reason)
+        log.warning("Deletion queued for retry (%s/%s): %s", chat_id, message_id, exc)
+        return False
     except TelegramError as exc:
         enqueue_deletion(chat_id, message_id, reason)
         log.warning("Deletion queued for retry (%s/%s): %s", chat_id, message_id, exc)
