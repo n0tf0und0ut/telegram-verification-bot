@@ -1960,6 +1960,40 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+class ReviewEvidenceRetentionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_decision_clears_evidence_even_if_legacy_keep_flag_is_set(self):
+        uid = 700013
+        set_user(uid, "pending", [99301])
+        db.execute("UPDATE users SET keep_review=1 WHERE user_id=?", (uid,))
+        db.commit()
+        set_review_evidence = __import__("bot").set_review_evidence
+        set_review_evidence(uid, "01/01/2000", (
+            {"kind": "photo", "file_id": "retention-license"},
+            {"kind": "photo", "file_id": "retention-selfie"},
+        ))
+        query = SimpleNamespace(
+            data=f"admin:reject:{uid}",
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(
+                message_id=99302,
+                chat=SimpleNamespace(id=ADMIN_ID),
+            ),
+            answer=AsyncMock(),
+        )
+        with patch("bot.delete_review_messages", AsyncMock()) as delete_review, \
+             patch("bot.send_ui_message", AsyncMock()):
+            await callback_router(
+                SimpleNamespace(callback_query=query),
+                SimpleNamespace(bot=SimpleNamespace()),
+            )
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM review_evidence WHERE user_id=?", (uid,)
+        ).fetchone())
+        delete_review.assert_awaited_once()
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
+
 class DirectMembershipRemovalRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_member_seen_during_unban_is_removed_then_reset_to_new(self):
         uid = 700012

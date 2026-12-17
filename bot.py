@@ -534,7 +534,8 @@ def get_status(uid):
 def set_user(uid, status, review_ids=None, source=None):
     """Unconditional administrative/import write; interactive decisions use transition_user."""
     previous = get_user(uid)
-    keep = previous["keep_review"] if previous else 0
+    # Review evidence is never retained after a decision; legacy keep_review is ignored.
+    keep = 0
     src = source or (previous["source"] if previous else "application")
     ids = json.dumps(review_ids if review_ids is not None else (
         json.loads(previous["review_message_ids"] or "[]") if previous else []
@@ -1759,15 +1760,13 @@ async def admin_callback(q, context, action, parts):
         async with account_action_lock():
             row = get_user(applicant)
             claimed = bool(row and transition_user(applicant, "pending", status))
-            keep = bool(row["keep_review"]) if row else False
         if not claimed:
             await edit_query(q, "<h2>DECISION ALREADY RECORDED</h2><p>No further action is available.</p>", reply_markup=admin_back())
             return
         # Claim the decision before external side effects; duplicate taps cannot
         # overwrite the decision or trigger a second invitation.
-        if not keep:
-            await delete_review_messages(context, applicant)
-            clear_review_evidence(applicant)
+        await delete_review_messages(context, applicant)
+        clear_review_evidence(applicant)
         audit(uid, applicant, status)
         if status == "approved":
             delivery = await send_invitation(context, applicant)
