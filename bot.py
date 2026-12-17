@@ -1786,6 +1786,11 @@ async def admin_callback(q, context, action, parts):
             ).fetchone())
         if message and registered_id and str(message_id) != registered_id and tracked_message:
             await q.answer("This dashboard has been replaced. Open the current dashboard with /start.", show_alert=True)
+            try:
+                await disable_message_keyboard(uid, message_id)
+            except TelegramError:
+                enqueue_deletion(uid, message_id, "stale_admin_dashboard")
+                return
             await delete_message_tracked(context, uid, message_id, "stale_admin_dashboard")
             return
     await q.answer()
