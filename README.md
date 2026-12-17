@@ -15,7 +15,7 @@ The deep link opens the bot directly at the consent screen. The interface uses r
 3. Select the birth year, month, and day using inline buttons; no date typing is required.
 4. Tap the attachment icon (📎), select Gallery or Photos, and upload a clear photo of the front of your ID.
 5. Tap the attachment icon (📎), select Gallery or Photos, and upload a clear selfie showing your face.
-6. Receive a private status update after manual review.
+6. Receive a private status update after manual review. The applicant dashboard is one canonical message: ordinary button navigation edits it in place, while a ban or reinstatement notification replaces it with the updated status. A person does not need an application record to receive a ban or reinstatement notice; they must have opened the bot at least once because Telegram does not allow bots to initiate private conversations.
 7. If approved, the bot deletes the applicant's pending status message and sends one new private approval message with a **REQUEST CHANNEL ACCESS** button. The button opens a private 24-hour invitation that requires an administrator-approved join request.
 
 The approval message itself contains the private invitation button; the bot does not send a second alert or leave a separate pending status message in the chat. The old pending message is deleted before the approval message is sent. If Telegram cannot delete it immediately, the deletion is queued for retry. Invitation delivery and notification delivery are tracked independently. If the approval message cannot be delivered, the invitation remains recorded and the administrator can use **Approved accounts → Resend invite** to retry. A notification left in the ambiguous `sending` state after a process crash is not automatically resent, because Telegram may already have accepted it; an explicit administrator retry is required to avoid accidental duplicate alerts.
@@ -69,8 +69,9 @@ The workflow uses explicit persisted states:
 | `approved` | Administrator approved this Telegram account | Request channel access using the private invitation button sent in the approval message |
 | `rejected` | Administrator rejected the application or the age gate was not met | Check status |
 | `revoked` | Administrator removed authorization | Reapply after removal and invitation cleanup completes |
-| `banned` | Administrator permanently banned the Telegram account | Cannot reapply until explicitly unbanned |
+| `banned` | Administrator permanently banned the Telegram account | Dashboard states that access is blocked; no applicant actions are shown. The bot sends a ban notice even when the person has never applied. |
 | `unbanning` | Telegram unban is being processed or retried | Verification remains unavailable until Telegram confirms the unban |
+| `new` after unban | Permanent ban has been lifted and cleanup is complete | Dashboard states that the account is reinstated and offers **Start verification**. A reinstatement notice is sent even if the person has never applied. |
 
 The applicant flow advances through consent, year, month, day, license, and selfie session stages. Session data contains the DOB and Telegram file identifiers only while the application is in progress. The permanent user row deliberately stores no DOB.
 
