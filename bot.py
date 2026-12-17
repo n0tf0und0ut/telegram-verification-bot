@@ -202,10 +202,16 @@ async def edit_query(query, html, reply_markup=None):
         if not is_review_decision:
             async with admin_dashboard_lock():
                 current_id = get_setting(f"ui_message:{uid}:home")
-                if not current_id or str(message.message_id) != str(current_id):
-                    raise TelegramError("Stale admin dashboard edit suppressed.")
-                return await edit_ui_message(
-                    message.chat.id, message.message_id, html, reply_markup
+                if current_id:
+                    # A callback may finish after /start or another trigger has
+                    # replaced its source message. Apply the result to the
+                    # canonical dashboard, never to the retired message.
+                    return await edit_ui_message(
+                        message.chat.id, int(current_id), html, reply_markup
+                    )
+                await cleanup_legacy_admin_dashboards(message.chat.id)
+                return await upsert_ui_message(
+                    message.chat.id, uid, "home", html, reply_markup
                 )
     return await edit_ui_message(
         query.message.chat.id, query.message.message_id, html, reply_markup
