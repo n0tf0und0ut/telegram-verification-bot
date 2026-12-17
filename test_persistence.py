@@ -21,7 +21,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, set_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, set_setting, main_menu, rich_content, rich_reply_markup, record_deletion_failure, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message)
 
 
 def open_secondary_connection():
@@ -1167,6 +1167,25 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
 
 class DeletionRetryPolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_telegram_48_hour_refusal_is_marked_permanent(self):
+        chat_id, message_id = 10001, 99200
+        enqueue_deletion(chat_id, message_id, "review:700010")
+        row = db.execute(
+            "SELECT id,attempts FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone()
+        record_deletion_failure(
+            row,
+            TelegramError("Bad Request: message can't be deleted after 48 hours"),
+        )
+        updated = db.execute(
+            "SELECT attempts,last_error FROM deletion_tasks WHERE id=?", (row["id"],)
+        ).fetchone()
+        self.assertEqual(updated["attempts"], MAX_DELETION_ATTEMPTS)
+        self.assertIn("48 hours", updated["last_error"])
+        db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+        db.commit()
+
     async def test_retry_uses_backoff_and_stops_after_bounded_attempts(self):
         chat_id, message_id = 10001, 99201
         enqueue_deletion(chat_id, message_id, "retry-policy-test")
