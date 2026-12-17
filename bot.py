@@ -999,9 +999,12 @@ async def cleanup_legacy_admin_dashboards(chat_id):
                 "message not found", "message can't be edited",
             )):
                 continue
-            enqueue_deletion(chat_id, message_id, "legacy_admin_dashboard")
+            # We cannot know whether this message had a keyboard: chat_messages
+            # also contains incoming admin messages and ordinary notifications.
+            # Never queue an unclassified message for deletion on an inspection error.
+            # Fail closed and retry the inspection on the next dashboard trigger.
             raise TelegramError(
-                "Could not safely retire a legacy admin interface; refusing to create another dashboard."
+                "Could not safely inspect a possible legacy admin interface; refusing to create another dashboard."
             ) from None
         try:
             await telegram_api("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
