@@ -820,6 +820,9 @@ async def delete_message_tracked(context, chat_id, message_id, reason):
 
 async def retry_community_removals(context, limit=50, only_user_id=None):
     """Retry durable direct removals, revocations, permanent bans, and unbans."""
+    # Retry notices from a previous maintenance pass before processing new
+    # account transitions; a failed send is not retried twice in one pass.
+    await retry_pending_user_status_notices()
     query = (
         "SELECT user_id FROM community_removal_tasks "
         "WHERE attempts < ? AND (next_attempt_at='' OR next_attempt_at<=?)"
@@ -934,11 +937,6 @@ async def retry_community_removals(context, limit=50, only_user_id=None):
     ready_users = db.execute(ready_query, ready_params).fetchall()
     for ready in ready_users:
         await notify_reapplication_ready(context, ready["user_id"])
-
-    # A failed direct message must not be lost merely because the account action
-    # itself already completed and no moderation task remains.
-    await retry_pending_user_status_notices()
-
 
 def complete_deletion_task(row):
     """Atomically reconcile the outbox, chat index, and review references."""
@@ -1180,7 +1178,14 @@ async def replace_user_dashboard(chat_id, uid, html, reply_markup=None):
             raise TelegramError("The previous applicant dashboard could not be removed; no duplicate was created.") from None
         db.execute("DELETE FROM settings WHERE key=?", (key,))
         db.commit()
-    sent = await send_ui_message(chat_id, html, reply_markup)
+    try:
+        sent = await send_ui_message(chat_id, html, reply_markup)
+    except TelegramError as exc:
+        if "Telegram API request failed:" in str(exc):
+            # Telegram may have accepted sendMessage before the network timed out.
+            # Do not auto-send a second copy; /start can reconstruct the dashboard.
+            raise TelegramError("STATUS_NOTICE_DELIVERY_AMBIGUOUS") from None
+        raise
     set_setting(key, sent["message_id"])
     return sent["message_id"]
 
@@ -1219,9 +1224,11 @@ async def deliver_user_status_notice(uid, status):
     try:
         await replace_user_dashboard(uid, uid, html, markup)
     except Exception as exc:
-        # A definite delivery failure remains retryable. The 'sending' marker
-        # protects against duplicate delivery after an ambiguous process crash.
-        set_setting(notice_key, "pending")
+        # Telegram's explicit API rejection is retryable. A network timeout while
+        # sendMessage is in flight is ambiguous, so keep 'sending' and avoid a
+        # duplicate notification that Telegram may already have delivered.
+        if "STATUS_NOTICE_DELIVERY_AMBIGUOUS" not in str(exc):
+            set_setting(notice_key, "pending")
         log.warning("Could not deliver %s notice to user %s: %s", status, uid, type(exc).__name__)
         return False
     set_setting(notice_key, "sent")
