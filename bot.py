@@ -779,7 +779,7 @@ def main_menu(uid):
     if status in ("new", "expired", "revoked"):
         buttons.append([InlineKeyboardButton(
             "Reapply for verification" if status == "revoked" else ("Continue verification" if stage else "Start verification"),
-            callback_data="user:resume" if stage else "user:start")])
+            callback_data="user:start" if status == "revoked" else ("user:resume" if stage else "user:start"))])
     buttons.append([InlineKeyboardButton("Application status", callback_data="user:status")])
     if status == "pending":
         buttons.append([InlineKeyboardButton("Withdraw request", callback_data="user:delete")])
