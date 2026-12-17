@@ -1337,6 +1337,7 @@ class DeletionRetryPolicyTests(unittest.IsolatedAsyncioTestCase):
             (MAX_DELETION_ATTEMPTS, task["id"]),
         )
         db.commit()
+        set_setting(f"ui_message:{ADMIN_ID}:home", "99204")
         query = SimpleNamespace(
             data=f"admin:cleanup_ack:{task['id']}",
             from_user=SimpleNamespace(id=ADMIN_ID),
@@ -1370,6 +1371,7 @@ class DeletionRetryPolicyTests(unittest.IsolatedAsyncioTestCase):
             (MAX_DELETION_ATTEMPTS, chat_id, message_id),
         )
         db.commit()
+        set_setting(f"ui_message:{ADMIN_ID}:home", "99203")
         query = SimpleNamespace(
             data="admin:cleanup",
             from_user=SimpleNamespace(id=10001),
@@ -1708,6 +1710,7 @@ class RevocationSafetyTests(unittest.IsolatedAsyncioTestCase):
 
 class AdminRevocationConfirmationTests(unittest.IsolatedAsyncioTestCase):
     def make_update(self, callback_data):
+        set_setting(f"ui_message:{ADMIN_ID}:home", "991")
         query = SimpleNamespace(
             data=callback_data,
             from_user=SimpleNamespace(id=ADMIN_ID),
@@ -1822,6 +1825,7 @@ class DurableCommunityRemovalTests(unittest.IsolatedAsyncioTestCase):
 
 class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
     def make_update(self, callback_data):
+        set_setting(f"ui_message:{ADMIN_ID}:home", "992")
         query = SimpleNamespace(data=callback_data, from_user=SimpleNamespace(id=ADMIN_ID),
             message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=992), answer=AsyncMock())
         return SimpleNamespace(callback_query=query), query
