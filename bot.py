@@ -1952,28 +1952,33 @@ async def admin_callback(q, context, action, parts):
 
 async def withdraw_application(context, uid):
     """Withdraw only if the current workflow state still belongs to the applicant."""
-    row = get_user(uid)
-    if row and row["status"] in ("approved", "rejected", "revoked", "banned"):
-        return "locked"
-    if row and row["status"] == "pending":
-        # Win the state transition before performing Telegram side effects.
-        # If an administrator approves/rejects concurrently, exactly one CAS
-        # wins; a losing withdrawal must not delete the administrator's evidence.
-        try:
-            review_ids = json.loads(row["review_message_ids"] or "[]")
-        except (TypeError, json.JSONDecodeError):
-            review_ids = []
-        if not transition_user(uid, "pending", "new", review_ids):
+    review_ids = []
+    withdrawn_status = None
+    async with account_action_lock():
+        row = get_user(uid)
+        if row and row["status"] in ("approved", "rejected", "revoked", "banned"):
             return "locked"
-        await delete_review_messages(context, uid)
+        if row and row["status"] == "pending":
+            try:
+                review_ids = json.loads(row["review_message_ids"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                review_ids = []
+            if not transition_user(uid, "pending", "new", review_ids):
+                return "locked"
+            withdrawn_status = "pending"
+        elif row and row["status"] == "submitting":
+            if not transition_user(uid, "submitting", "new"):
+                return "locked"
+            withdrawn_status = "submitting"
         clear_review_evidence(uid)
+        clear_session(uid)
+    # The status claim is serialized with review restoration. Telegram deletes
+    # happen after releasing the lock; restoration now sees a non-pending state.
+    if withdrawn_status == "pending":
+        await delete_review_messages(context, uid)
         audit(uid, uid, "application_withdrawn")
-    elif row and row["status"] == "submitting":
-        if not transition_user(uid, "submitting", "new"):
-            return "locked"
+    elif withdrawn_status == "submitting":
         audit(uid, uid, "submission_withdrawn")
-    clear_review_evidence(uid)
-    clear_session(uid)
     return "withdrawn"
 
 
