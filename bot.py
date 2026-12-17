@@ -595,7 +595,9 @@ async def notify_reapplication_ready(context, uid):
             "<p>Your previous access removal is complete. You may now submit a fresh verification application.</p>",
             reply_markup=markup,
         )
-    except TelegramError as exc:
+    except Exception as exc:
+        # Notification delivery must never interrupt privacy cleanup or the
+        # maintenance loop. Leave the durable marker unset so the next sweep retries.
         log.warning("Could not notify revoked user %s that reapplication is ready: %s", uid, type(exc).__name__)
         return False
     set_setting(notification_key, now())
