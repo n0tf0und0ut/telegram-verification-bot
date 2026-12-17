@@ -397,7 +397,8 @@ if db.backend == "postgres":
     db.execute("ALTER TABLE deletion_tasks ADD COLUMN IF NOT EXISTS next_attempt_at TEXT NOT NULL DEFAULT ''")
     db.execute("ALTER TABLE community_removal_tasks ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'remove'")
 else:
-    cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}    for name, declaration in (
+    cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
+    for name, declaration in (
         ("review_message_ids", "TEXT"),
         ("keep_review", "INTEGER NOT NULL DEFAULT 0"),
         ("source", "TEXT NOT NULL DEFAULT 'application'"),
@@ -796,7 +797,8 @@ async def retry_deletions(context, limit=100):
                             )
                     except (ValueError, TypeError, json.JSONDecodeError):
                         log.exception("Could not reconcile missing review message %s", row["message_id"])
-            else:                record_deletion_failure(row, exc)
+            else:
+                record_deletion_failure(row, exc)
         except TelegramError as exc:
             record_deletion_failure(row, exc)
     db.commit()
@@ -1195,7 +1197,8 @@ async def restore_review_evidence(context, uid):
             int(item["message_id"]) for item in db.execute(
                 "SELECT message_id FROM chat_messages WHERE chat_id=?", (ADMIN_ID,)
             ).fetchall()
-        }        if all(int(mid) in tracked for mid in existing_ids):
+        }
+        if all(int(mid) in tracked for mid in existing_ids):
             return True
     evidence = get_review_evidence(uid)
     if not evidence:
@@ -1594,7 +1597,8 @@ async def select_member(q, context, action, target, page=0):
                              [InlineKeyboardButton("Confirm", callback_data=f"admin:{confirm}:{target}")],
                              [InlineKeyboardButton("Cancel", callback_data=f"admin:{cancel}")],
                          ]))
-    else:        await edit_query(q, "<h2>SELECTION UNAVAILABLE</h2>", reply_markup=admin_menu())
+    else:
+        await edit_query(q, "<h2>SELECTION UNAVAILABLE</h2>", reply_markup=admin_menu())
 
 
 async def admin_callback(q, context, action, parts):
@@ -1993,7 +1997,8 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "new": "<i>No application has been submitted.</i>",
             "pending": "<h3>IN REVIEW</h3><p>Your request is awaiting an administrator decision.</p>",
             "submitting": "<h3>SUBMISSION PROCESSING</h3><p>Your materials are being delivered for review.</p>",
-            "approved": "<h3>APPROVED</h3><p>Check your private invitation message.</p>",            "rejected": "<h3>NOT APPROVED</h3><p>Contact the administrator if you believe this is an error.</p>",
+            "approved": "<h3>APPROVED</h3><p>Check your private invitation message.</p>",
+            "rejected": "<h3>NOT APPROVED</h3><p>Contact the administrator if you believe this is an error.</p>",
             "revoked": "<h2>ACCESS REVOKED</h2><p>You may reapply after removal cleanup completes.</p>",
             "expired": "<h3>EXPIRED</h3><p>You can submit a new request.</p>",
         }
@@ -2392,7 +2397,8 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
             main_menu(uid))
 
 
-async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):    await process_upload(update, context, {"kind": "photo", "file_id": update.message.photo[-1].file_id})
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await process_upload(update, context, {"kind": "photo", "file_id": update.message.photo[-1].file_id})
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
