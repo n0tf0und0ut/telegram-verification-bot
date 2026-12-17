@@ -735,6 +735,19 @@ async def retry_deletions(context, limit=100):
         except BadRequest as exc:
             if "message to delete not found" in str(exc).lower() or "message not found" in str(exc).lower():
                 db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+                if row["reason"].startswith("review:"):
+                    try:
+                        applicant = int(row["reason"].split(":", 1)[1])
+                        user_row = get_user(applicant)
+                        if user_row:
+                            refs = json.loads(user_row["review_message_ids"] or "[]")
+                            refs = [mid for mid in refs if mid != row["message_id"]]
+                            db.execute(
+                                "UPDATE users SET review_message_ids=? WHERE user_id=?",
+                                (json.dumps(refs), applicant),
+                            )
+                    except (ValueError, TypeError, json.JSONDecodeError):
+                        log.exception("Could not reconcile missing review message %s", row["message_id"])
             else:
                 record_deletion_failure(row, exc)
         except TelegramError as exc:
