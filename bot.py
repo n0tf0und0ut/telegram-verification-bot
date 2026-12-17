@@ -530,7 +530,7 @@ async def reset_private_chat(context, uid, command_message_id=None):
     review_owner_by_message = {}
     if uid == ADMIN_ID:
         pending = db.execute(
-            "SELECT user_id,review_message_ids FROM users WHERE status IN ('pending','submitting')"
+            "SELECT user_id,review_message_ids FROM users WHERE review_message_ids IS NOT NULL AND review_message_ids<>'[]'"
         ).fetchall()
         for row in pending:
             try:
@@ -564,7 +564,7 @@ async def reset_private_chat(context, uid, command_message_id=None):
         # acknowledgement after Telegram's 48-hour deletion limit.
         for applicant, original_ids in review_ids_by_applicant.items():
             current = db.execute(
-                "SELECT review_message_ids FROM users WHERE user_id=? AND status IN ('pending','submitting')",
+                "SELECT review_message_ids FROM users WHERE user_id=?",
                 (applicant,),
             ).fetchone()
             if not current:
@@ -577,7 +577,7 @@ async def reset_private_chat(context, uid, command_message_id=None):
             failed = set(failed_review_ids[applicant])
             remaining = [mid for mid in current_ids if mid not in original or mid in failed]
             db.execute(
-                "UPDATE users SET review_message_ids=? WHERE user_id=? AND status IN ('pending','submitting')",
+                "UPDATE users SET review_message_ids=? WHERE user_id=?",
                 (json.dumps(remaining), applicant),
             )
     db.execute("DELETE FROM settings WHERE key LIKE ?", (f"ui_message:{uid}:%",))
