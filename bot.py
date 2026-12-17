@@ -1264,14 +1264,10 @@ def account_action_lock():
 
 
 async def send_approval_notification(uid, force=False):
-    """Send the separate push alert with durable, duplicate-resistant state.
-
-    A persisted 'sending' state is deliberately not retried automatically:
-    after a process crash Telegram may have accepted the message even though
-    the database was not updated. An administrator can explicitly retry.
-    """
+    """Replace the pending status message with one private approval DM and access button."""
     row = db.execute(
-        "SELECT notification_status FROM invite_links WHERE user_id=?", (uid,)
+        "SELECT invite_link,expires_at,notification_status FROM invite_links WHERE user_id=?",
+        (uid,),
     ).fetchone()
     if not row:
         return "no_invitation"
@@ -1284,17 +1280,43 @@ async def send_approval_notification(uid, force=False):
         return "failed"
     if get_status(uid) != "approved":
         return "not_approved"
+    try:
+        expires_at = datetime.fromisoformat(row["expires_at"])
+    except (TypeError, ValueError):
+        return "invalid_invitation"
+    if expires_at <= datetime.now(timezone.utc):
+        return "expired_invitation"
+
     db.execute(
         "UPDATE invite_links SET notification_status='sending',updated_at=? WHERE user_id=?",
         (now(), uid),
     )
     db.commit()
+
+    home_key = f"ui_message:{uid}:home"
+    previous_message_id = get_setting(home_key)
+    if previous_message_id:
+        try:
+            await delete_message_tracked(None, uid, int(previous_message_id), "approved_status_replaced")
+        except (TypeError, ValueError):
+            log.warning("Invalid prior applicant home-message reference for %s", uid)
+        db.execute("DELETE FROM settings WHERE key=?", (home_key,))
+        db.commit()
+
+    markup = InlineKeyboardMarkup([[
+        InlineKeyboardButton("REQUEST CHANNEL ACCESS", url=row["invite_link"])
+    ]])
     try:
-        await send_ui_message(
+        message = await send_ui_message(
             uid,
-            "<b>THE BUS STOP · ACCESS APPROVED</b>"
-            "<p>Your application has been approved. Open the main message in this chat to access your private invitation.</p>",
+            "<h2>VERIFICATION APPROVED</h2>"
+            "<p>Your verification has been approved.</p>"
+            "<p>You are now authorized to request access to the channel. "
+            "Use the private invitation below to submit your access request.</p>"
+            "<footer>This private invitation expires in 24 hours.</footer>",
+            reply_markup=markup,
         )
+        set_setting(home_key, message["message_id"])
     except TelegramError as exc:
         db.execute(
             "UPDATE invite_links SET notification_status='failed',updated_at=? WHERE user_id=?",
@@ -1311,7 +1333,6 @@ async def send_approval_notification(uid, force=False):
     db.commit()
     audit(ADMIN_ID, uid, "approval_notification_sent")
     return "sent"
-
 
 async def send_invitation(context, uid, force=False):
     # One polling process per token is required; this lock serializes invitation
@@ -1368,36 +1389,32 @@ async def _send_invitation_locked(context, uid, force=False):
         (now(), uid),
     )
     db.commit()
+    notification = await send_approval_notification(uid, force=force)
+    if notification == "sent":
+        db.execute(
+            "UPDATE invite_links SET delivery_status='sent',updated_at=? WHERE user_id=?",
+            (now(), uid),
+        )
+        db.commit()
+        audit(ADMIN_ID, uid, "invitation_published", "approval_dm_with_access_request_button")
+        return "sent"
+
+    db.execute(
+        "UPDATE invite_links SET delivery_status='failed',updated_at=? WHERE user_id=?",
+        (now(), uid),
+    )
+    db.commit()
     try:
-        # Keep the invitation in the single persistent home message. Send a
-        # separate, minimal DM afterward because Telegram does not reliably
-        # notify users when an existing message is edited.
-        await upsert_ui_message(uid, uid, "home",
-            "<h2>ACCESS APPROVED</h2>"
-            "<p>Your private invitation is ready. It expires in 24 hours.</p>"
-            f"<p><a href=\"{escape(link, quote=True)}\">Request entry to The Bus Stop</a></p>"
-            "<footer>Admission is matched to the Telegram account approved by the administrator.</footer>")
-        # The invitation is now published in the persistent message. Track
-        # the push notification independently so a DM failure cannot falsely
-        # mark invitation delivery as failed or disappear into a success state.
-        db.execute("UPDATE invite_links SET delivery_status='sent',updated_at=? WHERE user_id=?", (now(), uid))
-        db.commit()
-        notification = await send_approval_notification(uid, force=force)
-        audit(ADMIN_ID, uid, "invitation_published", f"notification={notification}")
-        return "sent" if notification == "sent" else f"notification_{notification}"
-    except TelegramError as exc:
-        log.exception("Could not deliver invitation to applicant %s", uid)
-        try:
-            await send_ui_message(ADMIN_ID,
-                f"<h3>INVITATION DELIVERY FAILED</h3><p>{member_label(uid)}</p>"
-                f"<p><a href=\"{escape(link, quote=True)}\">Open invitation link</a></p>"
-                "<footer>Relay this controlled link manually. It expires in 24 hours.</footer>")
-        except TelegramError:
-            log.exception("Could not deliver invitation fallback to administrator")
-        db.execute("UPDATE invite_links SET delivery_status='failed',updated_at=? WHERE user_id=?", (now(), uid))
-        db.commit()
-        audit(ADMIN_ID, uid, "invitation_delivery_failed", str(exc)[:500])
-        return "delivery_failed"
+        await send_ui_message(
+            ADMIN_ID,
+            f"<h3>INVITATION DELIVERY FAILED</h3><p>{member_label(uid)}</p>"
+            f"<p><a href=\"{escape(link, quote=True)}\">Open invitation link</a></p>"
+            "<footer>The private invitation expires in 24 hours. Use Resend invitation after resolving delivery.</footer>",
+        )
+    except TelegramError:
+        log.exception("Could not deliver invitation fallback to administrator")
+    audit(ADMIN_ID, uid, "invitation_delivery_failed", notification)
+    return f"notification_{notification}"
 
 
 async def begin_verification(q, uid):
