@@ -659,6 +659,43 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
         db.commit()
 
+    async def test_stale_submission_with_saved_album_ids_preserves_delivered_review(self):
+        user_id = 700009
+        album_ids = [81001, 81002]
+        set_user(user_id, "submitting", album_ids)
+        db.execute(
+            "INSERT INTO review_evidence(user_id,dob,assets,created_at) VALUES(?,?,?,?)",
+            (user_id, "01/02/2000", '[{"kind":"photo","file_id":"saved-license"},{"kind":"photo","file_id":"saved-selfie"}]', now()),
+        )
+        db.execute(
+            "UPDATE users SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?",
+            (user_id,),
+        )
+        db.commit()
+
+        with patch("bot.send_ui_message", AsyncMock()) as alert:
+            await expire_pending_applications(SimpleNamespace(bot=SimpleNamespace()))
+
+        self.assertEqual(get_status(user_id), "pending")
+        row = db.execute(
+            "SELECT review_message_ids FROM users WHERE user_id=?", (user_id,)
+        ).fetchone()
+        self.assertEqual(json.loads(row["review_message_ids"]), album_ids)
+        self.assertIsNotNone(db.execute(
+            "SELECT user_id FROM review_evidence WHERE user_id=?", (user_id,)
+        ).fetchone())
+        self.assertEqual(db.execute(
+            "SELECT COUNT(*) n FROM deletion_tasks WHERE reason=?", (f"review:{user_id}",)
+        ).fetchone()["n"], 0)
+        alert.assert_awaited_once()
+        self.assertIn("original review album", alert.await_args.args[1])
+        self.assertIn("do not restore a duplicate", alert.await_args.args[1])
+
+        db.execute("DELETE FROM review_evidence WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+        db.commit()
+
     async def test_failed_message_deletion_is_retried_and_cleared(self):
         chat_id, message_id = 10002, 987655
 
@@ -2078,6 +2115,45 @@ class DirectMembershipRemovalRetryTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM user_profiles WHERE user_id=?", (uid,))
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
+
+
+class CommunityRemovalFailureAlertTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_revocation_and_permanent_ban_both_alert_admin(self):
+        for uid, status, action in (
+            (700021, "revoked", "remove"),
+            (700022, "banned", "ban"),
+        ):
+            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+            set_user(uid, status)
+            db.execute(
+                "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
+                "VALUES(?,0,?,? ,?)",
+                (uid, now(), now(), action),
+            )
+            db.commit()
+
+            class FailingBot:
+                async def ban_chat_member(self, chat_id, target):
+                    raise TelegramError("temporary removal failure")
+
+            with patch("bot.send_ui_message", AsyncMock()) as alert:
+                await retry_community_removals(
+                    SimpleNamespace(bot=FailingBot()), only_user_id=uid
+                )
+
+            alert.assert_awaited_once()
+            message = alert.await_args.args[1]
+            self.assertIn(str(uid), message)
+            self.assertIn("Retry 1", message)
+            self.assertIn(action, message)
+            task = db.execute(
+                "SELECT attempts FROM community_removal_tasks WHERE user_id=?", (uid,)
+            ).fetchone()
+            self.assertEqual(task["attempts"], 1)
+            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+            db.commit()
 
 
 if __name__ == "__main__":
