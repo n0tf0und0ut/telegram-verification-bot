@@ -1090,6 +1090,11 @@ async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
             return int(existing)
         except TelegramError as exc:
             if "message is not modified" in str(exc).lower():
+                db.execute(
+                    "DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                    (chat_id, int(existing)),
+                )
+                db.commit()
                 return int(existing)
             log.info("Retiring stale UI message %s for %s", existing, key)
             # A replacement dashboard must never coexist with an old live keyboard.
