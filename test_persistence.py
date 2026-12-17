@@ -412,12 +412,16 @@ class InvitationDeliveryTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
         api = AsyncMock(side_effect=[
             True,
+            True,
             {"message_id": 3000},
         ])
         with patch("bot.telegram_api", api):
             result = await send_approval_notification(user_id)
         self.assertEqual(result, "sent")
-        self.assertEqual([call.args[0] for call in api.await_args_list], ["deleteMessage", "sendMessage"])
+        self.assertEqual(
+            [call.args[0] for call in api.await_args_list],
+            ["editMessageReplyMarkup", "deleteMessage", "sendMessage"],
+        )
         sent_payload = api.await_args_list[1].args[1]
         self.assertIn("Your verification has been approved.", sent_payload["text"])
         self.assertIn("authorized to request access", sent_payload["text"])
@@ -439,6 +443,47 @@ class InvitationDeliveryTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         db.execute("DELETE FROM settings WHERE key=?", (home_key,))
         db.execute("DELETE FROM chat_messages WHERE chat_id=?", (user_id,))
+        db.commit()
+
+    async def test_approval_dm_is_not_sent_if_old_status_message_cannot_be_deleted(self):
+        user_id = 799991235
+        home_key = f"ui_message:{user_id}:home"
+        set_user(user_id, "approved", [], source="application")
+        db.execute(
+            "INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status,notification_status) "
+            "VALUES(?,?,?,?,?,?)",
+            (user_id, "https://t.me/+old-message-cleanup",
+             (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
+             now(), "sent", "pending"),
+        )
+        db.commit()
+        set_setting(home_key, "2998")
+
+        async def api(method, payload):
+            if method == "deleteMessage":
+                raise TelegramError("temporary delete failure")
+            return True
+
+        with patch("bot.telegram_api", new=AsyncMock(side_effect=api)) as request:
+            result = await send_approval_notification(user_id)
+        self.assertEqual(result, "failed")
+        self.assertEqual([call.args[0] for call in request.await_args_list], [
+            "editMessageReplyMarkup", "deleteMessage",
+        ])
+        self.assertEqual(get_setting(home_key), "2998")
+        task = db.execute(
+            "SELECT reason FROM deletion_tasks WHERE chat_id=? AND message_id=2998",
+            (user_id,),
+        ).fetchone()
+        self.assertEqual(task["reason"], "approved_status_replaced")
+        row = db.execute(
+            "SELECT notification_status FROM invite_links WHERE user_id=?", (user_id,)
+        ).fetchone()
+        self.assertEqual(row["notification_status"], "failed")
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=2998", (user_id,))
+        db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM settings WHERE key=?", (home_key,))
         db.commit()
 
     async def test_approval_dm_failure_is_recorded_and_explicitly_retryable(self):
