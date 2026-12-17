@@ -2092,6 +2092,18 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
             "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (target,)
         ).fetchone())
 
+    async def test_forged_member_selection_cannot_confirm_unknown_ban(self):
+        target = 799996015
+        update, _ = self.make_update(f"admin:select:ban:{target}:0")
+        with patch("bot.edit_query", new=AsyncMock()) as edit, \
+             patch("bot.ban_account", new=AsyncMock()) as ban, \
+             patch("bot.telegram_api", new=AsyncMock(return_value=True)):
+            await callback_router(update, SimpleNamespace())
+        ban.assert_not_awaited()
+        self.assertIsNone(get_session(ADMIN_ID)[0])
+        self.assertEqual(get_status(target), "new")
+        self.assertIn("ACCOUNT NOT KNOWN", edit.await_args.args[1])
+
     async def test_forged_ban_target_callback_cannot_create_confirmation_for_unknown_id(self):
         target = 799996014
         update, query = self.make_update(f"admin:ban_target:{target}")
