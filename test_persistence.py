@@ -571,9 +571,12 @@ class PostgresMigrationTests(unittest.TestCase):
             source.commit()
             source.close()
 
-            # Simulate an existing PostgreSQL database created before the action column existed.
+            # Simulate an existing PostgreSQL database created before the action column existed,
+            # and prove the migration itself creates the two required supporting tables.
             with psycopg.connect(os.environ["DATABASE_URL"]) as legacy_target:
                 legacy_target.execute("ALTER TABLE community_removal_tasks DROP COLUMN IF EXISTS action")
+                legacy_target.execute("DROP TABLE IF EXISTS chat_messages")
+                legacy_target.execute("DROP TABLE IF EXISTS user_profiles")
             migrate(handle.name, os.environ["DATABASE_URL"])
             target = psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
             try:

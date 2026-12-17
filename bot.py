@@ -17,13 +17,15 @@ from telegram.ext import (
     Application, CallbackQueryHandler, ChatJoinRequestHandler, ChatMemberHandler,
     CommandHandler, ContextTypes, MessageHandler, filters,
 )
-from age_check import community_today, parse_dob_and_age, session_dob_is_eligible
+from age_check import DEFAULT_COMMUNITY_TIMEZONE, community_today, parse_dob_and_age, session_dob_is_eligible
 from admission import direct_membership_decision, join_request_decision
 
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
 CHANNEL_ID = int(os.environ["CHANNEL_ID"])
-COMMUNITY_TIMEZONE = os.environ.get("COMMUNITY_TIMEZONE", "America/New_York")
+COMMUNITY_TIMEZONE = os.environ.get("COMMUNITY_TIMEZONE", DEFAULT_COMMUNITY_TIMEZONE)
+# Validate the configured IANA zone at startup instead of failing mid-application.
+community_today(COMMUNITY_TIMEZONE)
 DATABASE_URL = os.environ.get("DATABASE_URL")
 DB_PATH = os.environ.get("DB_PATH", "verification.sqlite3")
 

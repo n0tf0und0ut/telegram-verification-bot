@@ -101,7 +101,7 @@ Required service configuration:
    - `BOT_TOKEN`: BotFather token.
    - `ADMIN_ID`: numeric Telegram user ID of the administrator.
    - `CHANNEL_ID`: numeric ID of the private community.
-   - `COMMUNITY_TIMEZONE`: IANA timezone used for age eligibility; defaults to `America/New_York`.
+   - `COMMUNITY_TIMEZONE`: IANA timezone used for age eligibility; defaults to `America/New_York` (US Eastern Time, automatically observing EST/EDT daylight-saving changes).
    - `DATABASE_URL`: injected automatically by the Postgres addon; do not paste it into source control or chat.
 
 EthioDeploy stops the old worker before starting the new one, which avoids overlapping long-polling processes. The Postgres addon survives app redeployments and has provider-managed backups.

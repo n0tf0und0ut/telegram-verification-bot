@@ -5,6 +5,14 @@ from age_check import community_today, parse_dob_and_age, session_dob_is_eligibl
 
 
 class CommunityTimezoneTests(unittest.TestCase):
+    def test_default_timezone_is_us_eastern(self):
+        instant = datetime(2026, 1, 1, 2, 0, tzinfo=timezone.utc)
+        self.assertEqual(community_today(now=instant), date(2025, 12, 31))
+
+    def test_eastern_timezone_switches_to_daylight_time(self):
+        instant = datetime(2026, 7, 1, 2, 0, tzinfo=timezone.utc)
+        self.assertEqual(community_today("America/New_York", instant), date(2026, 6, 30))
+
     def test_age_boundary_uses_local_calendar_date_not_utc_date(self):
         instant = datetime(2026, 1, 1, 2, 0, tzinfo=timezone.utc)
         self.assertEqual(community_today("America/New_York", instant), date(2025, 12, 31))

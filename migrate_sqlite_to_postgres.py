@@ -27,6 +27,14 @@ SCHEMA = [
         user_id BIGINT PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
         updated_at TEXT NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS user_profiles (
+        user_id BIGINT PRIMARY KEY, first_name TEXT NOT NULL DEFAULT '',
+        last_name TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS chat_messages (
+        chat_id BIGINT NOT NULL, message_id BIGINT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY(chat_id,message_id)
+    )""",
     "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     """CREATE TABLE IF NOT EXISTS deletion_tasks (
         id BIGSERIAL PRIMARY KEY, chat_id BIGINT NOT NULL, message_id BIGINT NOT NULL,
