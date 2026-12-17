@@ -16,9 +16,9 @@ The deep link opens the bot directly at the consent screen. The interface uses r
 4. Tap the attachment icon (📎), select Gallery or Photos, and upload a clear photo of the front of your ID.
 5. Tap the attachment icon (📎), select Gallery or Photos, and upload a clear selfie showing your face.
 6. Receive a private status update after manual review.
-7. If approved, the existing status message is edited in place to show the 24-hour invitation, and a separate short Telegram message alerts the applicant.
+7. If approved, the bot deletes the applicant's pending status message and sends one new private approval message with a **REQUEST CHANNEL ACCESS** button. The button opens a private 24-hour invitation that requires an administrator-approved join request.
 
-The invitation remains in one persistent message; the notification contains no second invitation link. Invitation publication and notification delivery are tracked independently. If the notification fails, the invitation remains usable and the administrator can use **Approved accounts → Resend invite** to retry. A notification left in the ambiguous `sending` state after a process crash is not automatically resent, because Telegram may already have accepted it; an explicit administrator retry is required to avoid accidental duplicate alerts.
+The approval message itself contains the private invitation button; the bot does not send a second alert or leave a separate pending status message in the chat. The old pending message is deleted before the approval message is sent. If Telegram cannot delete it immediately, the deletion is queued for retry. Invitation delivery and notification delivery are tracked independently. If the approval message cannot be delivered, the invitation remains recorded and the administrator can use **Approved accounts → Resend invite** to retry. A notification left in the ambiguous `sending` state after a process crash is not automatically resent, because Telegram may already have accepted it; an explicit administrator retry is required to avoid accidental duplicate alerts.
 
 The verification bot processes applicant conversations only in private chats. It ignores channel and group posts, including text, photo, and image-document updates; publishing announcements in The Bus Stop does not enter the verification workflow.
 
@@ -63,7 +63,7 @@ The workflow uses explicit persisted states:
 | `expired` | An abandoned session or stale request expired | Start again |
 | `submitting` | The final upload is being delivered to the review queue | Check status |
 | `pending` | Review materials were delivered; awaiting a decision | Check status or withdraw |
-| `approved` | Administrator approved this Telegram account | Check status; invitation is delivered separately |
+| `approved` | Administrator approved this Telegram account | Request channel access using the private invitation button sent in the approval message |
 | `rejected` | Administrator rejected the application or the age gate was not met | Check status |
 | `revoked` | Administrator removed authorization | Reapply after removal and invitation cleanup completes |
 | `banned` | Administrator permanently banned the Telegram account | Cannot reapply until explicitly unbanned |
@@ -163,7 +163,7 @@ Run this against a private test group and a non-production test bot before switc
 2. Open the direct `?start=verify` link as a fresh test account. Confirm the screen says **21+**, and DOB selection is button-only.
 3. Complete a test submission. Confirm the administrator receives one consolidated review album with the expected controls.
 4. Withdraw a pending test request. Confirm the status changes and review images are deleted or appear in the cleanup queue.
-5. Submit again, approve the account, and confirm the invitation expires after 24 hours and requires a join request.
+5. Submit again and approve the account. Confirm the pending status message is deleted and replaced by one private approval message containing exactly one **REQUEST CHANNEL ACCESS** button. Confirm the invitation expires after 24 hours and requires a join request.
 6. Submit a join request from the approved test account and confirm admission. Forward the invite to an unapproved test account and confirm it is declined.
 7. Revoke the approved test account. Confirm it is removed, its invitation is revoked, and a subsequent join request is declined.
 8. Temporarily simulate a Telegram API failure in a test environment. Confirm cleanup remains queued and succeeds after recovery.

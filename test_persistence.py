@@ -21,7 +21,7 @@ os.environ.setdefault("CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("ALLOW_SQLITE", "true")
 os.environ["DB_PATH"] = os.path.join(_TEST_DIR.name, "test.sqlite3")
 
-from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message)
+from bot import (MAX_DELETION_ATTEMPTS, ADMIN_ID, CHANNEL_ID, now, audit, clear_session, consent_markup, consent_text, db, delete_message_tracked, dob_day_markup, dob_month_markup, dob_year_markup, edit_prompt, enqueue_deletion, expire_pending_applications, expire_sessions, get_session, get_status, get_setting, set_setting, main_menu, rich_content, rich_reply_markup, retry_deletions, retry_community_removals, send_ui_message, save_session, send_invitation, send_approval_notification, set_user, upsert_ui_message, send_review_album, handle_join_request, callback_router, transition_user, process_upload, withdraw_application, revoke_account, ban_account, unban_account, acquire_worker_lock, edit_ui_message)
 
 
 def open_secondary_connection():
@@ -383,7 +383,56 @@ class InvitationDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
 
 
-    async def test_notification_failure_is_separate_and_explicitly_retryable(self):
+    async def test_approval_replaces_pending_message_with_one_private_access_request_dm(self):
+        user_id = 7999912351
+        set_user(user_id, "approved", [])
+        db.execute(
+            "INSERT INTO invite_links(user_id,invite_link,expires_at,updated_at,delivery_status,notification_status) "
+            "VALUES(?,?,?,?,?,?)",
+            (user_id, "https://t.me/+private-request-test",
+             (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
+             now(), "pending", "pending"),
+        )
+        db.commit()
+        home_key = f"ui_message:{user_id}:home"
+        set_setting(home_key, "2999")
+        db.execute(
+            "INSERT INTO chat_messages(chat_id,message_id,created_at) VALUES(?,?,?)",
+            (user_id, 2999, now()),
+        )
+        db.commit()
+        api = AsyncMock(side_effect=[
+            True,
+            {"message_id": 3000},
+        ])
+        with patch("bot.telegram_api", api):
+            result = await send_approval_notification(user_id)
+        self.assertEqual(result, "sent")
+        self.assertEqual([call.args[0] for call in api.await_args_list], ["deleteMessage", "sendMessage"])
+        sent_payload = api.await_args_list[1].args[1]
+        self.assertIn("Your verification has been approved.", sent_payload["text"])
+        self.assertIn("authorized to request access", sent_payload["text"])
+        self.assertNotIn("check back", sent_payload["text"].lower())
+        self.assertNotIn("🚏", sent_payload["text"])
+        keyboard = sent_payload["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(keyboard), 1)
+        self.assertEqual(len(keyboard[0]), 1)
+        self.assertEqual(keyboard[0][0], {
+            "text": "REQUEST CHANNEL ACCESS",
+            "url": "https://t.me/+private-request-test",
+        })
+        self.assertEqual(get_setting(home_key), "3000")
+        self.assertIsNone(db.execute(
+            "SELECT message_id FROM chat_messages WHERE chat_id=? AND message_id=?",
+            (user_id, 2999),
+        ).fetchone())
+        db.execute("DELETE FROM invite_links WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM settings WHERE key=?", (home_key,))
+        db.execute("DELETE FROM chat_messages WHERE chat_id=?", (user_id,))
+        db.commit()
+
+    async def test_approval_dm_failure_is_recorded_and_explicitly_retryable(self):
         user_id = 799991236
         set_user(user_id, "approved", [], source="application")
         db.execute(
@@ -403,7 +452,7 @@ class InvitationDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "failed")
         self.assertEqual((row["delivery_status"], row["notification_status"]), ("sent", "failed"))
         failed.assert_awaited_once()
-        with patch("bot.send_ui_message", AsyncMock()) as retried:
+        with patch("bot.send_ui_message", AsyncMock(return_value={"message_id": 3100})) as retried:
             self.assertEqual(await send_approval_notification(user_id, force=True), "sent")
             retried.assert_awaited_once()
         row = db.execute(
@@ -1278,12 +1327,12 @@ class InvitationIdempotencyTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual((first, second), ("sent", "already_sent"))
             self.assertEqual(fake.created, 1)
-            self.assertEqual(api.await_count, 2)  # persistent message + push notification
+            self.assertEqual(api.await_count, 1)  # one approval DM with the invitation button
 
             resent = await send_invitation(context, user_id, force=True)
             self.assertEqual(resent, "sent")
             self.assertEqual(fake.created, 1)
-            self.assertEqual(api.await_count, 4)  # edit persistent message + explicit alert retry
+            self.assertEqual(api.await_count, 3)  # delete prior approval DM, then send one replacement DM
 
         row = db.execute(
             "SELECT delivery_status,notification_status FROM invite_links WHERE user_id=?", (user_id,)
