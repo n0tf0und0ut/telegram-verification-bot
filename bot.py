@@ -1925,7 +1925,10 @@ async def admin_callback(q, context, action, parts):
                 "SELECT 1 FROM chat_messages WHERE chat_id=? AND message_id=?",
                 (uid, int(message_id)),
             ).fetchone())
-        if message and (not registered_id or str(message_id) != registered_id):
+        if message and (
+            (registered_id and str(message_id) != registered_id)
+            or (not registered_id and tracked_message)
+        ):
             await q.answer("This dashboard is no longer active. Open the current dashboard with /start.", show_alert=True)
             if tracked_message and message_id:
                 try:
