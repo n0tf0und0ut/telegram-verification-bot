@@ -2039,9 +2039,11 @@ async def admin_callback(q, context, action, parts):
             applicant = get_user(applicant_id)
             review_ids = json.loads(applicant["review_message_ids"] or "[]") if applicant else []
             valid_review_message = int(message_id) in {int(mid) for mid in review_ids}
+            valid_current_dashboard = bool(registered_id and str(message_id) == registered_id)
         except (IndexError, TypeError, ValueError, json.JSONDecodeError):
             valid_review_message = False
-        if not valid_review_message:
+            valid_current_dashboard = False
+        if not (valid_review_message or valid_current_dashboard):
             await q.answer("This review control is no longer active.", show_alert=True)
             if tracked_message and message_id:
                 try:
