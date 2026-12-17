@@ -1210,8 +1210,22 @@ async def cleanup_legacy_admin_dashboards(chat_id):
             ) from None
         try:
             await delete_message_api_tracked(chat_id, message_id, "legacy_admin_dashboard")
-        except TelegramError:
-            # Do not create a new dashboard until the legacy interface is gone.
+        except TelegramError as exc:
+            if "48 hours" in str(exc).lower() or "48-hour" in str(exc).lower():
+                # Telegram will not delete old messages. The keyboard is already
+                # disabled, so replace the stale dashboard text with a neutral
+                # notice and continue; it is no longer an active interface.
+                await edit_ui_message(
+                    chat_id,
+                    message_id,
+                    "<h3>PREVIOUS DASHBOARD REPLACED</h3><p>Use /start to open the current dashboard.</p>",
+                )
+                with db.transaction():
+                    db.execute(
+                        "DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                        (chat_id, message_id),
+                    )
+                continue
             raise TelegramError(
                 "A legacy admin interface could not be removed; refusing to create a duplicate dashboard."
             ) from None
