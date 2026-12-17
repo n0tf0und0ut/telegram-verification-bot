@@ -749,9 +749,19 @@ async def delete_message_api_tracked(chat_id, message_id, reason):
     except BadRequest as exc:
         lowered = str(exc).lower()
         if "message to delete not found" not in lowered and "message not found" not in lowered:
+            db.execute(
+                "UPDATE deletion_tasks SET reason=?,next_attempt_at=? WHERE chat_id=? AND message_id=?",
+                (reason, now(), chat_id, message_id),
+            )
+            db.commit()
             enqueue_deletion(chat_id, message_id, reason)
             raise
     except TelegramError:
+        db.execute(
+            "UPDATE deletion_tasks SET reason=?,next_attempt_at=? WHERE chat_id=? AND message_id=?",
+            (reason, now(), chat_id, message_id),
+        )
+        db.commit()
         enqueue_deletion(chat_id, message_id, reason)
         raise
     db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
