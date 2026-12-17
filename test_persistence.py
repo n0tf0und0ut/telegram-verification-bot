@@ -449,6 +449,10 @@ class PostgresMigrationTests(unittest.TestCase):
                     updated_at TEXT NOT NULL, review_message_ids TEXT,
                     keep_review INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'application'
                 );
+                CREATE TABLE review_evidence (
+                    user_id INTEGER PRIMARY KEY, dob TEXT NOT NULL, assets TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 CREATE TABLE sessions (user_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL);
                 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE deletion_tasks (
@@ -472,6 +476,10 @@ class PostgresMigrationTests(unittest.TestCase):
             source.execute(
                 "INSERT INTO users VALUES(?,?,?,?,?,?,?)",
                 (user_id, "approved", "1990-01-01", "2026-12-01T00:00:00+00:00", "[]", 0, "application"),
+            )
+            source.execute(
+                "INSERT INTO review_evidence VALUES(?,?,?,?)",
+                (user_id, "01/02/2000", '[{"kind":"photo","file_id":"archive-license"},{"kind":"document","file_id":"archive-selfie"}]', "2026-12-01T00:00:00+00:00"),
             )
             source.execute(
                 "INSERT INTO sessions VALUES(?,?,?,?)",
@@ -511,6 +519,7 @@ class PostgresMigrationTests(unittest.TestCase):
             try:
                 user = target.execute("SELECT status,dob FROM users WHERE user_id=%s", (user_id,)).fetchone()
                 session = target.execute("SELECT stage,payload FROM sessions WHERE user_id=%s", (user_id,)).fetchone()
+                evidence = target.execute("SELECT dob,assets FROM review_evidence WHERE user_id=%s", (user_id,)).fetchone()
                 setting = target.execute("SELECT value FROM settings WHERE key=%s", ("verification_channel_id",)).fetchone()
                 task = target.execute("SELECT reason FROM deletion_tasks WHERE chat_id=%s AND message_id=%s", (-100123, 456)).fetchone()
                 event = target.execute("SELECT event,target_id FROM audit_events WHERE id=%s", (799991234,)).fetchone()
@@ -518,6 +527,8 @@ class PostgresMigrationTests(unittest.TestCase):
                 removal = target.execute("SELECT attempts,last_error,action FROM community_removal_tasks WHERE user_id=%s", (user_id,)).fetchone()
                 self.assertEqual((user["status"], user["dob"]), ("approved", None))
                 self.assertEqual(session["stage"], "selfie")
+                self.assertEqual(evidence["dob"], "01/02/2000")
+                self.assertIn("archive-license", evidence["assets"])
                 self.assertIsNone(setting)
                 self.assertEqual(task["reason"], "migration-test")
                 self.assertEqual((event["event"], event["target_id"]), ("approved", user_id))
@@ -532,6 +543,7 @@ class PostgresMigrationTests(unittest.TestCase):
                 ).fetchall()}
                 self.assertIn("action", columns)
             finally:
+                target.execute("DELETE FROM review_evidence WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM users WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM sessions WHERE user_id=%s", (user_id,))
                 target.execute("DELETE FROM settings WHERE key=%s", ("verification_channel_id",))

@@ -345,6 +345,10 @@ schema = [
         dob TEXT, updated_at TEXT NOT NULL, review_message_ids TEXT,
         keep_review INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'application'
     )""",
+    f"""CREATE TABLE IF NOT EXISTS review_evidence (
+        user_id {BIGINT} PRIMARY KEY, dob TEXT NOT NULL, assets TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )""",
     f"""CREATE TABLE IF NOT EXISTS sessions (
         user_id {BIGINT} PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{{}}',
         updated_at TEXT NOT NULL
@@ -491,21 +495,21 @@ async def reset_private_chat(context, uid, command_message_id=None):
         pass
     if command_message_id:
         known.add(int(command_message_id))
-    # Pending review albums are the only deliberately retained admin-chat
-    # messages: deleting them on /start would destroy evidence awaiting review.
-    protected = set()
     if uid == ADMIN_ID:
         pending = db.execute(
             "SELECT review_message_ids FROM users WHERE status IN ('pending','submitting')"
         ).fetchall()
         for row in pending:
             try:
-                protected.update(int(mid) for mid in json.loads(row["review_message_ids"] or "[]"))
+                known.update(int(mid) for mid in json.loads(row["review_message_ids"] or "[]"))
             except (TypeError, ValueError, json.JSONDecodeError):
                 continue
-    known.difference_update(protected)
     for message_id in sorted(known, reverse=True):
         await delete_message_tracked(context, uid, message_id, "start_chat_reset")
+    if uid == ADMIN_ID:
+        # The durable evidence archive, not old Telegram messages, is the source
+        # of truth for pending applications after an administrator refresh.
+        db.execute("UPDATE users SET review_message_ids='[]' WHERE status IN ('pending','submitting')")
     db.execute("DELETE FROM settings WHERE key LIKE ?", (f"ui_message:{uid}:%",))
     db.commit()
 
@@ -534,6 +538,45 @@ def set_user(uid, status, review_ids=None, source=None):
       updated_at=excluded.updated_at,review_message_ids=excluded.review_message_ids,
       keep_review=excluded.keep_review,source=excluded.source
     """, (uid, status, now(), ids, keep, src))
+    db.commit()
+
+
+def set_review_evidence(uid, dob, assets):
+    """Persist the minimum review payload needed to reconstruct a pending application."""
+    normalized = []
+    for asset in assets:
+        if asset.get("kind") not in ("photo", "document") or not asset.get("file_id"):
+            raise ValueError("Invalid review evidence asset")
+        normalized.append({"kind": asset["kind"], "file_id": asset["file_id"]})
+    if not dob or len(normalized) != 2:
+        raise ValueError("A review record requires DOB and exactly two identity images")
+    db.execute(
+        """INSERT INTO review_evidence(user_id,dob,assets,created_at) VALUES(?,?,?,?)
+           ON CONFLICT(user_id) DO UPDATE SET dob=excluded.dob,
+           assets=excluded.assets,created_at=excluded.created_at""",
+        (uid, dob, json.dumps(normalized), now()),
+    )
+    db.commit()
+
+
+def get_review_evidence(uid):
+    row = db.execute("SELECT dob,assets FROM review_evidence WHERE user_id=?", (uid,)).fetchone()
+    if not row:
+        return None
+    try:
+        assets = json.loads(row["assets"] or "[]")
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if len(assets) != 2 or any(
+        asset.get("kind") not in ("photo", "document") or not asset.get("file_id")
+        for asset in assets
+    ):
+        return None
+    return {"dob": row["dob"], "assets": assets}
+
+
+def clear_review_evidence(uid):
+    db.execute("DELETE FROM review_evidence WHERE user_id=?", (uid,))
     db.commit()
 
 
@@ -1136,6 +1179,53 @@ def claim_expiration_and_queue_cleanup(uid):
                 "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING",
                 (ADMIN_ID, message_id, f"review:{uid}", now(), now()),
             )
+        db.execute("DELETE FROM review_evidence WHERE user_id=?", (uid,))
+    return True
+
+
+async def restore_review_evidence(context, uid):
+    """Rebuild a pending applicant's review album after the admin chat was reset."""
+    row = get_user(uid)
+    if not row or row["status"] != "pending":
+        return False
+    try:
+        existing_ids = json.loads(row["review_message_ids"] or "[]")
+    except (TypeError, json.JSONDecodeError):
+        existing_ids = []
+    if existing_ids:
+        tracked = {
+            int(item["message_id"]) for item in db.execute(
+                "SELECT message_id FROM chat_messages WHERE chat_id=?", (ADMIN_ID,)
+            ).fetchall()
+        }
+        if all(int(mid) in tracked for mid in existing_ids):
+            return True
+    evidence = get_review_evidence(uid)
+    if not evidence:
+        return False
+    user = db.execute("SELECT first_name,last_name,username FROM user_profiles WHERE user_id=?", (uid,)).fetchone()
+    name = " ".join(part for part in (user["first_name"], user["last_name"]) if part) if user else "Unknown applicant"
+    username = "@" + user["username"] if user and user["username"] else "(no username)"
+    review_html = (
+        "<b>NEW APPLICATION · RESTORED</b>\n"
+        + escape(name) + "\n"
+        + escape(username) + "\n"
+        + "DOB · <code>" + escape(evidence["dob"]) + "</code>\n"
+        + "<i>Manual review only · authenticity and liveness are not verified.</i>"
+    )
+    caption, caption_entities = rich_content(review_html)
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}"),
+         InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
+    ])
+    message_ids = await send_review_album(
+        ADMIN_ID, evidence["assets"], caption, caption_entities, keyboard
+    )
+    db.execute(
+        "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=? AND status='pending'",
+        (json.dumps(message_ids), now(), uid),
+    )
+    db.commit()
     return True
 
 
@@ -1536,6 +1626,10 @@ async def admin_callback(q, context, action, parts):
         if not row or row["status"] != "pending":
             await edit_query(q, "<h2>APPLICATION UPDATED</h2><p>This application is no longer pending.</p>", reply_markup=admin_back())
             return
+        restored = await restore_review_evidence(context, applicant)
+        if not restored:
+            await edit_query(q, "<h2>REVIEW EVIDENCE UNAVAILABLE</h2><p>This pending application has no recoverable image archive. Do not approve or reject it without reviewing the original evidence.</p>", reply_markup=admin_back())
+            return
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{applicant}"),
              InlineKeyboardButton("Reject", callback_data=f"admin:reject:{applicant}")],
@@ -1559,6 +1653,7 @@ async def admin_callback(q, context, action, parts):
         keep = bool(row["keep_review"])
         if not keep:
             await delete_review_messages(context, applicant)
+            clear_review_evidence(applicant)
         audit(uid, applicant, status)
         if status == "approved":
             delivery = await send_invitation(context, applicant)
@@ -1757,11 +1852,13 @@ async def withdraw_application(context, uid):
         if not transition_user(uid, "pending", "new", review_ids):
             return "locked"
         await delete_review_messages(context, uid)
+        clear_review_evidence(uid)
         audit(uid, uid, "application_withdrawn")
     elif row and row["status"] == "submitting":
         if not transition_user(uid, "submitting", "new"):
             return "locked"
         audit(uid, uid, "submission_withdrawn")
+    clear_review_evidence(uid)
     clear_session(uid)
     return "withdrawn"
 
@@ -1980,6 +2077,7 @@ async def _revoke_account_locked(context, target_id, actor_id):
         # Revocation invalidates the applicant's in-progress verification data.
         # Reapplication also clears legacy sessions atomically at its state change.
         db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
+        db.execute("DELETE FROM review_evidence WHERE user_id=?", (target_id,))
         # A later revocation after a successful reapplication must generate a
         # fresh readiness notification rather than inheriting the old marker.
         db.execute("DELETE FROM settings WHERE key=?", (f"reapplication_ready_notified:{target_id}",))
@@ -2070,6 +2168,7 @@ async def ban_account(context, target_id, actor_id=ADMIN_ID):
             )
             # A permanent ban also invalidates any in-progress applicant payload.
             db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
+            db.execute("DELETE FROM review_evidence WHERE user_id=?", (target_id,))
         await delete_review_messages(context, target_id)
         invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target_id,)).fetchone()
         invite_revoked = invite is None
@@ -2119,6 +2218,7 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
                 (now(), target_id),
             )
             db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
+            db.execute("DELETE FROM review_evidence WHERE user_id=?", (target_id,))
             db.execute(
                 "INSERT INTO community_removal_tasks(user_id,attempts,last_error,created_at,next_attempt_at,action) "
                 "VALUES(?,0,NULL,?,?,'unban') ON CONFLICT(user_id) DO UPDATE SET "
@@ -2265,6 +2365,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
             [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}"),
              InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
         ])
+        set_review_evidence(uid, dob, (license_file, file_ref))
         review_ids.extend(await send_review_album(
             ADMIN_ID, (license_file, file_ref), caption, caption_entities, keyboard
         ))
@@ -2273,6 +2374,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
             # material rather than resurrecting the application.
             for mid in review_ids:
                 await delete_message_tracked(context, ADMIN_ID, mid, f"review:{uid}")
+            clear_review_evidence(uid)
             clear_session(uid)
             return
         clear_session(uid)
@@ -2288,6 +2390,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         for mid in review_ids:
             await delete_message_tracked(context, ADMIN_ID, mid, f"failed_submission:{uid}")
         transition_user(uid, "submitting", "new")
+        clear_review_evidence(uid)
         await edit_prompt(
             context, uid, payload,
             "<h2>SUBMISSION NOT SENT</h2><p>Your application was not recorded. Please try again later.</p>",

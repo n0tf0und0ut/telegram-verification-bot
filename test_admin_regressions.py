@@ -8,7 +8,7 @@ from telegram.error import TelegramError
 from bot import (
     ADMIN_ID, db, admin_menu, ban_account, get_session, get_status,
     admin_callback, record_profile, retry_community_removals, save_session, set_user, show_member_selector,
-    unban_account,
+    unban_account, set_review_evidence, get_review_evidence,
 )
 
 
@@ -142,6 +142,9 @@ class OwnerAndUnbanRegressionTests(unittest.IsolatedAsyncioTestCase):
         target = 881001
         set_user(target, "banned")
         save_session(target, "selfie", {"dob": "2000-01-01", "prompt_message_id": 44})
+        set_review_evidence(target, "01/02/2000", [
+            {"kind": "photo", "file_id": "license"}, {"kind": "photo", "file_id": "selfie"},
+        ])
 
         class FakeBot:
             async def unban_chat_member(self, chat_id, user_id, only_if_banned=True):
@@ -151,6 +154,7 @@ class OwnerAndUnbanRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result, True)
         self.assertEqual(get_status(target), "new")
         self.assertIsNone(get_session(target)[0])
+        self.assertIsNone(get_review_evidence(target))
         self.assertIsNone(db.execute(
             "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (target,)
         ).fetchone())
