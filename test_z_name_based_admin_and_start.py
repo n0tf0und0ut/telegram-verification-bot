@@ -586,7 +586,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         from bot import reset_private_chat
         applicant = 880033
         old_ids = [996, 997]
-        set_user(applicant, "pending", review_ids=old_ids)
+        set_user(applicant, "rejected", review_ids=old_ids)
         for message_id in old_ids:
             track_chat_message(ADMIN_ID, message_id)
 
