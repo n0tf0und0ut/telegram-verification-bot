@@ -1778,10 +1778,15 @@ async def admin_callback(q, context, action, parts):
             str(current_id) if isinstance(current_id, (str, int)) and str(current_id).isdigit()
             else None
         )
-        if message and registered_id and str(message_id) != registered_id:
+        tracked_message = False
+        if message_id:
+            tracked_message = bool(db.execute(
+                "SELECT 1 FROM chat_messages WHERE chat_id=? AND message_id=?",
+                (uid, int(message_id)),
+            ).fetchone())
+        if message and registered_id and str(message_id) != registered_id and tracked_message:
             await q.answer("This dashboard has been replaced. Open the current dashboard with /start.", show_alert=True)
-            if message_id:
-                await delete_message_tracked(context, uid, message_id, "stale_admin_dashboard")
+            await delete_message_tracked(context, uid, message_id, "stale_admin_dashboard")
             return
     await q.answer()
     if action == "home":
@@ -2295,11 +2300,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 if message and registered_id and str(message_id) == registered_id:
                     await edit_query(query, failure_text, reply_markup=admin_menu())
-                elif registered_id:
-                    await upsert_admin_dashboard(uid, failure_text, admin_menu())
                 else:
-                    # No reliable dashboard pointer: report the failure without
-                    # adding another button-bearing admin interface.
+                    # An error originating from a review album or stale callback
+                    # gets a plain notice, never a second button-bearing interface.
                     await send_ui_message(uid, failure_text)
             elif query.message:
                 await edit_query(query, failure_text, reply_markup=main_menu(uid))
