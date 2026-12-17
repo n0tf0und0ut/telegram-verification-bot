@@ -749,7 +749,10 @@ async def retry_community_removals(context, limit=50, only_user_id=None):
             except TelegramError as exc:
                 error = exc
 
-            if succeeded and invite_revoked and action == "unban" and current_status in ("unbanning", "revoked"):
+            if succeeded and invite_revoked and (
+                (action == "unban" and current_status in ("unbanning", "revoked"))
+                or (action == "direct_remove" and current_status == "unbanning")
+            ):
                 db.execute(
                     "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',keep_review=0,updated_at=?,source='unbanned' WHERE user_id=? AND status IN ('unbanning','revoked')",
                     (now(), uid),
@@ -2750,11 +2753,21 @@ async def handle_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE)
         # Persist the removal before calling Telegram. A transient API failure
         # must survive worker restarts and be retried by maintenance.
         action = "ban" if status == "banned" else "remove" if status == "revoked" else "direct_remove"
-        db.execute(
-            "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
-            "VALUES(?,0,?,? ,?) ON CONFLICT(user_id) DO NOTHING",
-            (user.id, now(), now(), action),
-        )
+        if status == "unbanning":
+            # The person is already in the channel despite an unban in progress.
+            # Remove them while leaving the account unbanned and eligible to restart.
+            db.execute(
+                "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
+                "VALUES(?,0,?,?,'direct_remove') ON CONFLICT(user_id) DO UPDATE SET "
+                "attempts=0,last_error=NULL,next_attempt_at=excluded.next_attempt_at,action='direct_remove'",
+                (user.id, now(), now()),
+            )
+        else:
+            db.execute(
+                "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
+                "VALUES(?,0,?,? ,?) ON CONFLICT(user_id) DO NOTHING",
+                (user.id, now(), now(), action),
+            )
         db.commit()
     await retry_community_removals(context, limit=1, only_user_id=user.id)
 
