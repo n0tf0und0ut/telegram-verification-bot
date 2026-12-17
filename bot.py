@@ -1248,11 +1248,23 @@ async def begin_verification(q, uid):
             ).fetchone()
             if cleanup_pending:
                 outcome = "cleanup_pending"
-            elif not transition_user(uid, "revoked", "new"):
-                outcome = "status_changed"
             else:
-                audit(uid, uid, "revocation_reapplication_started")
-                status = "new"
+                # Atomically release the revoked state and discard any session
+                # left by older bot versions. A reapplication is always fresh,
+                # including for accounts revoked before this cleanup existed.
+                with db.transaction():
+                    cursor = db.execute(
+                        "UPDATE users SET status='new',dob=NULL,updated_at=? "
+                        "WHERE user_id=? AND status='revoked'",
+                        (now(), uid),
+                    )
+                    if cursor.rowcount == 1:
+                        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                if cursor.rowcount != 1:
+                    outcome = "status_changed"
+                else:
+                    audit(uid, uid, "revocation_reapplication_started")
+                    status = "new"
 
         if outcome == "started":
             if status in ("pending", "submitting", "approved", "rejected", "banned", "unbanning"):
