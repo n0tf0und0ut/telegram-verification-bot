@@ -1129,7 +1129,18 @@ async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
                 ) from None
             try:
                 await delete_message_api_tracked(chat_id, int(existing), f"ui:{uid}:{purpose}")
-            except TelegramError:
+            except TelegramError as exc:
+                if "48 hours" in str(exc).lower() or "48-hour" in str(exc).lower():
+                    # Telegram's deletion window has elapsed. Reuse the known
+                    # bot-owned message as the replacement instead of creating
+                    # a second visible interface.
+                    await edit_ui_message(chat_id, int(existing), html, reply_markup)
+                    with db.transaction():
+                        db.execute(
+                            "DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+                            (chat_id, int(existing)),
+                        )
+                    return int(existing)
                 # Do not create a replacement while the previous interface is
                 # still visible. Its keyboard is disabled and deletion is queued.
                 raise TelegramError(
