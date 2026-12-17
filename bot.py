@@ -481,6 +481,14 @@ def record_profile(user):
     db.commit()
 
 
+def has_interacted_with_bot(uid):
+    """A persisted Telegram profile is created only from a real user update or member event."""
+    return db.execute(
+        "SELECT 1 FROM user_profiles WHERE user_id=?",
+        (uid,),
+    ).fetchone() is not None
+
+
 def member_label(uid):
     row = db.execute("SELECT first_name,last_name,username FROM user_profiles WHERE user_id=?", (uid,)).fetchone()
     if not row:
@@ -2125,6 +2133,11 @@ async def select_member(q, context, action, target, page=0):
         return
     status = get_status(target)
     label = member_label(target)
+    if action == "ban" and not has_interacted_with_bot(target):
+        await edit_query(q, "<h2>ACCOUNT NOT KNOWN</h2><p>A person must first interact with the bot or submit a community join request before they can be banned.</p>",
+                         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back to people", callback_data=f"admin:members:ban:{page}")],
+                                                             [InlineKeyboardButton("Dashboard", callback_data="admin:home")]]))
+        return
     if action == "unban" and status != "banned":
         await edit_query(q, "<h2>NO LONGER BANNED</h2><p>This account is not in the banned list.</p>",
                          reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="admin:unban")],
@@ -2320,6 +2333,9 @@ async def admin_callback(q, context, action, parts):
             await edit_query(q, "<h2>INVALID TARGET</h2><p>This account cannot be moderated from this control.</p>", reply_markup=admin_menu())
             return
         is_ban = action == "ban_target"
+        if is_ban and not has_interacted_with_bot(target):
+            await edit_query(q, "<h2>ACCOUNT NOT KNOWN</h2><p>This person has never interacted with the bot. No ban was applied.</p>", reply_markup=admin_menu())
+            return
         stage = "admin_ban_confirm" if is_ban else "admin_revoke_confirm"
         confirm = "ban_confirm" if is_ban else "revoke_confirm"
         cancel = "ban_cancel" if is_ban else "revoke_cancel"
@@ -2367,7 +2383,8 @@ async def admin_callback(q, context, action, parts):
         except (IndexError, TypeError, ValueError):
             target = pending_target = 0
         if (stage != "admin_ban_confirm" or target <= 0 or target != pending_target
-                or target == ADMIN_ID or get_status(target) != payload.get("target_status")):
+                or target == ADMIN_ID or get_status(target) != payload.get("target_status")
+                or not has_interacted_with_bot(target)):
             clear_session(uid)
             await edit_query(q, "<h2>INVALID BAN TARGET</h2><p>The owner account is protected and cannot be banned.</p>", reply_markup=admin_menu())
             return
@@ -2882,6 +2899,8 @@ async def ban_account(context, target_id, actor_id=ADMIN_ID):
     if target_id <= 0 or target_id == ADMIN_ID:
         raise ValueError("Invalid ban target.")
     async with account_action_lock():
+        if not has_interacted_with_bot(target_id):
+            raise ValueError("Cannot ban an account that has never interacted with the bot.")
         previous_status = get_status(target_id)
         if previous_status != "banned":
             db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:banned",))
