@@ -6,8 +6,8 @@ from unittest.mock import AsyncMock, patch
 # test_persistence.py initializes the shared isolated SQLite database first.
 from bot import (
     ADMIN_ID, db, record_profile, track_chat_message, set_setting,
-    get_setting, save_session, get_session, set_user, member_label,
-    show_member_selector, reset_private_chat, start,
+    get_setting, save_session, get_session, set_user, get_status, member_label,
+    show_member_selector, reset_private_chat, start, main_menu, begin_verification,
 )
 
 
@@ -35,6 +35,35 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(button.callback_data == f"admin:select:revoke:{target}:0" for button in buttons))
         self.assertNotIn(str(target), " ".join(button.text for button in buttons))
         self.assertEqual(member_label(target), "Ada Lovelace · @ada_l")
+
+    async def test_revoked_user_gets_reapply_button_and_can_start_after_cleanup(self):
+        uid = 880005
+        set_user(uid, "revoked")
+        menu = main_menu(uid)
+        buttons = [button for row in menu.inline_keyboard for button in row]
+        self.assertTrue(any(button.text == "Reapply for verification" and button.callback_data == "user:start" for button in buttons))
+
+        db.execute(
+            "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) VALUES(?,0,'now','now','remove')",
+            (uid,),
+        )
+        db.commit()
+        query = SimpleNamespace(
+            message=SimpleNamespace(chat=SimpleNamespace(id=uid), message_id=910),
+            answer=AsyncMock(),
+        )
+        with patch("bot.edit_query", new=AsyncMock()) as edit:
+            await begin_verification(query, uid)
+        self.assertEqual(get_status(uid), "revoked")
+        self.assertIn("REAPPLICATION NOT READY", edit.await_args.args[1])
+
+        db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
+        db.commit()
+        with patch("bot.edit_query", new=AsyncMock()) as edit:
+            await begin_verification(query, uid)
+        self.assertEqual(get_status(uid), "new")
+        self.assertEqual(get_session(uid)[0], "consent")
+        self.assertIn("Before you begin", edit.await_args.args[1])
 
     async def test_start_reset_deletes_command_and_every_tracked_private_message(self):
         uid = 880002
