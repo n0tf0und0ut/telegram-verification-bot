@@ -117,6 +117,32 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await notify_reapplication_ready(SimpleNamespace(), uid))
             send.assert_awaited_once()
 
+    async def test_reapplication_is_blocked_until_old_review_media_is_cleared(self):
+        uid = 880016
+        set_user(uid, "revoked", review_ids=[921])
+        db.execute(
+            "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) VALUES(?,?,?,?,?)",
+            (ADMIN_ID, 921, f"review:{uid}", "now", "now"),
+        )
+        db.commit()
+        query = SimpleNamespace(
+            message=SimpleNamespace(chat=SimpleNamespace(id=uid), message_id=922),
+            answer=AsyncMock(),
+        )
+        with patch("bot.edit_query", new=AsyncMock()) as edit:
+            await begin_verification(query, uid)
+        self.assertEqual(get_status(uid), "revoked")
+        self.assertIn("REAPPLICATION NOT READY", edit.await_args.args[1])
+        self.assertEqual(get_session(uid)[0], None)
+
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (ADMIN_ID, 921))
+        db.commit()
+        set_user(uid, "revoked", review_ids=[])
+        with patch("bot.edit_query", new=AsyncMock()) as edit:
+            await begin_verification(query, uid)
+        self.assertEqual(get_status(uid), "new")
+        self.assertEqual(get_session(uid)[0], "consent")
+
     async def test_reapplication_notice_is_not_sent_to_permanently_banned_user(self):
         uid = 880015
         set_user(uid, "banned")
