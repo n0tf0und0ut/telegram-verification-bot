@@ -815,6 +815,30 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
             (chat_id, message_id),
         ).fetchone())
 
+    async def test_review_deletion_upgrades_existing_generic_retry_reason(self):
+        from bot import enqueue_deletion, delete_message_tracked
+        chat_id, message_id, applicant = 10003, 987657, 700099
+        track_chat_message(chat_id, message_id)
+        enqueue_deletion(chat_id, message_id, "start_chat_reset")
+
+        class FailingBot:
+            async def delete_message(self, **kwargs):
+                raise TelegramError("temporary network failure")
+
+        result = await delete_message_tracked(
+            SimpleNamespace(bot=FailingBot()), chat_id, message_id, f"review:{applicant}"
+        )
+        self.assertFalse(result)
+        task = db.execute(
+            "SELECT reason FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone()
+        self.assertEqual(task["reason"], f"review:{applicant}")
+        db.execute("DELETE FROM deletion_tasks WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        db.execute("DELETE FROM chat_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        db.commit()
+
+
     async def test_already_missing_message_clears_tracking_without_retry(self):
         chat_id, message_id = 10002, 987656
         track_chat_message(chat_id, message_id)
