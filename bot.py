@@ -1617,7 +1617,7 @@ async def select_member(q, context, action, target, page=0):
         stage = "admin_ban_confirm" if is_ban else "admin_revoke_confirm"
         confirm = "ban_confirm" if is_ban else "revoke_confirm"
         cancel = "ban_cancel" if is_ban else "revoke_cancel"
-        save_session(q.from_user.id, stage, {"target_id": target, "target_name": label, "return_page": page})
+        save_session(q.from_user.id, stage, {"target_id": target, "target_name": label, "target_status": status, "return_page": page})
         verb = "PERMANENT BAN" if is_ban else "ACCESS REVOCATION"
         consequence = ("This permanently blocks the account until explicitly unbanned."
                        if is_ban else "This revokes authorization, invalidates its invitation where possible, and attempts community removal.")
