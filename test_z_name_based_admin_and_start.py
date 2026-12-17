@@ -20,7 +20,8 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM community_removal_tasks WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM invite_links WHERE user_id BETWEEN 880000 AND 880099")
         db.execute("DELETE FROM audit_events WHERE target_id BETWEEN 880000 AND 880099")
-        db.execute("DELETE FROM settings WHERE key LIKE 'reapplication_ready_notified:8800%'")
+        notification_prefix = "reapplication_ready_notified:8800"
+        db.execute("DELETE FROM settings WHERE substr(key,1,?)=?", (len(notification_prefix), notification_prefix))
         db.commit()
 
     async def test_member_selector_displays_names_not_numeric_ids(self):
@@ -46,7 +47,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         set_user(uid, "revoked")
         menu = main_menu(uid)
         buttons = [button for row in menu.inline_keyboard for button in row]
-        self.assertTrue(any(button.text == "Reapply for verification" and button.callback_data == "user:start" for button in buttons))
+        self.assertFalse(any(button.text == "Reapply for verification" for button in buttons))
 
         db.execute(
             "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) VALUES(?,0,'now','now','remove')",
@@ -66,6 +67,8 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
 
         db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
         db.commit()
+        ready_buttons = [button for row in main_menu(uid).inline_keyboard for button in row]
+        self.assertTrue(any(button.text == "Reapply for verification" and button.callback_data == "user:start" for button in ready_buttons))
         with patch("bot.edit_query", new=AsyncMock()) as edit:
             await begin_verification(query, uid)
         self.assertEqual(get_status(uid), "new")
