@@ -696,6 +696,33 @@ class AsyncPrivacyWorkflowTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
         db.commit()
 
+    async def test_stale_submission_with_saved_album_ids_reports_missing_evidence(self):
+        user_id = 700010
+        album_ids = [81011, 81012]
+        set_user(user_id, "submitting", album_ids)
+        db.execute(
+            "UPDATE users SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?",
+            (user_id,),
+        )
+        db.commit()
+
+        with patch("bot.send_ui_message", AsyncMock()) as alert:
+            await expire_pending_applications(SimpleNamespace(bot=SimpleNamespace()))
+
+        self.assertEqual(get_status(user_id), "pending")
+        row = db.execute(
+            "SELECT review_message_ids FROM users WHERE user_id=?", (user_id,)
+        ).fetchone()
+        self.assertEqual(json.loads(row["review_message_ids"]), album_ids)
+        self.assertIn("database evidence record is missing", alert.await_args.args[1])
+        self.assertEqual(db.execute(
+            "SELECT COUNT(*) n FROM deletion_tasks WHERE reason=?", (f"review:{user_id}",)
+        ).fetchone()["n"], 0)
+
+        db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+        db.commit()
+
     async def test_failed_message_deletion_is_retried_and_cleared(self):
         chat_id, message_id = 10002, 987655
 
