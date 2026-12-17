@@ -2512,6 +2512,37 @@ class ApplicantStatusNotificationTests(unittest.IsolatedAsyncioTestCase):
             db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
 
+    async def test_never_applied_dashboard_is_explicit_and_offers_start(self):
+        from bot import send_home
+        uid = 799997108
+        set_user(uid, "new")
+        message = SimpleNamespace(chat=SimpleNamespace(id=uid))
+        with patch("bot.upsert_ui_message", new=AsyncMock()) as upsert:
+            await send_home(message, uid)
+        self.assertIn("VERIFICATION NOT STARTED", upsert.await_args.args[3])
+        self.assertIn("have not submitted", upsert.await_args.args[3])
+        labels = [button.text for row in upsert.await_args.kwargs["reply_markup"].inline_keyboard for button in row]
+        self.assertIn("Start verification", labels)
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_applicant_dashboard_distinguishes_expired_and_in_progress(self):
+        from bot import send_home
+        message = SimpleNamespace(chat=SimpleNamespace(id=799997109))
+        expired_uid = 799997109
+        active_uid = 799997110
+        set_user(expired_uid, "expired")
+        set_user(active_uid, "new")
+        save_session(active_uid, "license", {"prompt_message_id": 1401})
+        with patch("bot.upsert_ui_message", new=AsyncMock()) as upsert:
+            await send_home(message, expired_uid)
+            self.assertIn("APPLICATION EXPIRED", upsert.await_args.args[3])
+            await send_home(SimpleNamespace(chat=SimpleNamespace(id=active_uid)), active_uid)
+            self.assertIn("VERIFICATION IN PROGRESS", upsert.await_args.args[3])
+        db.execute("DELETE FROM users WHERE user_id IN (?,?)", (expired_uid, active_uid))
+        db.execute("DELETE FROM sessions WHERE user_id IN (?,?)", (expired_uid, active_uid))
+        db.commit()
+
     async def test_status_notification_deletes_old_dashboard_before_sending_replacement(self):
         uid = 799997106
         old_id, new_id = 1301, 1302
