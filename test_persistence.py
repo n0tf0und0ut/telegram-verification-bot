@@ -1353,6 +1353,15 @@ class CallbackBehaviorMatrixTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         db.commit()
 
+    def test_ensure_user_never_overwrites_existing_ban_or_decision(self):
+        from bot import ensure_user
+        uid = 799992399
+        set_user(uid, "banned", [])
+        ensure_user(uid)
+        self.assertEqual(get_status(uid), "banned")
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
     def test_compare_and_set_rejects_duplicate_or_stale_transitions(self):
         uid = 799992201
         set_user(uid, "pending", [99101])
