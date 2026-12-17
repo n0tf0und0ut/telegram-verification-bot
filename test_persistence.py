@@ -1156,6 +1156,100 @@ class ApplicantUploadFlowTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
         db.commit()
 
+    async def test_post_submit_prompt_failure_does_not_rollback_pending_application(self):
+        uid = 799992304
+        set_user(uid, "new", [])
+        save_session(uid, "selfie", {
+            "dob": "01/01/2000",
+            "license_file": {"kind": "photo", "file_id": "license-file"},
+        })
+        deletion = AsyncMock()
+        with patch("bot.delete_message_tracked", deletion), \
+             patch("bot.send_review_album", new=AsyncMock(return_value=[7361, 7362])), \
+             patch("bot.edit_prompt", new=AsyncMock(side_effect=TelegramError("prompt edit failed"))), \
+             patch("bot.upsert_ui_message", new=AsyncMock()) as fallback:
+            await process_upload(
+                self.update(uid, 7363),
+                SimpleNamespace(bot=SimpleNamespace()),
+                {"kind": "photo", "file_id": "selfie-file"},
+            )
+        self.assertEqual(get_status(uid), "pending")
+        self.assertEqual(json.loads(get_user(uid)["review_message_ids"]), [7361, 7362])
+        self.assertIsNotNone(get_review_evidence(uid))
+        self.assertEqual(deletion.await_count, 1)  # only the applicant's upload
+        fallback.assert_awaited_once()
+        db.execute("DELETE FROM review_evidence WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_cancel_waits_for_final_upload_and_cannot_claim_it_was_cancelled(self):
+        uid = 799992305
+        set_user(uid, "new", [])
+        save_session(uid, "selfie", {
+            "dob": "01/01/2000",
+            "license_file": {"kind": "photo", "file_id": "license-file"},
+        })
+        upload_started = asyncio.Event()
+        finish_upload = asyncio.Event()
+
+        async def blocked_album(*args, **kwargs):
+            upload_started.set()
+            await finish_upload.wait()
+            return [7371, 7372]
+
+        query = SimpleNamespace(
+            data="user:cancel",
+            from_user=SimpleNamespace(id=uid),
+            message=SimpleNamespace(message_id=7373, chat=SimpleNamespace(id=uid)),
+            answer=AsyncMock(),
+        )
+        with patch("bot.delete_message_tracked", new=AsyncMock()), \
+             patch("bot.send_review_album", new=AsyncMock(side_effect=blocked_album)), \
+             patch("bot.edit_prompt", new=AsyncMock()), \
+             patch("bot.edit_query", new=AsyncMock()) as edit:
+            upload = asyncio.create_task(process_upload(
+                self.update(uid, 7374),
+                SimpleNamespace(bot=SimpleNamespace()),
+                {"kind": "photo", "file_id": "selfie-file"},
+            ))
+            await upload_started.wait()
+            cancel = asyncio.create_task(callback_router(
+                SimpleNamespace(callback_query=query), SimpleNamespace(bot=SimpleNamespace())
+            ))
+            await asyncio.sleep(0)
+            finish_upload.set()
+            await asyncio.gather(upload, cancel)
+
+        self.assertEqual(get_status(uid), "pending")
+        self.assertEqual(json.loads(get_user(uid)["review_message_ids"]), [7371, 7372])
+        self.assertIsNotNone(get_review_evidence(uid))
+        self.assertIn("REQUEST ALREADY RECORDED", edit.await_args.args[1])
+        db.execute("DELETE FROM review_evidence WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+        db.commit()
+
+    async def test_submission_recovery_rechecks_state_after_waiting_for_live_upload(self):
+        from bot import submission_lock
+        uid = 799992306
+        album_ids = [7381, 7382]
+        set_user(uid, "submitting", album_ids)
+        db.execute(
+            "UPDATE users SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?",
+            (uid,),
+        )
+        db.commit()
+        async with submission_lock(uid):
+            recovery = asyncio.create_task(expire_pending_applications(SimpleNamespace(bot=SimpleNamespace())))
+            await asyncio.sleep(0)
+            self.assertTrue(transition_user(uid, "submitting", "pending", album_ids))
+        await recovery
+        self.assertEqual(get_status(uid), "pending")
+        self.assertEqual(json.loads(get_user(uid)["review_message_ids"]), album_ids)
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+        db.commit()
+
     async def test_duplicate_final_upload_cannot_create_second_review_album(self):
         uid = 799992301
         set_user(uid, "pending", [7201, 7202])
