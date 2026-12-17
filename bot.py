@@ -560,6 +560,39 @@ def audit(actor_id, target_id, event, detail=None):
     db.commit()
 
 
+async def notify_reapplication_ready(context, uid):
+    """Notify a revoked user once, but only after every removal artifact is gone."""
+    if get_status(uid) != "revoked":
+        return False
+    pending = db.execute(
+        "SELECT 1 FROM community_removal_tasks WHERE user_id=? UNION ALL "
+        "SELECT 1 FROM invite_links WHERE user_id=? LIMIT 1", (uid, uid)
+    ).fetchone()
+    if pending:
+        return False
+    already_notified = db.execute(
+        "SELECT 1 FROM audit_events WHERE target_id=? AND event='reapplication_ready_notified' LIMIT 1",
+        (uid,),
+    ).fetchone()
+    if already_notified:
+        return False
+    markup = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Reapply for verification", callback_data="user:start")
+    ]])
+    try:
+        await send_ui_message(
+            uid,
+            "<h2>YOU CAN REAPPLY</h2>"
+            "<p>Your previous access removal is complete. You may now submit a fresh verification application.</p>",
+            reply_markup=markup,
+        )
+    except TelegramError as exc:
+        log.warning("Could not notify revoked user %s that reapplication is ready: %s", uid, type(exc).__name__)
+        return False
+    audit(ADMIN_ID, uid, "reapplication_ready_notified")
+    return True
+
+
 def enqueue_deletion(chat_id, message_id, reason):
     db.execute("""INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at)
                   VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING""",
@@ -655,6 +688,18 @@ async def retry_community_removals(context, limit=50):
                 )
                 log.error("%s cleanup for %s remains queued; retry %s/%s scheduled.", action, uid, attempts, MAX_DELETION_ATTEMPTS)
             db.commit()
+
+    # Sweep eligible revoked users as well as the task just retried. This also
+    # catches successful cleanup after a restart and retries failed notifications.
+    ready_users = db.execute(
+        "SELECT u.user_id FROM users u "
+        "WHERE u.status='revoked' "
+        "AND NOT EXISTS (SELECT 1 FROM community_removal_tasks t WHERE t.user_id=u.user_id) "
+        "AND NOT EXISTS (SELECT 1 FROM invite_links i WHERE i.user_id=u.user_id)"
+    ).fetchall()
+    for ready in ready_users:
+        await notify_reapplication_ready(context, ready["user_id"])
+
 
 async def retry_deletions(context, limit=100):
     rows = db.execute(
@@ -1959,6 +2004,8 @@ async def _revoke_account_locked(context, target_id, actor_id):
         "access_revoked",
         f"removed={removed};invite_revoked={invite_revoked}",
     )
+    if removed and invite_revoked:
+        await notify_reapplication_ready(context, target_id)
     return {
         "status": "revoked",
         "removed": removed,
