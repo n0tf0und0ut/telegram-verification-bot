@@ -13,8 +13,8 @@ The deep link opens the bot directly at the consent screen. The interface uses r
 1. Review the age requirement and submission requirements.
 2. Tap **Continue**.
 3. Select the birth year, month, and day using inline buttons; no date typing is required.
-4. Upload the front of the driver's license.
-5. Upload a selfie.
+4. Tap the attachment icon (📎), select Gallery or Photos, and upload a clear photo of the front of your ID.
+5. Tap the attachment icon (📎), select Gallery or Photos, and upload a clear selfie showing your face.
 6. Receive a private status update after manual review.
 7. If approved, the existing status message is edited in place to show the 24-hour invitation, and a separate short Telegram message alerts the applicant.
 

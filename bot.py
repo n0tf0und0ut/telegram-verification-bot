@@ -1904,9 +1904,9 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             page = int(payload.get("year_page", 2))
             await edit_query(q, dob_day_text(year, month), reply_markup=dob_day_markup(year, month, page))
         elif stage == "license":
-            await edit_query(q, "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>Send a clear image of the front of your driver's license.</p>", reply_markup=cancel_button())
+            await edit_query(q, "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>Tap the attachment icon (📎), select Gallery or Photos, and upload a clear photo of the front of your ID.</p>", reply_markup=cancel_button())
         elif stage == "selfie":
-            await edit_query(q, "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>Send a clear, recent selfie with your face fully visible.</p>", reply_markup=cancel_button())
+            await edit_query(q, "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>Tap the attachment icon (📎), select Gallery or Photos, and upload a clear selfie showing your face.</p>", reply_markup=cancel_button())
         else:
             await edit_query(q, "<h2>NO ACTIVE SESSION</h2><p>Start a new verification from the main screen.</p>", reply_markup=main_menu(uid))
     elif action == "consent":
@@ -1984,7 +1984,7 @@ async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         payload["dob"] = dob_text
         await edit_query(q,
             "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>"
-            "Send a clear image of the <b>front</b> of your license. "
+            "Tap the attachment icon (📎), select Gallery or Photos, and upload a clear photo of the front of your ID. "
             "The date of birth and ID photo must be readable.</p>",
             reply_markup=cancel_button())
         save_session(uid, "license", payload)
@@ -2321,7 +2321,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
         await edit_prompt(
             context, uid, payload,
             "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>"
-            "Send a clear, recent selfie with your face fully visible. "
+            "Tap the attachment icon (📎), select Gallery or Photos, and upload a clear selfie showing your face. "
             "</p><footer>Send as a photo or image file to preserve original quality.</footer>",
             cancel_button())
         save_session(uid, "selfie", payload)
