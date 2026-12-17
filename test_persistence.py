@@ -1933,6 +1933,43 @@ class AdminRevocationConfirmationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(get_session(ADMIN_ID)[0])
         query.answer.assert_awaited_once()
 
+    async def test_revoke_confirmation_runs_full_removal_and_reapplication_ready_flow(self):
+        target = 799995005
+        record_profile(SimpleNamespace(id=target, first_name="Revoked", last_name="Member", username="revokedmember"))
+        set_user(target, "approved", [])
+        save_session(ADMIN_ID, "admin_revoke_confirm", {"target_id": target, "target_status": "approved"})
+        update, query = self.make_update(f"admin:revoke_confirm:{target}")
+
+        class FakeBot:
+            def __init__(self):
+                self.banned = []
+                self.unbanned = []
+            async def ban_chat_member(self, chat_id, uid):
+                self.banned.append((chat_id, uid))
+            async def unban_chat_member(self, chat_id, uid, only_if_banned=True):
+                self.unbanned.append((chat_id, uid, only_if_banned))
+
+        fake = FakeBot()
+        with patch("bot.delete_review_messages", new=AsyncMock()), \
+             patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 1601})) as notify, \
+             patch("bot.telegram_api", new=AsyncMock(return_value=True)):
+            await callback_router(update, SimpleNamespace(bot=fake))
+
+        self.assertEqual(fake.banned, [(CHANNEL_ID, target)])
+        self.assertEqual(fake.unbanned, [(CHANNEL_ID, target, True)])
+        self.assertEqual(get_status(target), "revoked")
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (target,)
+        ).fetchone())
+        self.assertIsNotNone(get_setting(f"reapplication_ready_notified:{target}"))
+        notify.assert_awaited_once()
+        self.assertIn("YOU CAN REAPPLY", notify.await_args.args[1])
+        self.assertIsNone(get_session(ADMIN_ID)[0])
+        db.execute("DELETE FROM users WHERE user_id=?", (target,))
+        db.execute("DELETE FROM user_profiles WHERE user_id=?", (target,))
+        db.execute("DELETE FROM settings WHERE key=?", (f"reapplication_ready_notified:{target}",))
+        db.commit()
+
     async def test_revoke_confirmation_rejects_mismatched_target(self):
         save_session(ADMIN_ID, "admin_revoke_confirm", {"target_id": 799995002})
         update, _ = self.make_update("admin:revoke_confirm:799995003")
@@ -2041,6 +2078,31 @@ class PermanentBanAndAdminControlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ban.await_args.kwargs["actor_id"], ADMIN_ID)
         self.assertIsNone(get_session(ADMIN_ID)[0])
         query.answer.assert_awaited_once()
+
+    async def test_ban_account_rejects_unknown_id_without_changing_state_or_calling_telegram(self):
+        target = 799996013
+        class FakeBot:
+            async def ban_chat_member(self, chat_id, uid):
+                raise AssertionError("Telegram must not be called for an unknown account")
+        with self.assertRaisesRegex(ValueError, "never interacted"):
+            await ban_account(SimpleNamespace(bot=FakeBot()), target)
+        self.assertEqual(get_status(target), "new")
+        self.assertIsNone(get_user(target))
+        self.assertIsNone(db.execute(
+            "SELECT user_id FROM community_removal_tasks WHERE user_id=?", (target,)
+        ).fetchone())
+
+    async def test_forged_ban_target_callback_cannot_create_confirmation_for_unknown_id(self):
+        target = 799996014
+        update, query = self.make_update(f"admin:ban_target:{target}")
+        with patch("bot.edit_query", new=AsyncMock()) as edit, \
+             patch("bot.ban_account", new=AsyncMock()) as ban, \
+             patch("bot.telegram_api", new=AsyncMock(return_value=True)):
+            await callback_router(update, SimpleNamespace())
+        ban.assert_not_awaited()
+        self.assertIsNone(get_session(ADMIN_ID)[0])
+        self.assertEqual(get_status(target), "new")
+        self.assertIn("ACCOUNT NOT KNOWN", edit.await_args.args[1])
 
     async def test_ban_confirmation_rejects_mismatched_target_and_replay(self):
         target = 799996002
