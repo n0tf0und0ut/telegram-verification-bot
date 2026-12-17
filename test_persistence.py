@@ -1202,6 +1202,38 @@ class DeletionRetryPolicyTests(unittest.IsolatedAsyncioTestCase):
         db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
         db.commit()
 
+    async def test_manual_review_deletion_ack_clears_reapplication_blocker(self):
+        applicant, message_id = 700009, 99203
+        set_user(applicant, "revoked", [message_id])
+        enqueue_deletion(ADMIN_ID, message_id, f"review:{applicant}")
+        task = db.execute(
+            "SELECT id FROM deletion_tasks WHERE chat_id=? AND message_id=?",
+            (ADMIN_ID, message_id),
+        ).fetchone()
+        query = SimpleNamespace(
+            data=f"admin:cleanup_ack:{task['id']}",
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(
+                message_id=99204,
+                chat=SimpleNamespace(id=ADMIN_ID),
+            ),
+            answer=AsyncMock(),
+        )
+        with patch("bot.edit_query", AsyncMock()):
+            await callback_router(
+                SimpleNamespace(callback_query=query),
+                SimpleNamespace(bot=SimpleNamespace()),
+            )
+        row = db.execute(
+            "SELECT review_message_ids FROM users WHERE user_id=?", (applicant,)
+        ).fetchone()
+        self.assertEqual(json.loads(row["review_message_ids"]), [])
+        self.assertIsNone(db.execute(
+            "SELECT id FROM deletion_tasks WHERE id=?", (task["id"],)
+        ).fetchone())
+        db.execute("DELETE FROM users WHERE user_id=?", (applicant,))
+        db.commit()
+
     async def test_admin_cleanup_explicitly_requeues_exhausted_tasks(self):
         chat_id, message_id = 10001, 99202
         enqueue_deletion(chat_id, message_id, "manual-retry-test")
