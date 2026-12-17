@@ -1356,6 +1356,8 @@ def main_menu(uid):
         return admin_menu()
     status = get_status(uid)
     stage, _ = get_session(uid)
+    if status in ("banned", "unbanning"):
+        return InlineKeyboardMarkup([])
     buttons = []
     if status in ("new", "expired") or (status == "revoked" and not reapplication_cleanup_pending(uid)):
         buttons.append([InlineKeyboardButton(
