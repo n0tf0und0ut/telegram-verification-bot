@@ -604,5 +604,40 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
             ).fetchone())
 
 
+    async def test_unregistered_legacy_dashboard_callback_is_rejected(self):
+        from bot import admin_callback
+        stale_id = 999
+        track_chat_message(ADMIN_ID, stale_id)
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID),
+            message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID), message_id=stale_id),
+            answer=AsyncMock(),
+        )
+        context = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock(return_value=True)))
+        with patch("bot.show_pending", new=AsyncMock()) as pending, \
+             patch("bot.telegram_api", new=AsyncMock(return_value=True)) as api:
+            await admin_callback(query, context, "pending", ["admin", "pending", "0"])
+        pending.assert_not_awaited()
+        query.answer.assert_awaited_once()
+        self.assertTrue(query.answer.await_args.kwargs.get("show_alert"))
+        self.assertIn("no longer active", query.answer.await_args.args[0])
+        api.assert_awaited_once()
+        context.bot.delete_message.assert_awaited_once_with(chat_id=ADMIN_ID, message_id=stale_id)
+
+    async def test_concurrent_dashboard_triggers_create_only_one_message(self):
+        from bot import upsert_admin_dashboard
+        set_setting("admin_dashboard_cleanup_v1", "done")
+        with patch("bot.send_ui_message", new=AsyncMock(return_value={"message_id": 1000})) as send, \
+             patch("bot.edit_ui_message", new=AsyncMock()) as edit:
+            results = await asyncio.gather(
+                upsert_admin_dashboard(ADMIN_ID, "Dashboard A", main_menu(ADMIN_ID)),
+                upsert_admin_dashboard(ADMIN_ID, "Dashboard B", main_menu(ADMIN_ID)),
+            )
+        self.assertEqual(results, [1000, 1000])
+        send.assert_awaited_once()
+        edit.assert_awaited_once()
+        self.assertEqual(get_setting(f"ui_message:{ADMIN_ID}:home"), "1000")
+
+
 if __name__ == "__main__":
     unittest.main()
