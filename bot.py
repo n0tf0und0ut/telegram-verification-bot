@@ -895,6 +895,10 @@ async def retry_deletions(context, limit=100):
         try:
             await context.bot.delete_message(chat_id=row["chat_id"], message_id=row["message_id"])
             db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+            db.execute(
+                "DELETE FROM chat_messages WHERE chat_id=? AND message_id=?",
+                (row["chat_id"], row["message_id"]),
+            )
             if row["reason"].startswith("review:"):
                 try:
                     applicant = int(row["reason"].split(":", 1)[1])
@@ -908,6 +912,10 @@ async def retry_deletions(context, limit=100):
         except BadRequest as exc:
             if "message to delete not found" in str(exc).lower() or "message not found" in str(exc).lower():
                 db.execute("DELETE FROM deletion_tasks WHERE id=?", (row["id"],))
+                db.execute(
+                    "DELETE FROM chat_messages WHERE chat_id=? AND message_id=?",
+                    (row["chat_id"], row["message_id"]),
+                )
                 if row["reason"].startswith("review:"):
                     try:
                         applicant = int(row["reason"].split(":", 1)[1])
