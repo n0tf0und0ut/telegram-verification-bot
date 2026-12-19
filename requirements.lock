@@ -9,3 +9,4 @@ psycopg==3.3.10
 psycopg-binary==3.3.10
 python-telegram-bot==22.8
 typing_extensions==4.16.0
+cryptography==50.0.0

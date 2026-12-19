@@ -2,33 +2,51 @@ import asyncio
 import calendar
 import json
 import logging
-from html import escape
-from html.parser import HTMLParser
 import os
 import re
-import sqlite3
-import httpx
-from datetime import date, datetime, timedelta, timezone
+import sys
+from datetime import datetime, timedelta, timezone
+from functools import partial
+from html import escape
 
+import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.ext import Defaults
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
-    Application, CallbackQueryHandler, ChatJoinRequestHandler, ChatMemberHandler,
-    CommandHandler, ContextTypes, MessageHandler, filters,
+    Application,
+    CallbackQueryHandler,
+    ChatJoinRequestHandler,
+    ChatMemberHandler,
+    CommandHandler,
+    ContextTypes,
+    Defaults,
+    MessageHandler,
+    filters,
 )
-from age_check import DEFAULT_COMMUNITY_TIMEZONE, community_today, parse_dob_and_age, session_dob_is_eligible
-from admission import direct_membership_decision, join_request_decision
 
-TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_ID = int(os.environ["ADMIN_ID"])
-CHANNEL_ID = int(os.environ["CHANNEL_ID"])
-COMMUNITY_TIMEZONE = os.environ.get("COMMUNITY_TIMEZONE", DEFAULT_COMMUNITY_TIMEZONE)
-# Validate the configured IANA zone at startup instead of failing mid-application.
-community_today(COMMUNITY_TIMEZONE)
-DATABASE_URL = os.environ.get("DATABASE_URL")
-DB_PATH = os.environ.get("DB_PATH", "verification.sqlite3")
+import administration
+import applicant
+import evidence
+import invitations
+import maintenance
+import moderation
+import notifications
+import recovery
+import uploads
+from admission import direct_membership_decision
+from config import ADMIN_ID, CHANNEL_ID, TOKEN, local_community_date
+from database import DATABASE_URL, db
+from database import DB_PATH as DB_PATH
+from database import Database as Database
+from formatting import rich_content, rich_reply_markup
+
+# Fail before processing any updates if key material is missing.
+vault = evidence.Vault.configured()
+
+# Bind handlers once to this worker, including when launched as python bot.py.
+runtime = sys.modules[__name__]
+
 
 def redact_log_text(message):
     for credential in (TOKEN, DATABASE_URL):
@@ -65,9 +83,7 @@ ADMIN_DASHBOARD_LOCK = None
 ADMIN_DASHBOARD_LOCK_LOOP = None
 
 
-def local_community_date():
-    """Use the configured community calendar for age eligibility."""
-    return community_today(COMMUNITY_TIMEZONE)
+
 
 
 _SAFE_TELEGRAM_ERRORS = (
@@ -116,105 +132,6 @@ async def telegram_api(method, payload):
         raise TelegramError(f"Telegram API request failed: {type(exc).__name__}") from None
     return telegram_result(data, getattr(response, "status_code", None))
 
-
-def rich_reply_markup(markup):
-    if markup is None:
-        return None
-    rows = []
-    for row in markup.inline_keyboard:
-        converted = []
-        for button in row:
-            item = {"text": button.text}
-            if button.callback_data is not None:
-                item["callback_data"] = button.callback_data
-            elif button.url is not None:
-                item["url"] = button.url
-            converted.append(item)
-        rows.append(converted)
-    return {"inline_keyboard": rows}
-
-
-class MessageFormatter(HTMLParser):
-    """Convert the bot's small HTML vocabulary to native Telegram text entities."""
-    BLOCK = {"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "footer"}
-    ENTITY = {"b": "bold", "strong": "bold", "i": "italic", "em": "italic", "code": "code", "u": "underline", "s": "strikethrough", "del": "strikethrough"}
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.parts = []
-        self.entities = []
-        self.stack = []
-
-    def current_length(self):
-        return sum(len(part.encode("utf-16-le")) // 2 for part in self.parts)
-
-    def separator(self, count=1):
-        current = "".join(self.parts)
-        needed = max(0, count - (len(current) - len(current.rstrip("\n"))))
-        if needed:
-            self.parts.append("\n" * needed)
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if tag == "br":
-            self.separator(1)
-            return
-        if tag == "hr":
-            self.separator(2)
-            return
-        if tag in self.BLOCK:
-            self.separator(2 if tag in {"p", "h1", "h2", "h3", "h4", "h5", "h6"} else 1)
-        if tag == "li":
-            self.parts.append("• ")
-        kind = "bold" if tag in {"h1", "h2", "h3", "h4", "h5", "h6"} else self.ENTITY.get(tag)
-        if tag == "a" and attrs.get("href"):
-            kind = "text_link"
-        if kind:
-            self.stack.append((tag, kind, self.current_length(), attrs.get("href")))
-
-    def handle_endtag(self, tag):
-        for index in range(len(self.stack) - 1, -1, -1):
-            opened, kind, start, url = self.stack[index]
-            if opened == tag:
-                del self.stack[index]
-                end = self.current_length()
-                if end > start:
-                    entity = {"type": kind, "offset": start, "length": end - start}
-                    if url:
-                        entity["url"] = url
-                    self.entities.append(entity)
-                break
-        if tag in self.BLOCK:
-            self.separator(2 if tag in {"p", "h1", "h2", "h3", "h4", "h5", "h6"} else 1)
-
-    def handle_data(self, data):
-        self.parts.append(data)
-
-    def result(self):
-        text = "".join(self.parts).strip()
-        trim_start = len("".join(self.parts)) - len("".join(self.parts).lstrip())
-        trim_end = len("".join(self.parts).rstrip())
-        def units(value):
-            return len(value.encode("utf-16-le")) // 2
-        start_units = units("".join(self.parts)[:trim_start])
-        end_units = units("".join(self.parts)[:trim_end])
-        entities = []
-        for item in self.entities:
-            left, right = item["offset"], item["offset"] + item["length"]
-            left, right = max(left, start_units), min(right, end_units)
-            if right > left:
-                entity = dict(item)
-                entity["offset"], entity["length"] = left - start_units, right - left
-                entities.append(entity)
-        entities.sort(key=lambda item: (item["offset"], -item["length"]))
-        return text, entities
-
-
-def rich_content(html):
-    """Return native Telegram text and entities from the existing HTML message templates."""
-    parser = MessageFormatter()
-    parser.feed(html.replace("\\r\\n", "\\n"))
-    return parser.result()
 
 
 async def send_ui_message(chat_id, html, reply_markup=None):
@@ -309,7 +226,7 @@ async def send_review_album(chat_id, assets, caption, caption_entities, reply_ma
         try:
             response = await API_CLIENT.post(
                 f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup",
-                data={"chat_id": str(chat_id), "media": json.dumps(media)},
+                data={"chat_id": str(chat_id), "media": json.dumps(media), "protect_content": "true"},
                 files=files,
             )
             data = response.json()
@@ -320,7 +237,7 @@ async def send_review_album(chat_id, assets, caption, caption_entities, reply_ma
             ) from None
         messages = telegram_result(data, getattr(response, "status_code", None))
     else:
-        messages = await telegram_api("sendMediaGroup", {"chat_id": chat_id, "media": media})
+        messages = await telegram_api("sendMediaGroup", {"chat_id": chat_id, "media": media, "protect_content": True})
     if not messages or len(messages) != len(assets):
         raise TelegramError("Telegram returned an incomplete review album.")
     message_ids = [message["message_id"] for message in messages]
@@ -375,138 +292,7 @@ async def close_api_client(app):
         API_CLIENT = None
 
 
-class Database:
-    """Small DB-API adapter: shared SQL with SQLite for tests and Postgres in production."""
-    def __init__(self, connection, backend):
-        self.connection = connection
-        self.backend = backend
 
-    def execute(self, sql, params=()):
-        if self.backend == "postgres":
-            sql = sql.replace("?", "%s")
-        return self.connection.execute(sql, params)
-
-    def commit(self):
-        if self.backend == "sqlite":
-            self.connection.commit()
-
-    def transaction(self):
-        """Return a backend-native transaction context for multi-write invariants."""
-        return self.connection.transaction() if self.backend == "postgres" else self.connection
-
-
-if DATABASE_URL:
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
-    import psycopg
-    from psycopg.rows import dict_row
-
-    db = Database(
-        psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=10, autocommit=True),
-        "postgres",
-    )
-    BIGINT = "BIGINT"
-    ID_PRIMARY_KEY = "BIGSERIAL PRIMARY KEY"
-else:
-    if os.environ.get("ALLOW_SQLITE", "").lower() != "true":
-        raise RuntimeError(
-            "DATABASE_URL is required. Add EthioDeploy's managed Postgres addon; "
-            "SQLite is permitted only for local tests with ALLOW_SQLITE=true."
-        )
-    connection = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("PRAGMA foreign_keys=ON")
-    connection.execute("PRAGMA secure_delete=ON")
-    db = Database(connection, "sqlite")
-    BIGINT = "INTEGER"
-    ID_PRIMARY_KEY = "INTEGER PRIMARY KEY AUTOINCREMENT"
-
-
-schema = [
-    f"""CREATE TABLE IF NOT EXISTS users (
-        user_id {BIGINT} PRIMARY KEY, status TEXT NOT NULL DEFAULT 'new',
-        dob TEXT, updated_at TEXT NOT NULL, review_message_ids TEXT,
-        keep_review INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'application'
-    )""",
-    f"""CREATE TABLE IF NOT EXISTS review_evidence (
-        user_id {BIGINT} PRIMARY KEY, dob TEXT NOT NULL, assets TEXT NOT NULL,
-        created_at TEXT NOT NULL
-    )""",
-    f"""CREATE TABLE IF NOT EXISTS sessions (
-        user_id {BIGINT} PRIMARY KEY, stage TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{{}}',
-        updated_at TEXT NOT NULL
-    )""",
-    "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-    f"""CREATE TABLE IF NOT EXISTS user_profiles (
-        user_id {BIGINT} PRIMARY KEY, first_name TEXT NOT NULL DEFAULT '',
-        last_name TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
-    )""",
-    f"""CREATE TABLE IF NOT EXISTS chat_messages (
-        chat_id {BIGINT} NOT NULL, message_id {BIGINT} NOT NULL,
-        created_at TEXT NOT NULL, PRIMARY KEY(chat_id,message_id)
-    )""",
-    f"""CREATE TABLE IF NOT EXISTS deletion_tasks (
-        id {ID_PRIMARY_KEY}, chat_id {BIGINT} NOT NULL, message_id {BIGINT} NOT NULL,
-        reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
-        created_at TEXT NOT NULL, next_attempt_at TEXT NOT NULL DEFAULT '', UNIQUE(chat_id,message_id)
-    )""",
-    f"""CREATE TABLE IF NOT EXISTS invite_links (
-        user_id {BIGINT} PRIMARY KEY, invite_link TEXT NOT NULL, expires_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending',
-        notification_status TEXT NOT NULL DEFAULT 'pending'
-    )""",
-    f"""CREATE TABLE IF NOT EXISTS community_removal_tasks (
-        user_id {BIGINT} PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
-        last_error TEXT, created_at TEXT NOT NULL, next_attempt_at TEXT NOT NULL DEFAULT '',
-        action TEXT NOT NULL DEFAULT 'remove'
-    )""",
-    f"""CREATE TABLE IF NOT EXISTS audit_events (
-        id {ID_PRIMARY_KEY}, actor_id {BIGINT} NOT NULL, target_id {BIGINT} NOT NULL,
-        event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL
-    )""",
-]
-for statement in schema:
-    db.execute(statement)
-db.execute("CREATE INDEX IF NOT EXISTS idx_users_status_updated_at ON users(status,updated_at)")
-db.commit()
-
-# Upgrade databases created by earlier bot versions.
-if db.backend == "postgres":
-    db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS review_message_ids TEXT")
-    db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS keep_review INTEGER NOT NULL DEFAULT 0")
-    db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'application'")
-    db.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'pending'")
-    db.execute("ALTER TABLE invite_links ADD COLUMN IF NOT EXISTS notification_status TEXT NOT NULL DEFAULT 'pending'")
-    db.execute("ALTER TABLE deletion_tasks ADD COLUMN IF NOT EXISTS next_attempt_at TEXT NOT NULL DEFAULT ''")
-    db.execute("ALTER TABLE community_removal_tasks ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'remove'")
-else:
-    cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
-    for name, declaration in (
-        ("review_message_ids", "TEXT"),
-        ("keep_review", "INTEGER NOT NULL DEFAULT 0"),
-        ("source", "TEXT NOT NULL DEFAULT 'application'"),
-    ):
-        if name not in cols:
-            db.execute(f"ALTER TABLE users ADD COLUMN {name} {declaration}")
-    invite_cols = {r["name"] for r in db.execute("PRAGMA table_info(invite_links)")}
-    if "delivery_status" not in invite_cols:
-        db.execute("ALTER TABLE invite_links ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'pending'")
-    if "notification_status" not in invite_cols:
-        db.execute("ALTER TABLE invite_links ADD COLUMN notification_status TEXT NOT NULL DEFAULT 'pending'")
-    deletion_cols = {r["name"] for r in db.execute("PRAGMA table_info(deletion_tasks)")}
-    if "next_attempt_at" not in deletion_cols:
-        db.execute("ALTER TABLE deletion_tasks ADD COLUMN next_attempt_at TEXT NOT NULL DEFAULT ''")
-    removal_cols = {r["name"] for r in db.execute("PRAGMA table_info(community_removal_tasks)")}
-    if "action" not in removal_cols:
-        db.execute("ALTER TABLE community_removal_tasks ADD COLUMN action TEXT NOT NULL DEFAULT 'remove'")
-
-# Create indexes only after all legacy columns have been upgraded.
-db.execute("CREATE INDEX IF NOT EXISTS idx_deletion_tasks_retry ON deletion_tasks(attempts,next_attempt_at,id)")
-db.execute("CREATE INDEX IF NOT EXISTS idx_community_removal_retry ON community_removal_tasks(attempts,next_attempt_at)")
-
-# DOB is deliberately never retained in the permanent user record.
-db.execute("UPDATE users SET dob=NULL")
-db.commit()
 
 
 def now():
@@ -657,9 +443,19 @@ def get_user(uid):
 
 
 def get_status(uid):
-    row = get_user(uid)
+    row = current_application(uid)
     return row["status"] if row else "new"
 
+
+def current_application(uid):
+    row = get_user(uid)
+    if row and row["status"] == "pending":
+        saved = db.execute("SELECT created_at FROM review_evidence WHERE user_id=?", (uid,)).fetchone()
+        if evidence.expired(row["updated_at"]) or (saved and evidence.expired(saved["created_at"])):
+            if claim_expiration_and_queue_cleanup(uid):
+                audit(ADMIN_ID, uid, "application_expired")
+            return get_user(uid)
+    return row
 
 def ensure_user(uid):
     """Create a default applicant row without overwriting a concurrent decision."""
@@ -699,29 +495,25 @@ def set_review_evidence(uid, dob, assets):
         normalized.append({"kind": asset["kind"], "file_id": asset["file_id"]})
     if not dob or len(normalized) != 2:
         raise ValueError("A review record requires DOB and exactly two identity images")
+    case = os.urandom(10).hex()
     db.execute(
         """INSERT INTO review_evidence(user_id,dob,assets,created_at) VALUES(?,?,?,?)
            ON CONFLICT(user_id) DO UPDATE SET dob=excluded.dob,
            assets=excluded.assets,created_at=excluded.created_at""",
-        (uid, dob, json.dumps(normalized), now()),
+        (uid, vault.seal(f"dob:{uid}", dob),
+         vault.seal(f"assets:{uid}", json.dumps(dict(case=case, files=normalized))), now()),
     )
     db.commit()
+    return case
+
+
+def read_case(uid):
+    return evidence.review(db, vault, uid)
 
 
 def get_review_evidence(uid):
-    row = db.execute("SELECT dob,assets FROM review_evidence WHERE user_id=?", (uid,)).fetchone()
-    if not row:
-        return None
-    try:
-        assets = json.loads(row["assets"] or "[]")
-    except (TypeError, json.JSONDecodeError):
-        return None
-    if len(assets) != 2 or any(
-        asset.get("kind") not in ("photo", "document") or not asset.get("file_id")
-        for asset in assets
-    ):
-        return None
-    return {"dob": row["dob"], "assets": assets}
+    case = read_case(uid)
+    return {"dob": case["dob"], "assets": case["assets"]} if case else None
 
 
 def clear_review_evidence(uid):
@@ -1304,98 +1096,16 @@ async def replace_user_dashboard(chat_id, uid, html, reply_markup=None):
     return sent["message_id"]
 
 
-def is_permanent_status_notice_delivery_error(exc):
-    """Return true for Telegram rejections that cannot succeed without user action."""
-    message = str(exc).strip().lower()
-    return (
-        isinstance(exc, Forbidden)
-        or message.startswith("forbidden")
-        or "bot can't initiate conversation with a user" in message
-        or "bot was blocked by the user" in message
-        or "user is deactivated" in message
-        or "chat not found" in message
-        or "bot can't send messages to bots" in message
-    )
+is_permanent_status_notice_delivery_error = partial(notifications.is_permanent_status_notice_delivery_error, runtime)
 
 
-def queue_user_status_notice(uid, status):
-    """Queue within the caller's status-transition transaction; never commit here."""
-    db.execute(
-        "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING",
-        (f"user_status_notice:{uid}:{status}", "pending"),
-    )
+queue_user_status_notice = partial(notifications.queue_user_status_notice, runtime)
 
 
-async def deliver_user_status_notice(uid, status):
-    """Use the canonical applicant dashboard as the ban/reinstatement notification."""
-    notice_key = f"user_status_notice:{uid}:{status}"
-    if status == "banned" and get_status(uid) != "banned":
-        db.execute("DELETE FROM settings WHERE key=?", (notice_key,))
-        db.commit()
-        return False
-    if status == "reinstated" and get_status(uid) != "new":
-        db.execute("DELETE FROM settings WHERE key=?", (notice_key,))
-        db.commit()
-        return False
-    if status == "banned":
-        html = (
-            "<h2>ACCOUNT BANNED</h2>"
-            "<p>Your account has been permanently banned. You cannot submit a verification application or request access.</p>"
-        )
-        markup = None
-    elif status == "reinstated":
-        html = (
-            "<h2>ACCOUNT REINSTATED</h2>"
-            "<p>Your ban has been lifted. You may now start a new verification application.</p>"
-        )
-        markup = InlineKeyboardMarkup([[
-            InlineKeyboardButton("Start verification", callback_data="user:start")
-        ]])
-    else:
-        raise ValueError("Unsupported applicant status notification.")
-
-    if get_setting(notice_key) in ("sent", "sending"):
-        return False
-    set_setting(notice_key, "sending")
-    try:
-        await replace_user_dashboard(uid, uid, html, markup)
-    except Exception as exc:
-        # Telegram's explicit API rejection is retryable. A network timeout while
-        # sendMessage is in flight is ambiguous, so keep 'sending' and avoid a
-        # duplicate notification that Telegram may already have delivered.
-        if "STATUS_NOTICE_DELIVERY_AMBIGUOUS" in str(exc):
-            # Telegram may have accepted the message; retrying could duplicate it.
-            pass
-        elif is_permanent_status_notice_delivery_error(exc):
-            # A 403 / nonexistent private chat cannot be fixed by a timer. Keep
-            # a terminal state until the user opens the bot; /start then renders
-            # the current account state directly in the canonical dashboard.
-            set_setting(notice_key, "undeliverable")
-        else:
-            set_setting(notice_key, "pending")
-        log.warning("Could not deliver %s notice to user %s: %s", status, uid, type(exc).__name__)
-        return False
-    set_setting(notice_key, "sent")
-    return True
+deliver_user_status_notice = partial(notifications.deliver_user_status_notice, runtime)
 
 
-async def retry_pending_user_status_notices():
-    rows = db.execute(
-        "SELECT key FROM settings WHERE key LIKE ? AND value=?",
-        ("user_status_notice:%", "pending"),
-    ).fetchall()
-    for row in rows:
-        parts = row["key"].split(":")
-        if len(parts) != 3:
-            continue
-        try:
-            uid = int(parts[1])
-        except ValueError:
-            continue
-        # Serialize retries with ban/unban transitions so an old pending notice
-        # cannot race a newer account state and deliver contradictory text.
-        async with account_action_lock():
-            await deliver_user_status_notice(uid, parts[2])
+retry_pending_user_status_notices = partial(notifications.retry_pending_user_status_notices, runtime)
 
 
 
@@ -1489,13 +1199,16 @@ async def upsert_admin_dashboard(chat_id, html, reply_markup=None):
 
 
 def get_session(uid):
-    row = db.execute("SELECT stage,payload FROM sessions WHERE user_id=?", (uid,)).fetchone()
+    row = db.execute("SELECT stage,payload,updated_at FROM sessions WHERE user_id=?", (uid,)).fetchone()
     if not row:
         return None, {}
+    if evidence.expired(row["updated_at"]):
+        clear_session(uid)
+        return None, {}
     try:
-        return row["stage"], json.loads(row["payload"] or "{}")
-    except (TypeError, json.JSONDecodeError):
-        return row["stage"], {}
+        return row["stage"], json.loads(vault.open(f"payload:{uid}", row["payload"]))
+    except (TypeError, ValueError):
+        return None, {}
 
 
 def save_session(uid, stage, payload=None):
@@ -1503,7 +1216,7 @@ def save_session(uid, stage, payload=None):
       INSERT INTO sessions(user_id,stage,payload,updated_at) VALUES(?,?,?,?)
       ON CONFLICT(user_id) DO UPDATE SET stage=excluded.stage,
       payload=excluded.payload,updated_at=excluded.updated_at
-    """, (uid, stage, json.dumps(payload or {}), now()))
+    """, (uid, stage, vault.seal(f"payload:{uid}", json.dumps(payload or {})), now()))
     db.commit()
 
 
@@ -1525,6 +1238,8 @@ def main_menu(uid):
             "Reapply for verification" if status == "revoked" else ("Continue verification" if stage else "Start verification"),
             callback_data="user:start" if status == "revoked" else ("user:resume" if stage else "user:start"))])
     buttons.append([InlineKeyboardButton("Application status", callback_data="user:status")])
+    if status == "approved":
+        buttons.append([InlineKeyboardButton("Refresh invitation", callback_data="user:refreshinvite")])
     if status == "pending":
         buttons.append([InlineKeyboardButton("Withdraw request", callback_data="user:delete")])
     return InlineKeyboardMarkup(buttons)
@@ -1540,12 +1255,21 @@ def admin_menu():
          InlineKeyboardButton("Unban member", callback_data="admin:unban")],
         [InlineKeyboardButton("Activity log", callback_data="admin:audit"),
          InlineKeyboardButton("Statistics", callback_data="admin:stats")],
+        [InlineKeyboardButton("Delivery issues", callback_data="admin:issues"),
+         InlineKeyboardButton("System status", callback_data="admin:health")],
         [InlineKeyboardButton("Retry privacy cleanup", callback_data="admin:cleanup")],
     ])
 
 
 def cancel_button():
     return InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="user:cancel")]])
+
+
+def upload_controls(stage):
+    rows = [[InlineKeyboardButton("Correct date of birth", callback_data="user:correctdob")]]
+    if stage == "selfie":
+        rows.insert(0, [InlineKeyboardButton("Replace ID", callback_data="user:replaceid")])
+    return InlineKeyboardMarkup(rows + list(cancel_button().inline_keyboard))
 
 
 def dob_year_markup(page=2):
@@ -1755,8 +1479,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 message = "<h2>VERIFICATION APPROVED</h2><p>Your verification is approved. Contact the administrator for your private channel invitation.</p>"
                 markup = None
             else:
-                message = "<h2>VERIFICATION APPROVED</h2><p>Your verification is approved, but the private invitation is not currently available. Contact the administrator.</p>"
-                markup = None
+                message = "<h2>VERIFICATION APPROVED</h2><p>Your verification is approved, but the private invitation is not currently available. Refresh it below.</p>"
+                markup = main_menu(uid)
             await upsert_ui_message(update.effective_chat.id, uid, "home", message, reply_markup=markup)
         elif status == "revoked":
             if reapplication_cleanup_pending(uid):
@@ -1830,7 +1554,7 @@ def claim_expiration_and_queue_cleanup(uid):
 async def restore_review_evidence(context, uid):
     """Rebuild a pending applicant's review album under the account-action lock."""
     async with account_action_lock():
-        row = get_user(uid)
+        row = current_application(uid)
         if not row or row["status"] != "pending":
             return False
         try:
@@ -1860,9 +1584,10 @@ async def restore_review_evidence(context, uid):
             + "<i>Manual review only · authenticity and liveness are not verified.</i>"
         )
         caption, caption_entities = rich_content(review_html)
+        case = read_case(uid)["case"]
         keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}"),
-             InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
+            [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}:{case}"),
+             InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}:{case}")],
         ])
         message_ids = await send_review_album(
             ADMIN_ID, evidence["assets"], caption, caption_entities, keyboard
@@ -1875,8 +1600,8 @@ async def restore_review_evidence(context, uid):
                 await delete_message_tracked(context, ADMIN_ID, message_id, f"review:{uid}")
             return False
         cursor = db.execute(
-            "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=? AND status='pending'",
-            (json.dumps(message_ids), now(), uid),
+            "UPDATE users SET review_message_ids=? WHERE user_id=? AND status='pending'",
+            (json.dumps(message_ids), uid),
         )
         db.commit()
         if cursor.rowcount != 1:
@@ -1921,189 +1646,12 @@ def account_action_lock():
     return ACCOUNT_ACTION_LOCK
 
 
-async def send_approval_notification(uid, force=False):
-    """Replace the pending status message with one private approval DM and access button."""
-    row = db.execute(
-        "SELECT invite_link,expires_at,notification_status FROM invite_links WHERE user_id=?",
-        (uid,),
-    ).fetchone()
-    if not row:
-        return "no_invitation"
-    state = row["notification_status"]
-    if state == "sent" and not force:
-        return "already_sent"
-    if state == "sending" and not force:
-        return "in_progress"
-    if state == "failed" and not force:
-        return "failed"
-    if get_status(uid) != "approved":
-        return "not_approved"
-    try:
-        expires_at = datetime.fromisoformat(row["expires_at"])
-    except (TypeError, ValueError):
-        return "invalid_invitation"
-    if expires_at <= datetime.now(timezone.utc):
-        return "expired_invitation"
+send_approval_notification = partial(invitations.send_approval_notification, runtime)
 
-    db.execute(
-        "UPDATE invite_links SET notification_status='sending',updated_at=? WHERE user_id=?",
-        (now(), uid),
-    )
-    db.commit()
-
-    home_key = f"ui_message:{uid}:home"
-    previous_message_id = get_setting(home_key)
-    if previous_message_id:
-        try:
-            previous_id = int(previous_message_id)
-        except (TypeError, ValueError):
-            log.warning("Invalid prior applicant home-message reference for %s", uid)
-            previous_id = None
-        if previous_id is not None:
-            try:
-                await disable_message_keyboard(uid, previous_id)
-            except TelegramError as exc:
-                db.execute(
-                    "UPDATE deletion_tasks SET reason='approved_status_replaced',next_attempt_at=? "
-                    "WHERE chat_id=? AND message_id=?",
-                    (now(), uid, previous_id),
-                )
-                db.commit()
-                enqueue_deletion(uid, previous_id, "approved_status_replaced")
-                db.execute(
-                    "UPDATE invite_links SET notification_status='failed',updated_at=? WHERE user_id=?",
-                    (now(), uid),
-                )
-                db.commit()
-                audit(ADMIN_ID, uid, "approval_notification_failed", "previous_message_keyboard_cleanup_failed")
-                log.warning("Could not disable previous status message for applicant %s: %s", uid, type(exc).__name__)
-                return "failed"
-            try:
-                await delete_message_api_tracked(uid, previous_id, "approved_status_replaced")
-            except TelegramError as exc:
-                db.execute(
-                    "UPDATE invite_links SET notification_status='failed',updated_at=? WHERE user_id=?",
-                    (now(), uid),
-                )
-                db.commit()
-                audit(ADMIN_ID, uid, "approval_notification_failed", "previous_message_deletion_failed")
-                log.warning("Could not remove previous status message for applicant %s: %s", uid, type(exc).__name__)
-                return "failed"
-        db.execute("DELETE FROM settings WHERE key=?", (home_key,))
-        db.commit()
-
-    markup = InlineKeyboardMarkup([[
-        InlineKeyboardButton("REQUEST CHANNEL ACCESS", url=row["invite_link"])
-    ]])
-    try:
-        message = await send_ui_message(
-            uid,
-            "<h2>VERIFICATION APPROVED</h2>"
-            "<p>Your verification has been approved.</p>"
-            "<p>You are now authorized to request access to the channel. "
-            "Use the private invitation below to submit your access request.</p>"
-            "<footer>This private invitation expires in 24 hours.</footer>",
-            reply_markup=markup,
-        )
-        set_setting(home_key, message["message_id"])
-    except TelegramError as exc:
-        db.execute(
-            "UPDATE invite_links SET notification_status='failed',updated_at=? WHERE user_id=?",
-            (now(), uid),
-        )
-        db.commit()
-        audit(ADMIN_ID, uid, "approval_notification_failed", type(exc).__name__)
-        log.warning("Approval notification failed for applicant %s (%s)", uid, type(exc).__name__)
-        return "failed"
-    db.execute(
-        "UPDATE invite_links SET notification_status='sent',updated_at=? WHERE user_id=?",
-        (now(), uid),
-    )
-    db.commit()
-    audit(ADMIN_ID, uid, "approval_notification_sent")
-    return "sent"
-
-async def send_invitation(context, uid, force=False):
-    # One polling process per token is required; this lock serializes invitation
-    # creation/delivery with revocation and join-request admission.
-    async with account_action_lock():
-        return await _send_invitation_locked(context, uid, force=force)
+send_invitation = partial(invitations.send_invitation, runtime)
 
 
-async def _send_invitation_locked(context, uid, force=False):
-    if get_status(uid) != "approved":
-        raise ValueError("Only approved accounts can receive invitations.")
-    existing = db.execute(
-        "SELECT delivery_status FROM invite_links WHERE user_id=?", (uid,)
-    ).fetchone()
-    if existing:
-        delivery_status = existing["delivery_status"]
-        if delivery_status == "sending" and not force:
-            return "in_progress"
-        if delivery_status == "sent" and not force:
-            return "already_sent"
-        if delivery_status == "manual" and not force:
-            return "manual"
-        if delivery_status == "failed" and not force:
-            return "delivery_failed"
-    try:
-        link = await invitation_for(context, uid)
-    except TelegramError as exc:
-        log.exception("Could not create invitation for approved account %s", uid)
-        try:
-            await send_ui_message(ADMIN_ID,
-                f"<h3>INVITATION CREATION FAILED</h3><p>{member_label(uid)}</p><footer>Fix community invite permissions, then use Resend invitation.</footer>")
-        except TelegramError:
-            log.exception("Could not alert administrator about invite creation failure")
-        audit(ADMIN_ID, uid, "invitation_creation_failed", str(exc)[:500])
-        return "creation_failed"
-    # Invitation creation is an external side effect. Re-check authorization
-    # after it completes so a concurrent revocation cannot result in delivery
-    # of a still-active join-request link.
-    if get_status(uid) != "approved":
-        invite = db.execute(
-            "SELECT invite_link FROM invite_links WHERE user_id=?", (uid,)
-        ).fetchone()
-        if invite and invite["invite_link"] == link:
-            try:
-                await context.bot.revoke_chat_invite_link(CHANNEL_ID, link)
-            except TelegramError:
-                log.exception("Could not revoke invitation created during concurrent revocation for %s", uid)
-            else:
-                db.execute("DELETE FROM invite_links WHERE user_id=?", (uid,))
-                db.commit()
-        return "revoked"
-    db.execute(
-        "UPDATE invite_links SET delivery_status='sending',updated_at=? WHERE user_id=?",
-        (now(), uid),
-    )
-    db.commit()
-    notification = await send_approval_notification(uid, force=force)
-    if notification == "sent":
-        db.execute(
-            "UPDATE invite_links SET delivery_status='sent',updated_at=? WHERE user_id=?",
-            (now(), uid),
-        )
-        db.commit()
-        audit(ADMIN_ID, uid, "invitation_published", "approval_dm_with_access_request_button")
-        return "sent"
-
-    db.execute(
-        "UPDATE invite_links SET delivery_status='failed',updated_at=? WHERE user_id=?",
-        (now(), uid),
-    )
-    db.commit()
-    try:
-        await send_ui_message(
-            ADMIN_ID,
-            f"<h3>INVITATION DELIVERY FAILED</h3><p>{member_label(uid)}</p>"
-            f"<p><a href=\"{escape(link, quote=True)}\">Open invitation link</a></p>"
-            "<footer>The private invitation expires in 24 hours. Use Resend invitation after resolving delivery.</footer>",
-        )
-    except TelegramError:
-        log.exception("Could not deliver invitation fallback to administrator")
-    audit(ADMIN_ID, uid, "invitation_delivery_failed", notification)
-    return f"notification_{notification}"
+_send_invitation_locked = partial(invitations._send_invitation_locked, runtime)
 
 
 async def begin_verification(q, uid):
@@ -2162,515 +1710,16 @@ async def begin_verification(q, uid):
     await edit_query(q, consent_text(), consent_markup())
 
 
-async def show_pending(q, page=0):
-    rows = db.execute(
-        "SELECT user_id,updated_at FROM users WHERE status='pending' ORDER BY updated_at LIMIT 8 OFFSET ?",
-        (page * 8,)).fetchall()
-    buttons = []
-    for row in rows:
-        buttons.append([InlineKeyboardButton(
-            member_label(row["user_id"]), callback_data=f"admin:applicant:{row['user_id']}")])
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton("Previous", callback_data=f"admin:pending:{page-1}"))
-    if len(rows) == 8:
-        nav.append(InlineKeyboardButton("Next", callback_data=f"admin:pending:{page+1}"))
-    if nav:
-        buttons.append(nav)
-    buttons.append([InlineKeyboardButton("Back", callback_data="admin:home")])
-    body = ("<ul>" + "".join(
-        f"<li>{member_label(r['user_id'])} · {r['updated_at'][:16]}</li>" for r in rows
-    ) + "</ul>") if rows else "<p>No applications are waiting.</p>"
-    await edit_query(q, "<h2>REVIEW QUEUE</h2><p>Awaiting administrator decision</p><hr/>" + body,
-                     reply_markup=InlineKeyboardMarkup(buttons))
+show_pending = partial(administration.show_pending, runtime)
 
 
-async def show_member_selector(q, context, action, page=0):
-    """List identities known to the bot; IDs remain internal callback/database keys."""
-    page = max(0, min(int(page), 10000))
-    legacy = db.execute(
-        """SELECT u.user_id FROM users u LEFT JOIN user_profiles p ON p.user_id=u.user_id
-           WHERE p.user_id IS NULL ORDER BY u.updated_at DESC LIMIT 40"""
-    ).fetchall()
-    for item in legacy:
-        try:
-            member = await context.bot.get_chat_member(CHANNEL_ID, item["user_id"])
-            record_profile(member.user)
-        except (TelegramError, AttributeError):
-            continue
-    status_filter = (
-        "AND u.status='banned'" if action == "unban"
-        else "AND COALESCE(u.status,'new')<>'banned'" if action == "ban"
-        else ""
-    )
-    rows = db.execute(
-        f"""SELECT p.user_id,p.first_name,p.last_name,p.username,
-                   COALESCE(u.status,'new') AS status
-            FROM user_profiles p LEFT JOIN users u ON u.user_id=p.user_id
-            WHERE p.user_id<>? {status_filter}
-            ORDER BY lower(trim(p.first_name || ' ' || p.last_name)),lower(p.username),p.user_id
-            LIMIT 8 OFFSET ?""", (ADMIN_ID, page * 8),
-    ).fetchall()
-    buttons = []
-    for index, row in enumerate(rows):
-        status = (row["status"] or "new").replace("_", " ").title()
-        name = " ".join(part for part in (row["first_name"], row["last_name"]) if part).strip()
-        username = f"@{row['username']}" if row["username"] else ""
-        label = name or "Unnamed account"
-        if action == "unban" and row["status"] != "banned":
-            continue
-        if row["user_id"] == ADMIN_ID:
-            continue
-        disambiguator = username or f"Profile {chr(65 + index)}"
-        max_name = max(12, 58 - len(status) - len(disambiguator) - 6)
-        visible_name = label if len(label) <= max_name else label[:max_name - 1] + "…"
-        buttons.append([InlineKeyboardButton(
-            f"{visible_name} · {disambiguator} · {status}"[:64],
-            callback_data=f"admin:select:{action}:{row['user_id']}:{page}",
-        )])
-    nav = []
-    if page:
-        nav.append(InlineKeyboardButton("Previous", callback_data=f"admin:members:{action}:{page-1}"))
-    if len(rows) == 8:
-        nav.append(InlineKeyboardButton("Next", callback_data=f"admin:members:{action}:{page+1}"))
-    if nav:
-        buttons.append(nav)
-    buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
-    heading = {
-        "allow":"AUTHORIZE ACCOUNT", "revoke":"REVOKE ACCESS", "ban":"BAN MEMBER",
-        "unban":"UNBAN MEMBER", "status":"MEMBER STATUS",
-    }.get(action, "SELECT MEMBER")
-    body = ("<p>Select a person by name.</p>" if rows else
-            "<p>No banned members to unban.</p>" if action == "unban" else
-            "<p>No eligible people to ban.</p>" if action == "ban" else
-            "<p>No eligible people are available yet. A person must first start a private chat with the bot, apply, or submit a join request.</p>")
-    await edit_query(q, f"<h2>{heading}</h2>{body}", reply_markup=InlineKeyboardMarkup(buttons))
+show_member_selector = partial(administration.show_member_selector, runtime)
 
 
-async def select_member(q, context, action, target, page=0):
-    if target <= 0 or target == ADMIN_ID:
-        await edit_query(q, "<h2>INVALID TARGET</h2><p>This account cannot be selected.</p>", reply_markup=admin_menu())
-        return
-    status = get_status(target)
-    label = member_label(target)
-    if action == "ban" and not has_interacted_with_bot(target):
-        await edit_query(q, "<h2>ACCOUNT NOT KNOWN</h2><p>A person must first interact with the bot or submit a community join request before they can be banned.</p>",
-                         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back to people", callback_data=f"admin:members:ban:{page}")],
-                                                             [InlineKeyboardButton("Dashboard", callback_data="admin:home")]]))
-        return
-    if action == "unban" and status != "banned":
-        await edit_query(q, "<h2>NO LONGER BANNED</h2><p>This account is not in the banned list.</p>",
-                         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="admin:unban")],
-                                                             [InlineKeyboardButton("Dashboard", callback_data="admin:home")]]))
-        return
-    if action == "status":
-        controls = []
-        if status != "banned":
-            controls.extend([
-                [InlineKeyboardButton("Revoke access", callback_data=f"admin:select:revoke:{target}:{page}")],
-                [InlineKeyboardButton("Ban member", callback_data=f"admin:select:ban:{target}:{page}")],
-            ])
-        else:
-            controls.append([InlineKeyboardButton("Unban member", callback_data=f"admin:select:unban:{target}:{page}")])
-        controls.extend([
-            [InlineKeyboardButton("Back to people", callback_data=f"admin:members:status:{page}")],
-            [InlineKeyboardButton("Dashboard", callback_data="admin:home")],
-        ])
-        await edit_query(q, f"<h2>MEMBER STATUS</h2><p><b>{label}</b></p><p>Current status: <b>{escape(status.upper())}</b></p>",
-                         reply_markup=InlineKeyboardMarkup(controls))
-    elif action == "allow":
-        await edit_query(q, "<h2>USE APPLICATION REVIEW</h2><p>Authorize people by approving a submitted application in the review queue.</p>",
-                         reply_markup=admin_menu())
-    elif action == "unban":
-        changed = await unban_account(context, target, actor_id=q.from_user.id)
-        if changed is True:
-            message = "Telegram ban removed. The person can start verification again as a new applicant."
-        elif changed == "queued" and get_status(target) == "new":
-            message = "Telegram ban removed. Verification is available; cleanup of the old invitation remains queued."
-        elif changed == "queued":
-            message = "Unban is queued for retry. Verification remains unavailable until Telegram confirms the unban."
-        else:
-            message = "This account is not currently banned."
-        await edit_query(q, f"<h2>UNBAN RESULT</h2><p><b>{label}</b></p><p>{message}</p>", reply_markup=admin_menu())
-    elif action in ("revoke", "ban"):
-        is_ban = action == "ban"
-        stage = "admin_ban_confirm" if is_ban else "admin_revoke_confirm"
-        confirm = "ban_confirm" if is_ban else "revoke_confirm"
-        cancel = "ban_cancel" if is_ban else "revoke_cancel"
-        save_session(q.from_user.id, stage, {"target_id": target, "target_name": label, "target_status": status, "return_page": page})
-        verb = "PERMANENT BAN" if is_ban else "ACCESS REVOCATION"
-        consequence = ("This permanently blocks the account until explicitly unbanned."
-                       if is_ban else "This revokes authorization, invalidates its invitation where possible, and attempts community removal.")
-        await edit_query(q, f"<h2>CONFIRM {verb}</h2><p>Selected person: <b>{label}</b></p>"
-                            f"<p>Current status: <b>{escape(status.upper())}</b></p><footer>{consequence}</footer>",
-                         reply_markup=InlineKeyboardMarkup([
-                             [InlineKeyboardButton("Confirm", callback_data=f"admin:{confirm}:{target}")],
-                             [InlineKeyboardButton("Cancel", callback_data=f"admin:{cancel}")],
-                         ]))
-    else:
-        await edit_query(q, "<h2>SELECTION UNAVAILABLE</h2>", reply_markup=admin_menu())
+select_member = partial(administration.select_member, runtime)
 
 
-async def admin_callback(q, context, action, parts):
-    uid = q.from_user.id
-    if not is_admin(uid):
-        await q.answer("Not authorized.", show_alert=True)
-        return
-    # Review-album decision buttons are separate case controls. Every other
-    # admin callback must originate from the one currently registered dashboard.
-    current_id = get_setting(f"ui_message:{uid}:home")
-    message = getattr(q, "message", None)
-    message_id = getattr(message, "message_id", None) if message else None
-    registered_id = (
-        str(current_id) if isinstance(current_id, (str, int)) and str(current_id).isdigit()
-        else None
-    )
-    tracked_message = False
-    if message_id:
-        tracked_message = bool(db.execute(
-            "SELECT 1 FROM chat_messages WHERE chat_id=? AND message_id=?",
-            (uid, int(message_id)),
-        ).fetchone())
-
-    if message and action in ("approve", "reject"):
-        # Approve/reject controls are valid only on the Telegram messages
-        # recorded for that applicant's review album, never on an old dashboard.
-        try:
-            applicant_id = int(parts[2])
-            applicant = get_user(applicant_id)
-            review_ids = json.loads(applicant["review_message_ids"] or "[]") if applicant else []
-            valid_review_message = int(message_id) in {int(mid) for mid in review_ids}
-            valid_current_dashboard = bool(registered_id and str(message_id) == registered_id)
-        except (IndexError, TypeError, ValueError, json.JSONDecodeError):
-            valid_review_message = False
-            valid_current_dashboard = False
-        if not (valid_review_message or valid_current_dashboard):
-            await q.answer("This review control is no longer active.", show_alert=True)
-            if tracked_message and message_id:
-                try:
-                    await disable_message_keyboard(uid, message_id)
-                except TelegramError:
-                    enqueue_deletion(uid, message_id, "stale_admin_review_control")
-                    return
-                await delete_message_tracked(context, uid, message_id, "stale_admin_review_control")
-            return
-
-    elif message and (
-        (registered_id and str(message_id) != registered_id)
-        or (not registered_id and tracked_message)
-    ):
-        await q.answer("This dashboard is no longer active. Open the current dashboard with /start.", show_alert=True)
-        if tracked_message and message_id:
-            try:
-                await disable_message_keyboard(uid, message_id)
-            except TelegramError:
-                enqueue_deletion(uid, message_id, "stale_admin_dashboard")
-                return
-            await delete_message_tracked(context, uid, message_id, "stale_admin_dashboard")
-        return
-    await q.answer()
-    if action == "home":
-        clear_session(uid)
-        await send_home(q, uid, edit=True)
-    elif action == "pending":
-        await show_pending(q, int(parts[2]))
-    elif action in ("revoke", "ban", "unban", "status"):
-        await show_member_selector(q, context, action, 0)
-    elif action == "allow":
-        await edit_query(q, "<h2>USE APPLICATION REVIEW</h2><p>Approve a submitted application from the review queue.</p>", reply_markup=admin_menu())
-    elif action == "members":
-        await show_member_selector(q, context, parts[2], int(parts[3]))
-    elif action == "select":
-        await select_member(q, context, parts[2], int(parts[3]), int(parts[4]))
-    elif action == "applicant":
-        applicant = int(parts[2])
-        row = get_user(applicant)
-        if not row or row["status"] != "pending":
-            await edit_query(q, "<h2>APPLICATION UPDATED</h2><p>This application is no longer pending.</p>", reply_markup=admin_back())
-            return
-        restored = await restore_review_evidence(context, applicant)
-        if not restored:
-            await edit_query(q, "<h2>REVIEW EVIDENCE UNAVAILABLE</h2><p>This pending application has no recoverable image archive. Do not approve or reject it without reviewing the original evidence.</p>", reply_markup=admin_back())
-            return
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{applicant}"),
-             InlineKeyboardButton("Reject", callback_data=f"admin:reject:{applicant}")],
-            [InlineKeyboardButton("Back to pending", callback_data="admin:pending:0")],
-        ])
-        await edit_query(q, 
-            f"<h2>APPLICATION</h2><p><b>{member_label(applicant)}</b></p>"
-            f"<p>Pending · {row['updated_at'][:16]}</p><hr/>"
-            "<p>The date of birth and images were delivered to this private admin chat.</p>"
-            "<footer>Use the decision controls attached to the submission.</footer>",
-            reply_markup=keyboard)
-    elif action in ("approve", "reject"):
-        applicant = int(parts[2])
-        status = "approved" if action == "approve" else "rejected"
-        # Serialize the pending->decision transition with review restoration.
-        # A restored album cannot be sent after the decision has been claimed.
-        async with account_action_lock():
-            row = get_user(applicant)
-            claimed = bool(row and transition_user(applicant, "pending", status))
-        if not claimed:
-            await edit_query(q, "<h2>DECISION ALREADY RECORDED</h2><p>No further action is available.</p>", reply_markup=admin_back())
-            return
-        # Claim the decision before external side effects; duplicate taps cannot
-        # overwrite the decision or trigger a second invitation.
-        await delete_review_messages(context, applicant)
-        audit(uid, applicant, status)
-        if status == "approved":
-            delivery = await send_invitation(context, applicant)
-            message = f"<p><b>{member_label(applicant)}</b> · APPROVED</p><footer>Invitation delivery: {escape(delivery)}.</footer>"
-        else:
-            try:
-                await send_ui_message(applicant, "<h2>APPLICATION NOT APPROVED</h2><p>Contact the administrator if you believe this is an error.</p>")
-            except TelegramError as exc:
-                log.warning("Could not notify rejected applicant %s: %s", applicant, exc)
-            message = f"{member_label(applicant)}: REJECTED."
-        # Decision controls may originate from a review album, not the dashboard.
-        # Reuse the canonical dashboard slot instead of sending another interface.
-        await upsert_admin_dashboard(ADMIN_ID, message, admin_menu())
-    elif action == "unban_target":
-        try:
-            target = int(parts[2])
-        except (IndexError, TypeError, ValueError):
-            target = 0
-        if target <= 0 or target == ADMIN_ID:
-            await edit_query(q, "<h2>INVALID TARGET</h2><p>This account cannot be moderated from this control.</p>", reply_markup=admin_menu())
-            return
-        changed = await unban_account(context, target, actor_id=uid)
-        message = ("Telegram ban removed; account remains unauthorized." if changed is True else
-                   "Unban/cleanup is queued for retry; account remains unauthorized and no ban retry can reverse the action." if changed == "queued" else
-                   "Account is not currently banned.")
-        await edit_query(q, f"<h2>UNBAN RESULT</h2><p><b>{member_label(target)}</b></p><p>{escape(message)}</p>", reply_markup=admin_menu())
-    elif action in ("revoke_target", "ban_target"):
-        try:
-            target = int(parts[2])
-        except (IndexError, TypeError, ValueError):
-            target = 0
-        if target <= 0 or target == ADMIN_ID:
-            await edit_query(q, "<h2>INVALID TARGET</h2><p>This account cannot be moderated from this control.</p>", reply_markup=admin_menu())
-            return
-        is_ban = action == "ban_target"
-        if is_ban and not has_interacted_with_bot(target):
-            await edit_query(q, "<h2>ACCOUNT NOT KNOWN</h2><p>This person has never interacted with the bot. No ban was applied.</p>", reply_markup=admin_menu())
-            return
-        stage = "admin_ban_confirm" if is_ban else "admin_revoke_confirm"
-        confirm = "ban_confirm" if is_ban else "revoke_confirm"
-        cancel = "ban_cancel" if is_ban else "revoke_cancel"
-        save_session(uid, stage, {"target_id": target, "target_name": member_label(target), "target_status": get_status(target)})
-        status = get_status(target)
-        verb = "PERMANENT BAN" if is_ban else "ACCESS REVOCATION"
-        await edit_query(q, f"<h2>CONFIRM {verb}</h2><p>Selected person: <b>{member_label(target)}</b></p><p>Current status: <b>{escape(status.upper())}</b></p><footer>Confirm only if this is the intended Telegram account.</footer>",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Confirm", callback_data=f"admin:{confirm}:{target}")],
-                                               [InlineKeyboardButton("Cancel", callback_data=f"admin:{cancel}")]]))
-    elif action == "revoke_confirm":
-        stage, payload = get_session(uid)
-        try:
-            target = int(parts[2])
-            pending_target = int(payload.get("target_id", 0))
-        except (IndexError, TypeError, ValueError):
-            target = pending_target = 0
-        if (stage != "admin_revoke_confirm" or target <= 0 or target != pending_target
-                or get_status(target) != payload.get("target_status")):
-            clear_session(uid)
-            await edit_query(q, "<h2>CONFIRMATION EXPIRED</h2><p>No access was changed. Start the revoke action again if needed.</p>", reply_markup=admin_menu())
-            return
-        clear_session(uid)
-        result = await revoke_account(context, target, actor_id=uid)
-        if result.get("status") == "banned":
-            await edit_query(q, "<h2>ACCOUNT IS BANNED</h2><p>Unban it first. This confirmation did not change access.</p>", reply_markup=admin_menu())
-            return
-        details = []
-        details.append("The account was removed from the community." if result["removed"]
-                       else "Removal could not be confirmed; future join requests will be declined.")
-        if not result["invite_revoked"]:
-            details.append("The outstanding invitation could not be revoked; its join requests will still be declined.")
-        await edit_query(q,
-            f"<h2>ACCESS REVOKED</h2><p><b>{member_label(target)}</b>.</p><footer>{escape(' '.join(details))}</footer>",
-            reply_markup=admin_menu())
-    elif action == "revoke_cancel":
-        stage, _ = get_session(uid)
-        if stage == "admin_revoke_confirm":
-            clear_session(uid)
-        await edit_query(q, "<h2>REVOCATION CANCELLED</h2><p>No access was changed.</p>", reply_markup=admin_menu())
-    elif action == "ban_confirm":
-        stage, payload = get_session(uid)
-        try:
-            target = int(parts[2])
-            pending_target = int(payload.get("target_id", 0))
-        except (IndexError, TypeError, ValueError):
-            target = pending_target = 0
-        if (stage != "admin_ban_confirm" or target <= 0 or target != pending_target
-                or target == ADMIN_ID or get_status(target) != payload.get("target_status")):
-            clear_session(uid)
-            await edit_query(q, "<h2>INVALID BAN TARGET</h2><p>The confirmation is invalid or the account status changed. No ban was applied.</p>", reply_markup=admin_menu())
-            return
-        if not has_interacted_with_bot(target):
-            clear_session(uid)
-            await edit_query(q, "<h2>ACCOUNT NOT KNOWN</h2><p>This person has never interacted with the bot. No ban was applied.</p>", reply_markup=admin_menu())
-            return
-        clear_session(uid)
-        result = await ban_account(context, target, actor_id=uid)
-        message = "Permanent ban applied." if result["banned"] else "Ban is queued for retry; the account remains unauthorized."
-        await edit_query(q, f"<h2>BAN RESULT</h2><p><b>{member_label(target)}</b></p><p>{escape(message)}</p>", reply_markup=admin_menu())
-    elif action == "ban_cancel":
-        stage, _ = get_session(uid)
-        if stage == "admin_ban_confirm":
-            clear_session(uid)
-        await edit_query(q, "<h2>BAN CANCELLED</h2><p>No account was banned.</p>", reply_markup=admin_menu())
-    elif action == "approved":
-        page = max(0, min(int(parts[2]) if len(parts) > 2 else 0, 10000))
-        page_size = 30
-        total = db.execute("SELECT COUNT(*) n FROM users WHERE status='approved'").fetchone()["n"]
-        rows = db.execute(
-            "SELECT user_id,source FROM users WHERE status='approved' "
-            "ORDER BY updated_at DESC,user_id DESC LIMIT ? OFFSET ?",
-            (page_size, page * page_size),
-        ).fetchall()
-        buttons = [[InlineKeyboardButton(f"Resend · {member_label(r['user_id'])}"[:60], callback_data=f"admin:resend:{r['user_id']}")] for r in rows]
-        navigation = []
-        if page > 0:
-            navigation.append(InlineKeyboardButton("Previous", callback_data=f"admin:approved:{page-1}"))
-        if (page + 1) * page_size < total:
-            navigation.append(InlineKeyboardButton("Next", callback_data=f"admin:approved:{page+1}"))
-        if navigation:
-            buttons.append(navigation)
-        buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
-        start = page * page_size + 1 if rows else 0
-        end = page * page_size + len(rows)
-        body = ("<ul>" + "".join(
-            f"<li>{member_label(r['user_id'])} · {escape(r['source'])}</li>" for r in rows
-        ) + "</ul>") if rows else "<p>No approved accounts on this page.</p>"
-        await edit_query(
-            q,
-            f"<h2>APPROVED ACCOUNTS</h2><p>Showing {start}–{end} of {total}. Select an account to resend its invitation.</p><hr/>" + body,
-            reply_markup=InlineKeyboardMarkup(buttons),
-        )
-    elif action == "resend":
-        target = int(parts[2])
-        if get_status(target) != "approved":
-            await edit_query(q, "<h2>ACCOUNT NOT APPROVED</h2><p>No active authorization was found.</p>", reply_markup=admin_back())
-            return
-        result = await send_invitation(context, target, force=True)
-        invite_row = db.execute(
-            "SELECT delivery_status,notification_status FROM invite_links WHERE user_id=?",
-            (target,),
-        ).fetchone()
-        invite_state = invite_row["delivery_status"] if invite_row else "missing"
-        notify_state = invite_row["notification_status"] if invite_row else "missing"
-        await edit_query(q,
-            f"<h2>INVITATION STATUS</h2><p><b>{member_label(target)}</b></p>"
-            f"<p>Invitation: <b>{escape(invite_state.upper())}</b></p>"
-            f"<p>Notification: <b>{escape(notify_state.upper())}</b></p>"
-            f"<footer>Action result: {escape(result.upper())}</footer>",
-            reply_markup=admin_back())
-    elif action == "cleanup_ack":
-        task_id = int(parts[2])
-        task = db.execute(
-            "SELECT id,message_id,reason,attempts FROM deletion_tasks WHERE id=?", (task_id,)
-        ).fetchone()
-        if (not task or not task["reason"].startswith("review:")
-                or task["attempts"] < MAX_DELETION_ATTEMPTS):
-            await edit_query(q, "<h2>CLEANUP ITEM UNAVAILABLE</h2><p>No matching review deletion is awaiting acknowledgement.</p>", reply_markup=admin_menu())
-            return
-        applicant = int(task["reason"].split(":", 1)[1])
-        with db.transaction():
-            user_row = get_user(applicant)
-            if user_row:
-                try:
-                    refs = json.loads(user_row["review_message_ids"] or "[]")
-                except (TypeError, json.JSONDecodeError):
-                    refs = []
-                refs = [mid for mid in refs if int(mid) != int(task["message_id"])]
-                db.execute(
-                    "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=?",
-                    (json.dumps(refs), now(), applicant),
-                )
-            db.execute("DELETE FROM deletion_tasks WHERE id=?", (task_id,))
-        audit(ADMIN_ID, applicant, "review_deletion_manually_acknowledged", str(task["message_id"]))
-        await edit_query(q, "<h2>DELETION ACKNOWLEDGED</h2><p>The review message was marked handled. Only use this after manually deleting it from the administrator chat.</p>", reply_markup=admin_menu())
-    elif action == "cleanup":
-        # Retry transient failures without resetting permanent 48-hour failures.
-        permanent_failure_predicate = (
-            "POSITION('48 hours' IN LOWER(COALESCE(last_error,'')))=0 "
-            "AND POSITION('48-hour' IN LOWER(COALESCE(last_error,'')))=0"
-            if db.backend == "postgres" else
-            "instr(lower(COALESCE(last_error,'')),'48 hours')=0 "
-            "AND instr(lower(COALESCE(last_error,'')),'48-hour')=0"
-        )
-        db.execute(
-            "UPDATE deletion_tasks SET attempts=0,next_attempt_at=? WHERE " + permanent_failure_predicate,
-            (now(),),
-        )
-        db.execute(
-            "UPDATE community_removal_tasks SET attempts=0,next_attempt_at=?",
-            (now(),),
-        )
-        db.commit()
-        await retry_deletions(context)
-        await retry_community_removals(context)
-        remaining = db.execute("SELECT COUNT(*) n FROM deletion_tasks").fetchone()["n"]
-        removals = db.execute("SELECT COUNT(*) n FROM community_removal_tasks").fetchone()["n"]
-        exhausted = db.execute(
-            "SELECT id,message_id,reason FROM deletion_tasks WHERE attempts>=? "
-            "AND substr(reason,1,7)='review:' ORDER BY id LIMIT 8",
-            (MAX_DELETION_ATTEMPTS,),
-        ).fetchall()
-        ack_buttons = [[InlineKeyboardButton(
-            f"Confirm manually deleted · {row['message_id']}"[:60],
-            callback_data=f"admin:cleanup_ack:{row['id']}",
-        )] for row in exhausted]
-        ack_markup = InlineKeyboardMarkup(ack_buttons + [[InlineKeyboardButton("Dashboard", callback_data="admin:home")]])
-        notice = (
-            "<p>Some review messages cannot be deleted by the bot. Delete each listed message manually in this private chat, then confirm it below.</p>"
-            if exhausted else ""
-        )
-        await edit_query(q, f"<h2>PRIVACY CLEANUP</h2><p>Outstanding message deletions: <b>{remaining}</b></p><p>Outstanding community removals: <b>{removals}</b></p>{notice}", reply_markup=ack_markup if exhausted else admin_back())
-    elif action == "audit":
-        page = max(0, min(int(parts[2]) if len(parts) > 2 else 0, 10000))
-        rows = db.execute(
-            "SELECT target_id,event,created_at FROM audit_events ORDER BY id DESC LIMIT 8 OFFSET ?",
-            (page * 8,),
-        ).fetchall()
-        labels = {
-            "application_submitted": "Application submitted",
-            "application_withdrawn": "Application withdrawn",
-            "submission_withdrawn": "Submission withdrawn",
-            "approved": "Application approved",
-            "rejected": "Application rejected",
-            "access_revoked": "Access revoked",
-            "member_banned": "Member banned",
-            "member_unbanned": "Member unbanned",
-            "trusted_authorized": "Legacy authorization",
-            "invitation_published": "Invitation issued",
-            "invitation_delivery_failed": "Invitation delivery failed",
-            "application_expired": "Application expired",
-        }
-        body = "".join(
-            f"<p><b>{escape(labels.get(r['event'], r['event'].replace('_', ' ').title()))}</b>"
-            f" · {member_label(r['target_id'])}"
-            f" <i>— {escape(r['created_at'][:16].replace('T', ' '))} UTC</i></p>"
-            for r in rows
-        ) if rows else "<p>No activity recorded on this page.</p>"
-        nav = []
-        if page > 0:
-            nav.append(InlineKeyboardButton("Newer", callback_data=f"admin:audit:{page-1}"))
-        if len(rows) == 8:
-            nav.append(InlineKeyboardButton("Older", callback_data=f"admin:audit:{page+1}"))
-        buttons = [nav] if nav else []
-        buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin:home")])
-        await edit_query(q, f"<h2>RECENT ACTIVITY</h2><p>Page {page + 1} · newest first</p>{body}",
-                         reply_markup=InlineKeyboardMarkup(buttons))
-    elif action == "stats":
-        rows = db.execute("SELECT status,COUNT(*) n FROM users GROUP BY status").fetchall()
-        body = ("<ul>" + "".join(
-            f"<li><b>{escape(r['status'].title())}</b> · {r['n']}</li>" for r in rows
-        ) + "</ul>") if rows else "<p>No records.</p>"
-        await edit_query(q, "<h2>VERIFICATION OVERVIEW</h2><hr/>" + body, reply_markup=admin_back())
-    else:
-        await edit_query(q, "<h2>BUTTON UNAVAILABLE</h2><p>Return to the dashboard and try again.</p>",
-                         reply_markup=admin_back())
+admin_callback = partial(administration.admin_callback, runtime)
 
 
 async def withdraw_application(context, uid):
@@ -2705,184 +1754,7 @@ async def withdraw_application(context, uid):
     return "withdrawn"
 
 
-async def dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    data = q.data or ""
-    parts = data.split(":")
-    if parts[0] == "admin":
-        await admin_callback(q, context, parts[1], parts)
-        return
-    if parts[0] != "user":
-        await q.answer()
-        return
-    uid = q.from_user.id
-    await q.answer()
-    action = parts[1]
-    if get_status(uid) in ("banned", "unbanning"):
-        clear_session(uid)
-        message = "This account is permanently blocked from verification and admission." if get_status(uid) == "banned" else "The Telegram unban is still processing. Try again shortly."
-        await edit_query(q, "<h2>VERIFICATION UNAVAILABLE</h2><p>" + message + "</p>", reply_markup=main_menu(uid))
-        return
-    if action == "start":
-        await begin_verification(q, uid)
-    elif action == "resume":
-        if get_status(uid) not in ("new", "expired"):
-            await edit_query(q, "<h2>REQUEST ALREADY RECORDED</h2><p>This account cannot resume a new application.</p>", reply_markup=main_menu(uid))
-            return
-        stage, _ = get_session(uid)
-        if stage == "consent":
-            await edit_query(q, consent_text(), reply_markup=consent_markup())
-        elif stage in ("dob", "dob_year"):
-            save_session(uid, "dob_year", {"prompt_message_id": q.message.message_id, "year_page": 2})
-            await edit_query(q, dob_year_text(), reply_markup=dob_year_markup(2))
-        elif stage == "dob_month":
-            stage, payload = get_session(uid)
-            year = int(payload["dob_year"])
-            page = int(payload.get("year_page", 2))
-            await edit_query(q, dob_month_text(year), reply_markup=dob_month_markup(year, page))
-        elif stage == "dob_day":
-            stage, payload = get_session(uid)
-            year, month = int(payload["dob_year"]), int(payload["dob_month"])
-            page = int(payload.get("year_page", 2))
-            await edit_query(q, dob_day_text(year, month), reply_markup=dob_day_markup(year, month, page))
-        elif stage == "license":
-            await edit_query(q, "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>Tap the attachment icon (📎), select Gallery or Photos, and upload a clear photo of the front of your ID.</p>", reply_markup=cancel_button())
-        elif stage == "selfie":
-            await edit_query(q, "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>Tap the attachment icon (📎), select Gallery or Photos, and upload a clear selfie showing your face.</p>", reply_markup=cancel_button())
-        else:
-            await edit_query(q, "<h2>NO ACTIVE SESSION</h2><p>Start a new verification from the main screen.</p>", reply_markup=main_menu(uid))
-    elif action == "consent":
-        stage, payload = get_session(uid)
-        if stage != "consent":
-            await edit_query(q, "<h2>SESSION EXPIRED</h2><p>Start again from the main screen.</p>", reply_markup=main_menu(uid))
-            return
-        payload["prompt_message_id"] = q.message.message_id
-        payload["year_page"] = 2
-        save_session(uid, "dob_year", payload)
-        await edit_query(q, dob_year_text(), reply_markup=dob_year_markup(2))
-    elif action == "dobyears":
-        page = int(parts[2])
-        stage, payload = get_session(uid)
-        if page < 0 or page > 12:
-            await edit_query(q, "<h2>INVALID SELECTION</h2><p>Choose a year from the calendar.</p>", reply_markup=dob_year_markup())
-            return
-        if stage not in ("dob_year", "dob", "dob_month", "dob_day"):
-            await edit_query(q, "<h2>SESSION EXPIRED</h2><p>Start again from the main screen.</p>", reply_markup=main_menu(uid))
-            return
-        payload["year_page"] = page
-        save_session(uid, "dob_year", payload)
-        await edit_query(q, dob_year_text(), reply_markup=dob_year_markup(page))
-    elif action == "dobyear":
-        year, page = int(parts[2]), int(parts[3])
-        stage, payload = get_session(uid)
-        current_year = local_community_date().year
-        if stage not in ("dob_year", "dob", "dob_month", "dob_day") or year < current_year - 120 or year > current_year:
-            await edit_query(q, "<h2>INVALID SELECTION</h2><p>Choose a birth year from the calendar.</p>", reply_markup=main_menu(uid))
-            return
-        payload["dob_year"] = year
-        payload["year_page"] = page
-        payload.pop("dob_month", None)
-        save_session(uid, "dob_month", payload)
-        await edit_query(q, dob_month_text(year), reply_markup=dob_month_markup(year, page))
-    elif action == "dobmonth":
-        stage, payload = get_session(uid)
-        if stage != "dob_month":
-            await edit_query(q, "<h2>SESSION EXPIRED</h2><p>Choose your birth year again.</p>", reply_markup=dob_year_markup())
-            return
-        month = int(parts[2])
-        if month < 1 or month > 12:
-            await edit_query(q, "<h2>INVALID SELECTION</h2><p>Choose a valid month.</p>", reply_markup=main_menu(uid))
-            return
-        payload["dob_month"] = month
-        save_session(uid, "dob_day", payload)
-        await edit_query(q, dob_day_text(int(payload["dob_year"]), month),
-                         reply_markup=dob_day_markup(int(payload["dob_year"]), month, int(payload.get("year_page", 2))))
-    elif action == "dobbackmonth":
-        stage, payload = get_session(uid)
-        if stage not in ("dob_day", "dob_month"):
-            await edit_query(q, dob_year_text(), reply_markup=dob_year_markup())
-            return
-        year, page = int(payload["dob_year"]), int(payload.get("year_page", 2))
-        save_session(uid, "dob_month", payload)
-        await edit_query(q, dob_month_text(year), reply_markup=dob_month_markup(year, page))
-    elif action == "dobday":
-        stage, payload = get_session(uid)
-        if stage != "dob_day":
-            await edit_query(q, "<h2>SESSION EXPIRED</h2><p>Choose your birth year again.</p>", reply_markup=dob_year_markup())
-            return
-        year, month, day = int(payload["dob_year"]), int(payload["dob_month"]), int(parts[2])
-        try:
-            dob = date(year, month, day)
-            dob_text = dob.strftime("%m/%d/%Y")
-            _, age = parse_dob_and_age(dob_text, local_community_date())
-        except (ValueError, TypeError):
-            await edit_query(q, "<h2>INVALID DATE</h2><p>Choose a valid date.</p>", reply_markup=dob_day_markup(year, month))
-            return
-        if age < 21:
-            # A mistaken calendar selection must not permanently reject an account.
-            # The submitted ID is still manually checked before approval.
-            clear_session(uid)
-            await edit_query(
-                q,
-                "<h2>DATE NOT ELIGIBLE</h2><p>The selected date is under 21. If you selected the wrong date, start again and correct it.</p>",
-                reply_markup=main_menu(uid),
-            )
-            return
-        payload["dob"] = dob_text
-        await edit_query(q,
-            "<h2>02 / 03</h2><h3>IDENTIFICATION</h3><p>"
-            "Tap the attachment icon (📎), select Gallery or Photos, and upload a clear photo of the front of your ID. "
-            "The date of birth and ID photo must be readable.</p>",
-            reply_markup=cancel_button())
-        save_session(uid, "license", payload)
-    elif action == "cancel":
-        async with submission_lock(uid):
-            status = get_status(uid)
-            stage, _ = get_session(uid)
-            if status not in ("new", "expired"):
-                await edit_query(
-                    q,
-                    "<h2>REQUEST ALREADY RECORDED</h2><p>This application has already entered processing or received a decision. Use Application status for its current state.</p>",
-                    reply_markup=main_menu(uid),
-                )
-            elif not stage:
-                await edit_query(
-                    q,
-                    "<h2>NO ACTIVE VERIFICATION</h2><p>There is no application in progress to cancel.</p>",
-                    reply_markup=main_menu(uid),
-                )
-            else:
-                clear_session(uid)
-                await edit_query(
-                    q,
-                    "<h2>VERIFICATION CANCELLED</h2><p>No application was submitted.</p>",
-                    reply_markup=main_menu(uid),
-                )
-    elif action == "status":
-        status = get_status(uid)
-        messages = {
-            "new": "<i>No application has been submitted.</i>",
-            "pending": "<h3>IN REVIEW</h3><p>Your request is awaiting an administrator decision.</p>",
-            "submitting": "<h3>SUBMISSION PROCESSING</h3><p>Your materials are being delivered for review.</p>",
-            "approved": "<h3>APPROVED</h3><p>Use the REQUEST CHANNEL ACCESS button in your approval message to request channel access.</p>",
-            "rejected": "<h3>NOT APPROVED</h3><p>Contact the administrator if you believe this is an error.</p>",
-            "revoked": "<h2>ACCESS REVOKED</h2><p>You may reapply after removal cleanup completes.</p>",
-            "expired": "<h3>EXPIRED</h3><p>You can submit a new request.</p>",
-        }
-        await edit_query(q, "<h2>REQUEST STATUS</h2><hr/>" + messages.get(status, "Status unavailable."), reply_markup=main_menu(uid))
-    elif action == "delete":
-        result = await withdraw_application(context, uid)
-        if result == "locked":
-            await edit_query(q,
-                "<h2>RECORD RETAINED</h2><p>This application has already received a decision. Contact the administrator if you need a correction.</p>",
-                reply_markup=main_menu(uid))
-            return
-        await edit_query(q,
-            "<h2>REQUEST WITHDRAWN</h2><p>Your pending application has been withdrawn. Its review images were deleted or queued for automatic deletion.</p>",
-            reply_markup=main_menu(uid))
-    else:
-        await edit_query(q, "<h2>BUTTON UNAVAILABLE</h2><p>Return to the dashboard and try again.</p>",
-                         reply_markup=main_menu(uid))
+dispatch_callback = partial(applicant.dispatch_callback, runtime)
 
 
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2891,7 +1763,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         await dispatch_callback(update, context)
     except Exception as exc:
-        log.exception("Button action failed (%s)", (query.data or "unknown")[:80])
+        log.exception("Button action failed (%s)", (query.data or "unknown").split(":")[0])
         try:
             uid = query.from_user.id
             failure_text = "<h2>ACTION NOT COMPLETED</h2><p>The action failed. Return to the main screen and try again.</p>"
@@ -2907,7 +1779,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.exception("Could not display button-action failure to user %s", query.from_user.id)
         try:
             await send_ui_message(ADMIN_ID,
-                f"<h3>BUTTON ACTION FAILED</h3><p><code>{escape((query.data or 'unknown')[:80])}</code></p>"
+                f"<h3>BUTTON ACTION FAILED</h3><p><code>{escape((query.data or 'unknown').split(':')[0])}</code></p>"
                 f"<footer>{escape(type(exc).__name__)}"
                 + (": " + escape(str(exc).replace(TOKEN, "[redacted]")[:240])
                    if isinstance(exc, TelegramError) else "") + "</footer>")
@@ -2915,234 +1787,16 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.exception("Could not alert administrator about button failure")
 
 
-async def revoke_account(context, target_id, actor_id=ADMIN_ID):
-    """Serialize revocation with join-request admission and invitation delivery."""
-    if actor_id != ADMIN_ID:
-        raise PermissionError("Only the configured administrator may revoke access.")
-    async with account_action_lock():
-        result = await _revoke_account_locked(context, target_id, actor_id)
-    # Notify outside the account lock; the notification helper acquires it
-    # independently to serialize delivery with reapplication and retry sweeps.
-    if result.get("removed") and result.get("invite_revoked"):
-        await notify_reapplication_ready(context, target_id)
-    return result
+revoke_account = partial(moderation.revoke_account, runtime)
 
 
-async def _revoke_account_locked(context, target_id, actor_id):
-    """Atomically revoke authorization and persist community removal before API calls."""
-    if target_id <= 0 or target_id == ADMIN_ID:
-        raise ValueError("Invalid revocation target.")
-    if get_status(target_id) == "banned":
-        return {"status": "banned", "removed": False, "invite_revoked": True}
-    with db.transaction():
-        db.execute(
-            "INSERT INTO users(user_id,status,dob,updated_at,review_message_ids,keep_review,source) "
-            "VALUES(?,'revoked',NULL,?,'[]',0,'revoked') "
-            "ON CONFLICT(user_id) DO UPDATE SET status='revoked',dob=NULL,updated_at=excluded.updated_at,source='revoked'",
-            (target_id, now()),
-        )
-        # Revocation invalidates the applicant's in-progress verification data.
-        # Reapplication also clears legacy sessions atomically at its state change.
-        db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
-        db.execute("DELETE FROM review_evidence WHERE user_id=?", (target_id,))
-        # A later revocation after a successful reapplication must generate a
-        # fresh readiness notification rather than inheriting the old marker.
-        db.execute("DELETE FROM settings WHERE key=?", (f"reapplication_ready_notified:{target_id}",))
-        db.execute(
-            "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
-            "VALUES(?,0,?,?,'remove') ON CONFLICT(user_id) DO UPDATE SET attempts=0,last_error=NULL,next_attempt_at=excluded.next_attempt_at,action='remove'",
-            (target_id, now(), now()),
-        )
-
-    # Join requests now fail closed; removal is durable even if this worker stops.
-    await delete_review_messages(context, target_id)
-
-    invite = db.execute(
-        "SELECT invite_link FROM invite_links WHERE user_id=?", (target_id,)
-    ).fetchone()
-    invite_revoked = invite is None
-    if invite:
-        try:
-            await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
-        except TelegramError:
-            log.exception("Could not revoke outstanding invite for %s", target_id)
-            invite_revoked = False
-        else:
-            db.execute("DELETE FROM invite_links WHERE user_id=?", (target_id,))
-            db.commit()
-            invite_revoked = True
-
-    removed = False
-    try:
-        await context.bot.ban_chat_member(CHANNEL_ID, target_id)
-        await context.bot.unban_chat_member(CHANNEL_ID, target_id, only_if_banned=True)
-        if invite_revoked:
-            db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
-        else:
-            retry_at = (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()
-            db.execute(
-                "UPDATE community_removal_tasks SET attempts=1,last_error='InviteRevocationPending',next_attempt_at=? WHERE user_id=?",
-                (retry_at, target_id),
-            )
-        db.commit()
-        removed = True
-    except TelegramError as exc:
-        log.exception("Could not remove revoked user %s; durable retry remains queued", target_id)
-        task = db.execute(
-            "SELECT attempts FROM community_removal_tasks WHERE user_id=?", (target_id,)
-        ).fetchone()
-        if task:
-            attempts = task["attempts"] + 1
-            delay = min(3600, 60 * (2 ** min(attempts - 1, 6)))
-            retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
-            db.execute(
-                "UPDATE community_removal_tasks SET attempts=?,last_error=?,next_attempt_at=? WHERE user_id=?",
-                (attempts, type(exc).__name__, retry_at, target_id),
-            )
-            db.commit()
-
-    audit(
-        actor_id,
-        target_id,
-        "access_revoked",
-        f"removed={removed};invite_revoked={invite_revoked}",
-    )
-    return {
-        "status": "revoked",
-        "removed": removed,
-        "invite_revoked": invite_revoked,
-    }
+_revoke_account_locked = partial(moderation._revoke_account_locked, runtime)
 
 
-async def ban_account(context, target_id, actor_id=ADMIN_ID):
-    """Persist a terminal ban before Telegram side effects; retry failures durably."""
-    if actor_id != ADMIN_ID:
-        raise PermissionError("Only the configured administrator may ban members.")
-    if target_id <= 0 or target_id == ADMIN_ID:
-        raise ValueError("Invalid ban target.")
-    async with account_action_lock():
-        if not has_interacted_with_bot(target_id):
-            raise ValueError("Cannot ban an account that has never interacted with the bot.")
-        previous_status = get_status(target_id)
-        with db.transaction():
-            if previous_status != "banned":
-                db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:banned",))
-            db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:reinstated",))
-            queue_user_status_notice(target_id, "banned")
-            db.execute(
-                "INSERT INTO users(user_id,status,dob,updated_at,review_message_ids,keep_review,source) "
-                "VALUES(?,'banned',NULL,?,'[]',0,'admin_ban') "
-                "ON CONFLICT(user_id) DO UPDATE SET status='banned',dob=NULL,updated_at=excluded.updated_at,source='admin_ban'",
-                (target_id, now()),
-            )
-            db.execute(
-                "INSERT INTO community_removal_tasks(user_id,attempts,created_at,next_attempt_at,action) "
-                "VALUES(?,0,?,?,'ban') ON CONFLICT(user_id) DO UPDATE SET attempts=0,last_error=NULL,next_attempt_at=excluded.next_attempt_at,action='ban'",
-                (target_id, now(), now()),
-            )
-            queue_terminal_evidence_cleanup(target_id)
-        await delete_review_messages(context, target_id)
-        invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target_id,)).fetchone()
-        invite_revoked = invite is None
-        if invite:
-            try:
-                await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
-                db.execute("DELETE FROM invite_links WHERE user_id=?", (target_id,))
-                db.commit()
-                invite_revoked = True
-            except TelegramError as exc:
-                log.warning("Could not revoke invitation for banned account %s: %s", target_id, type(exc).__name__)
-        banned = False
-        try:
-            await context.bot.ban_chat_member(CHANNEL_ID, target_id)
-            banned = True
-            if invite_revoked:
-                db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
-            db.commit()
-        except TelegramError as exc:
-            task = db.execute("SELECT attempts FROM community_removal_tasks WHERE user_id=?", (target_id,)).fetchone()
-            if task:
-                attempts = task["attempts"] + 1
-                retry_at = (datetime.now(timezone.utc) + timedelta(seconds=min(3600, 60 * (2 ** min(attempts - 1, 6))))).isoformat()
-                db.execute(
-                    "UPDATE community_removal_tasks SET attempts=?,last_error=?,next_attempt_at=? WHERE user_id=?",
-                    (attempts, type(exc).__name__, retry_at, target_id),
-                )
-                db.commit()
-        audit(actor_id, target_id, 'member_banned', f'banned={banned};invite_revoked={invite_revoked}')
-        # The account-level ban is authoritative even if Telegram removal is queued.
-        # Notify users who have never submitted an application as well.
-        await deliver_user_status_notice(target_id, "banned")
-        return {"banned": banned, "invite_revoked": invite_revoked}
+ban_account = partial(moderation.ban_account, runtime)
 
 
-async def unban_account(context, target_id, actor_id=ADMIN_ID):
-    """Persist a non-admissible unbanning state and durable unban task before side effects."""
-    if actor_id != ADMIN_ID:
-        raise PermissionError("Only the configured administrator may unban members.")
-    if target_id <= 0 or target_id == ADMIN_ID:
-        raise ValueError("Invalid unban target.")
-    async with account_action_lock():
-        if get_status(target_id) != "banned":
-            return False
-        # Keep admission closed until Telegram completes the unban.
-        with db.transaction():
-            db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:reinstated",))
-            db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:banned",))
-            db.execute(
-                "UPDATE users SET status='unbanning',dob=NULL,updated_at=?,source='unbanning' WHERE user_id=? AND status='banned'",
-                (now(), target_id),
-            )
-            db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
-            db.execute("DELETE FROM review_evidence WHERE user_id=?", (target_id,))
-            db.execute(
-                "INSERT INTO community_removal_tasks(user_id,attempts,last_error,created_at,next_attempt_at,action) "
-                "VALUES(?,0,NULL,?,?,'unban') ON CONFLICT(user_id) DO UPDATE SET "
-                "attempts=0,last_error=NULL,created_at=excluded.created_at,next_attempt_at=excluded.next_attempt_at,action='unban'",
-                (target_id, now(), now()),
-            )
-        try:
-            await context.bot.unban_chat_member(CHANNEL_ID, target_id, only_if_banned=True)
-            invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target_id,)).fetchone()
-            invite_revoked = True
-            if invite:
-                try:
-                    await context.bot.revoke_chat_invite_link(CHANNEL_ID, invite["invite_link"])
-                    db.execute("DELETE FROM invite_links WHERE user_id=?", (target_id,))
-                except TelegramError:
-                    invite_revoked = False
-                    log.warning("Unbanned account %s still has an invitation awaiting revocation", target_id)
-            with db.transaction():
-                if invite_revoked:
-                    db.execute(
-                        "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',keep_review=0,updated_at=?,source='unbanned' WHERE user_id=? AND status='unbanning'",
-                        (now(), target_id),
-                    )
-                if invite_revoked:
-                    queue_user_status_notice(target_id, "reinstated")
-                    db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
-                else:
-                    db.execute(
-                        "UPDATE community_removal_tasks SET attempts=1,last_error='InviteRevocationPending',next_attempt_at=? WHERE user_id=?",
-                        ((datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(), target_id),
-                    )
-        except TelegramError as exc:
-            task = db.execute("SELECT attempts FROM community_removal_tasks WHERE user_id=?", (target_id,)).fetchone()
-            attempts = (task["attempts"] if task else 0) + 1
-            retry_at = (datetime.now(timezone.utc) + timedelta(seconds=min(3600, 60 * (2 ** min(attempts - 1, 6))))).isoformat()
-            db.execute(
-                "UPDATE community_removal_tasks SET attempts=?,last_error=?,next_attempt_at=?,action='unban' WHERE user_id=?",
-                (attempts, type(exc).__name__, retry_at, target_id),
-            )
-            db.commit()
-            log.warning("Unban for account %s remains queued for retry: %s", target_id, type(exc).__name__)
-        ready = get_status(target_id) == "new" and not db.execute(
-            "SELECT 1 FROM community_removal_tasks WHERE user_id=?", (target_id,)
-        ).fetchone()
-        if ready:
-            await deliver_user_status_notice(target_id, "reinstated")
-        audit(actor_id, target_id, "member_unbanned", "account reset to new after Telegram unban; invitation cleanup retries if needed")
-        return "queued" if db.execute("SELECT 1 FROM community_removal_tasks WHERE user_id=?", (target_id,)).fetchone() else True
+unban_account = partial(moderation.unban_account, runtime)
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3169,358 +1823,31 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await send_ui_message(update.effective_chat.id, "<p>Use the buttons below to continue.</p>", reply_markup=main_menu(uid))
 
-async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, file_ref):
-    # Channel/group posts are not applicant messages. Ignore them before
-    # dereferencing effective_user or attempting to reply into a channel.
-    if not update.effective_chat or update.effective_chat.type != "private":
-        return
-    if not update.effective_user:
-        return
-    uid = update.effective_user.id
-    if is_admin(uid):
-        return
-
-    enqueue_deletion(uid, update.message.message_id, "applicant_identity_upload")
-    await delete_message_tracked(context, uid, update.message.message_id, "applicant_identity_upload")
-
-    async with submission_lock(uid):
-        status = get_status(uid)
-        stage, payload = get_session(uid)
-        if status not in ("new", "expired"):
-            await send_ui_message(
-                uid,
-                "<h2>REQUEST ALREADY RECORDED</h2><p>Your account already has an application or decision on file.</p>",
-                reply_markup=main_menu(uid),
-            )
-            return
-        if stage not in ("license", "selfie"):
-            await send_ui_message(
-                uid,
-                "<p>Use the buttons below to begin verification.</p>",
-                reply_markup=main_menu(uid),
-            )
-            return
-        if not session_dob_is_eligible(payload.get("dob"), local_community_date()):
-            clear_session(uid)
-            await send_ui_message(
-                uid,
-                "<h2>VERIFICATION UPDATE</h2><p>Age requirements have changed. Restart verification and select your date of birth again.</p>",
-                reply_markup=main_menu(uid),
-            )
-            return
-
-        if stage == "license":
-            payload["license_file"] = file_ref
-            # Persist the new stage before updating Telegram so a transient edit
-            # failure cannot leave the applicant's saved state one step behind.
-            save_session(uid, "selfie", payload)
-            await edit_prompt(
-                context,
-                uid,
-                payload,
-                "<h2>03 / 03</h2><h3>FACE PHOTO</h3><p>"
-                "Tap the attachment icon (📎), select Gallery or Photos, and upload a clear selfie showing your face. "
-                "</p><footer>Send as a photo or image file to preserve original quality.</footer>",
-                cancel_button(),
-            )
-            return
-
-        license_file = payload.get("license_file")
-        if not license_file and payload.get("license_file_id"):
-            license_file = {"kind": "photo", "file_id": payload["license_file_id"]}
-        dob = payload.get("dob")
-        if not license_file or not dob:
-            clear_session(uid)
-            await send_ui_message(
-                uid,
-                "<h2>SESSION INCOMPLETE</h2><p>Start again from the main screen.</p>",
-                reply_markup=main_menu(uid),
-            )
-            return
-
-        # Ensure first-time applicants have a row before the compare-and-set.
-        ensure_user(uid)
-
-        # Reserve and complete this applicant's submission under a per-user lock.
-        # Recovery and cancellation use the same lock, so they cannot mistake a
-        # live Telegram upload for a crashed worker or cancel half a submission.
-        reserved = transition_user(uid, "new", "submitting")
-        if not reserved:
-            reserved = transition_user(uid, "expired", "submitting")
-        if not reserved:
-            await send_ui_message(
-                uid,
-                "<h2>REQUEST ALREADY RECORDED</h2><p>Your submission is already being processed.</p>",
-                reply_markup=main_menu(uid),
-            )
-            return
-
-        user = update.effective_user
-        username = "@" + user.username if user.username else "(no username)"
-        review_ids = []
-        submission_committed = False
-        try:
-            record_profile(user)
-            review_html = (
-                "<b>NEW APPLICATION</b>\n"
-                + "CASE ID · <code>" + str(uid) + "</code>\n"
-                + escape(user.full_name) + "\n"
-                + escape(username) + "\n"
-                + "DOB · <code>" + escape(dob) + "</code>\n"
-                + "<i>Manual review only · authenticity and liveness are not verified.</i>"
-            )
-            caption, caption_entities = rich_content(review_html)
-            keyboard = InlineKeyboardMarkup([
-                [InlineKeyboardButton("Approve", callback_data=f"admin:approve:{uid}"),
-                 InlineKeyboardButton("Reject", callback_data=f"admin:reject:{uid}")],
-            ])
-            set_review_evidence(uid, dob, (license_file, file_ref))
-            review_ids.extend(await send_review_album(
-                ADMIN_ID, (license_file, file_ref), caption, caption_entities, keyboard
-            ))
-            # Persist Telegram IDs while still submitting so crash recovery can
-            # enqueue deletion of a completed album before resetting the state.
-            db.execute(
-                "UPDATE users SET review_message_ids=?,updated_at=? WHERE user_id=? AND status='submitting'",
-                (json.dumps(review_ids), now(), uid),
-            )
-            db.commit()
-            if not transition_user(uid, "submitting", "pending", review_ids):
-                # A concurrent withdrawal or state change won. Remove the review
-                # material rather than resurrecting the application.
-                for mid in review_ids:
-                    await delete_message_tracked(context, ADMIN_ID, mid, f"review:{uid}")
-                clear_review_evidence(uid)
-                clear_session(uid)
-                return
-            submission_committed = True
-            clear_session(uid)
-            try:
-                audit(uid, uid, "application_submitted")
-            except Exception:
-                # The pending state and review evidence are already committed.
-                log.exception("Application %s is pending but its audit event failed", uid)
-        except Exception:
-            # Once pending is committed, never roll back or delete its review
-            # album because a later notification/audit operation failed.
-            if submission_committed or get_status(uid) in ("pending", "approved", "rejected", "revoked", "banned", "unbanning"):
-                try:
-                    clear_session(uid)
-                except Exception:
-                    log.exception("Could not clear residual session after committed submission for %s", uid)
-                log.exception("Application %s was already committed; post-submit processing failed", uid)
-                return
-            log.exception("Could not submit review for applicant %s", uid)
-            for mid in review_ids:
-                await delete_message_tracked(context, ADMIN_ID, mid, f"failed_submission:{uid}")
-            transition_user(uid, "submitting", "new")
-            clear_review_evidence(uid)
-            clear_session(uid)
-            try:
-                await send_ui_message(
-                    uid,
-                    "<h2>SUBMISSION NOT SENT</h2><p>Your application was not recorded. Please try again later.</p>",
-                    reply_markup=main_menu(uid),
-                )
-            except Exception:
-                log.exception("Could not notify applicant %s that submission failed", uid)
-            return
-
-    # Applicant confirmation is deliberately outside the submission critical
-    # section. Failure to edit the old prompt must not roll back a pending case.
-    try:
-        await edit_prompt(
-            context,
-            uid,
-            payload,
-            "<h2>REQUEST RECEIVED</h2>"
-            "<p>Your materials are with the administrator for review.</p>"
-            "<footer>You will receive a message when a decision is made.</footer>",
-            main_menu(uid),
-        )
-    except Exception:
-        log.exception("Application %s is pending but its confirmation prompt could not be updated", uid)
-        try:
-            await upsert_ui_message(
-                uid,
-                uid,
-                "home",
-                "<h2>REQUEST RECEIVED</h2><p>Your materials are with the administrator for review.</p>",
-                main_menu(uid),
-            )
-        except Exception:
-            log.exception("Could not send fallback submission confirmation to applicant %s", uid)
+process_upload = partial(uploads.process_upload, runtime)
 
 
-async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await process_upload(update, context, {"kind": "photo", "file_id": update.message.photo[-1].file_id})
+handle_photo = partial(uploads.handle_photo, runtime)
 
 
-async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    doc = update.message.document
-    if update.effective_chat.type != "private":
-        await send_ui_message(update.effective_chat.id, "<h3>PRIVATE CHAT REQUIRED</h3><p>Continue verification in a private chat with this bot.</p>")
-        return
-    if doc.mime_type not in {"image/jpeg", "image/png", "image/webp"} or (doc.file_size and doc.file_size > 10 * 1024 * 1024):
-        uid = update.effective_user.id
-        await delete_message_tracked(context, uid, update.message.message_id, "rejected_identity_document")
-        stage, payload = get_session(uid)
-        await edit_prompt(
-            context, uid, payload,
-            "<h3>FILE NOT ACCEPTED</h3><p>Send a JPEG, PNG, or WEBP image up to 10 MB.</p>",
-            cancel_button() if stage in ("license", "selfie") else main_menu(uid))
-        if stage:
-            save_session(uid, stage, payload)
-        return
-    await process_upload(update, context, {"kind": "document", "file_id": doc.file_id})
+handle_document = partial(uploads.handle_document, runtime)
 
 
-async def startup_maintenance(app):
-    # Hide the command menu; the platform's built-in Start action still bootstraps private chats.
-    try:
-        await telegram_api("setMyCommands", {"commands": []})
-    except TelegramError:
-        log.exception("Could not clear the bot command menu")
-    db.execute("DELETE FROM settings WHERE key IN ('verification_channel_id','verification_post_id')")
-    db.commit()
-    expired = expire_sessions(24)
-    pending_expired = await expire_pending_applications(app)
-    if expired or pending_expired:
-        log.info("Expired %s abandoned sessions and %s stale applications.", expired, pending_expired)
-    async with account_action_lock():
-        reconcile_terminal_review_evidence()
-    await retry_deletions(app)
-    await retry_community_removals(app)
-    await retry_pending_user_status_notices()
-    app.create_task(maintenance_loop(app))
+startup_maintenance = partial(maintenance.startup_maintenance, runtime)
 
 
-async def expire_pending_applications(context, days=1):
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-    rows = db.execute("SELECT user_id FROM users WHERE status='pending' AND updated_at < ?", (cutoff,)).fetchall()
-    stale_submissions = db.execute(
-        "SELECT user_id FROM users WHERE status='submitting' AND updated_at < ?",
-        ((datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat(),),
-    ).fetchall()
-    for stale in stale_submissions:
-        uid = stale["user_id"]
-        async with submission_lock(uid):
-            recovered = False
-            recovered_album_ids = False
-            recovered_evidence = False
-            # Reconcile any album whose Telegram send completed before a worker crash.
-            with db.transaction():
-                row = db.execute(
-                    "SELECT review_message_ids FROM users WHERE user_id=? AND status='submitting'",
-                    (uid,),
-                ).fetchone()
-                if not row:
-                    continue
-                try:
-                    ids = json.loads(row["review_message_ids"] or "[]")
-                except (TypeError, json.JSONDecodeError):
-                    ids = []
-                evidence = db.execute(
-                    "SELECT 1 FROM review_evidence WHERE user_id=?", (uid,)
-                ).fetchone()
-                if ids:
-                    # The album IDs were committed before the worker crashed. Keep
-                    # the delivered review album and evidence; deleting either here
-                    # would silently discard a successfully submitted application.
-                    changed = db.execute(
-                        "UPDATE users SET status='pending',updated_at=? "
-                        "WHERE user_id=? AND status='submitting'",
-                        (now(), uid),
-                    ).rowcount
-                    if changed == 1:
-                        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-                        recovered = True
-                        recovered_album_ids = True
-                        recovered_evidence = bool(evidence)
-                        recovery_event = "submission_recovered_for_admin_review"
-                elif evidence:
-                    # The Telegram send may have completed just before the worker
-                    # died, but its message IDs were not committed. Preserve the
-                    # evidence and move the case to pending so an admin can restore
-                    # the review album instead of silently losing the application.
-                    changed = db.execute(
-                        "UPDATE users SET status='pending',review_message_ids='[]',updated_at=? "
-                        "WHERE user_id=? AND status='submitting'",
-                        (now(), uid),
-                    ).rowcount
-                    if changed == 1:
-                        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-                        recovered = True
-                        recovery_event = "submission_recovered_for_admin_review"
-                else:
-                    changed = db.execute(
-                        "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',updated_at=? "
-                        "WHERE user_id=? AND status='submitting'",
-                        (now(), uid),
-                    ).rowcount
-                    if changed == 1:
-                        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-                        recovered = True
-                        recovery_event = "submission_reservation_expired"
-        if recovered:
-            audit(ADMIN_ID, uid, recovery_event)
-            if recovery_event == "submission_recovered_for_admin_review":
-                try:
-                    if recovered_album_ids and recovered_evidence:
-                        detail = (
-                            "The original review album and its stored evidence were preserved. "
-                            "Continue reviewing that existing album; do not restore a duplicate."
-                        )
-                    elif recovered_album_ids:
-                        detail = (
-                            "The original review album was preserved, but its database evidence record "
-                            "is missing. Inspect the existing Telegram album; do not restore a duplicate."
-                        )
-                    else:
-                        detail = (
-                            "The evidence was preserved, but no album IDs were saved. Restore the case "
-                            "from Review Queue, then check this chat for an earlier album with the same "
-                            "Case ID and manually delete any duplicate."
-                        )
-                    await send_ui_message(
-                        ADMIN_ID,
-                        "<h2>SUBMISSION RECOVERED FOR REVIEW</h2>"
-                        f"<p>Case <code>{uid}</code> has been restored to the review queue.</p>"
-                        f"<p>{detail}</p>",
-                    )
-                except TelegramError:
-                    log.exception("Could not alert administrator about recovered submission %s", uid)
-    expired_count = 0
-    for row in rows:
-        uid = row["user_id"]
-        # The state claim and durable deletion outbox are one transaction.
-        # A crash after commit cannot strand review evidence without a retry task.
-        if not claim_expiration_and_queue_cleanup(uid):
-            continue
-        audit(ADMIN_ID, uid, "application_expired")
-        expired_count += 1
-    return expired_count
+expire_pending_applications = partial(maintenance.expire_pending_applications, runtime)
 
 
-async def maintenance_loop(app):
-    while True:
-        await asyncio.sleep(900)
-        try:
-            expired = expire_sessions(24)
-            pending_expired = await expire_pending_applications(app)
-            await retry_deletions(app)
-            await retry_community_removals(app)
-            await retry_pending_user_status_notices()
-            if pending_expired:
-                log.info("Expired %s stale pending applications.", pending_expired)
-            if expired:
-                log.info("Expired %s abandoned verification sessions.", expired)
-        except Exception:
-            log.exception("Scheduled privacy maintenance failed")
-            try:
-                await send_ui_message(ADMIN_ID, "<h3>PRIVACY CLEANUP FAILED</h3><p>Check service logs.</p>")
-            except TelegramError:
-                pass
+retry_joins = partial(maintenance.retry_joins, runtime)
+
+
+maintenance_once = partial(maintenance.maintenance_once, runtime)
+
+
+maintenance_loop = partial(maintenance.maintenance_loop, runtime)
+
+
+stop_maintenance = partial(maintenance.stop_maintenance, runtime)
 
 
 async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -3581,22 +1908,14 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
     record_profile(request.from_user)
     uid = request.from_user.id
     async with account_action_lock():
-        # Read authorization while holding the same lock used by revocation.
-        # A request cannot pass an approved-state check concurrently with revoke.
-        decision = join_request_decision(get_status(uid))
-        try:
-            if decision == "approve":
-                await context.bot.approve_chat_join_request(CHANNEL_ID, uid)
-                log.info("Approved join request for authorized account %s", uid)
-            else:
-                await context.bot.decline_chat_join_request(CHANNEL_ID, uid)
-                log.warning("Declined join request for unauthorized account %s", uid)
-        except TelegramError:
-            log.exception("Could not process join request for %s", uid)
+        stamp = getattr(request, "date", None)
+        recovery.enqueue(db, uid, stamp.astimezone(timezone.utc).isoformat() if stamp else now())
+        await recovery.deliver(db, context.bot, CHANNEL_ID, uid, get_status)
 
 
 def main():
     acquire_worker_lock()
+    evidence.migrate(db, vault)
     app = Application.builder().token(TOKEN).defaults(
         Defaults(parse_mode=ParseMode.HTML)
     ).build()
@@ -3607,6 +1926,7 @@ def main():
     app.add_handler(ChatJoinRequestHandler(handle_join_request))
     app.add_handler(ChatMemberHandler(handle_chat_member, ChatMemberHandler.CHAT_MEMBER))
     app.post_init = startup_maintenance
+    app.post_stop = stop_maintenance
     app.post_shutdown = close_api_client
     # Explicitly scope every applicant message handler to private chats.
     app.add_handler(MessageHandler(private_chat & filters.PHOTO, handle_photo))
