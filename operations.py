@@ -50,6 +50,13 @@ async def status(db, bot, channel, health):
             f"Join retries stopped · {blocked}",
             f"Membership cleanup · {count('community_removal_tasks')}",
             f"Message cleanup · {count('deletion_tasks')}",
+            "Outstanding status notices · "
+            + str(
+                count(
+                    "settings WHERE key LIKE ? AND value <> ?",
+                    ("user_status_notice:%", "sent"),
+                )
+            ),
             "Invites needing review · "
             + str(count("invite_links WHERE notification_status <> 'sent'")),
             "Use Approved accounts to resend an invitation.",

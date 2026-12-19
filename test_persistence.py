@@ -189,6 +189,7 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(ids, [8101, 8102])
         self.assertEqual(api.await_args_list[0].args[0], "sendMediaGroup")
+        self.assertIs(api.await_args_list[0].args[1]["protect_content"], True)
         media = api.await_args_list[0].args[1]["media"]
         self.assertEqual([item["type"] for item in media], ["photo", "photo"])
         self.assertEqual(media[0]["caption"], "NEW APPLICATION")
@@ -246,6 +247,7 @@ class ApplicantInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ids, [8201, 8202])
         payload = client.posts[0][1]
         import json
+        self.assertEqual(payload["data"]["protect_content"], "true")
         media = json.loads(payload["data"]["media"])
         self.assertEqual([item["type"] for item in media], ["document", "document"])
         self.assertEqual(media[0]["media"], "license-document")

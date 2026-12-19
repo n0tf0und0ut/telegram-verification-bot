@@ -67,7 +67,13 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
 
     def clean(self):
         with bot.db.transaction():
-            for table in ("sessions", "users", "review_evidence", "join_tasks"):
+            for table in (
+                "sessions",
+                "users",
+                "review_evidence",
+                "join_tasks",
+                "invite_links",
+            ):
                 bot.db.execute("DELETE FROM " + table + " WHERE user_id=?", (self.uid,))
             bot.db.execute(
                 "DELETE FROM deletion_tasks WHERE reason=?", (f"review:{self.uid}",)
@@ -181,3 +187,87 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(stage, expected)
                 self.assertNotIn("license_file", data)
             self.assertNotIn("dob", data)
+
+    async def test_refresh_checks_status_and_reuses_active_link(self):
+        q = SimpleNamespace(
+            from_user=SimpleNamespace(id=self.uid),
+            data="user:refreshinvite",
+            answer=AsyncMock(),
+        )
+        update = SimpleNamespace(callback_query=q)
+        with (
+            patch("bot.edit_query", AsyncMock()) as edit,
+            patch(
+                "bot._send_invitation_locked", AsyncMock(return_value="sent")
+            ) as send,
+        ):
+            await bot.dispatch_callback(update, None)
+            send.assert_not_awaited()
+            bot.set_user(self.uid, "approved")
+            bot.db.execute(
+                "INSERT INTO invite_links(user_id, invite_link, expires_at, updated_at, delivery_status) VALUES(?,?,?,?,?)",
+                (
+                    self.uid,
+                    "https://t.me/+synthetic",
+                    "2099-01-01T00:00:00+00:00",
+                    bot.now(),
+                    "sent",
+                ),
+            )
+            bot.db.commit()
+            await bot.dispatch_callback(update, None)
+            send.assert_not_awaited()
+            self.assertEqual(
+                edit.await_args.args[2].inline_keyboard[0][0].url,
+                "https://t.me/+synthetic",
+            )
+            bot.db.execute(
+                "UPDATE invite_links SET expires_at=? WHERE user_id=?",
+                ("2000-01-01T00:00:00+00:00", self.uid),
+            )
+            bot.db.commit()
+            await bot.dispatch_callback(update, None)
+            send.assert_awaited_once_with(None, self.uid, force=True)
+
+    async def test_diagnostics_and_bounded_retry(self):
+        import operations
+        from telegram.error import Forbidden
+
+        api = SimpleNamespace(
+            id=1,
+            get_chat_member=AsyncMock(
+                return_value=SimpleNamespace(
+                    can_invite_users=True, can_restrict_members=False
+                )
+            ),
+            decline_chat_join_request=AsyncMock(side_effect=Forbidden("synthetic")),
+        )
+        recovery.enqueue(bot.db, self.uid, bot.now())
+        for _ in range(2):
+            await recovery.deliver(
+                bot.db, api, bot.CHANNEL_ID, self.uid, bot.get_status
+            )
+        api.decline_chat_join_request.assert_awaited_once()
+        health, _ = await operations.status(bot.db, api, bot.CHANNEL_ID, True)
+        self.assertIn("Invitations · enabled", health)
+        self.assertIn("Removals · check permission", health)
+        issues, buttons = await operations.status(bot.db, api, bot.CHANNEL_ID, False)
+        self.assertIn("Join retries stopped", issues)
+        self.assertIn(
+            "admin:retryjoins",
+            [b.callback_data for row in buttons.inline_keyboard for b in row],
+        )
+
+    async def test_session_expiry_is_enforced_before_next_sweep(self):
+        bot.save_session(self.uid, "license", dict(dob="01/01/1990"))
+        bot.db.execute(
+            "UPDATE sessions SET updated_at=? WHERE user_id=?",
+            ("2000-01-01T00:00:00+00:00", self.uid),
+        )
+        bot.db.commit()
+        self.assertEqual(bot.get_session(self.uid), (None, {}))
+        self.assertIsNone(
+            bot.db.execute(
+                "SELECT * FROM sessions WHERE user_id=?", (self.uid,)
+            ).fetchone()
+        )
