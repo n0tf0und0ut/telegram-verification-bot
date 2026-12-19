@@ -7,7 +7,8 @@ import unittest
 class UploadInstructionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.source = (Path(__file__).parent / "bot.py").read_text(encoding="utf-8")
+        cls.source = "\n".join(Path(__file__).with_name(name + ".py").read_text(encoding="utf-8")
+            for name in ("bot", "applicant", "administration", "uploads", "operations", "invitations", "notifications", "moderation"))
 
     def test_id_gallery_instruction_is_used_for_initial_and_resumed_prompts(self):
         instruction = (

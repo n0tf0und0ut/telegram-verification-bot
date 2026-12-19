@@ -109,6 +109,8 @@ Required service configuration:
 3. Set the start command to `python bot.py`.
 4. Keep one production worker for this bot token.
 5. Set the following environment variables:
+   - `EVIDENCE_KEYS` (required runtime secret): a persistent 64-character random hexadecimal key. Generate once with `openssl rand -hex 32` in a secure environment. Store it in the secret manager and recovery escrow, never in Git or chat.
+   - `DEPLOY_COMMIT` (optional): deployed Git SHA for System status. Missing values display as unreported.
    - `BOT_TOKEN`: BotFather token.
    - `ADMIN_ID`: numeric Telegram user ID of the administrator.
    - `CHANNEL_ID`: numeric ID of the private community.
@@ -124,6 +126,7 @@ SQLite is supported only as an explicit local/test backend:
 ```sh
 export ALLOW_SQLITE=true
 export DB_PATH=verification.sqlite3
+export EVIDENCE_KEYS=...  # persistent 64 hex characters, never regenerate on restart
 export BOT_TOKEN=...
 export ADMIN_ID=...
 export CHANNEL_ID=...
@@ -188,7 +191,7 @@ Do not use real applicant identity documents for this smoke test. The bot checks
 - The GitHub Actions suite uses simulated Telegram interactions. A green CI run does not prove live Bot API permissions, message editing behavior, join-request admission, or EthioDeploy startup.
 - Age eligibility is calculated from the submitted DOB; identity-document authenticity and facial liveness are not independently verified.
 - The bot uses PostgreSQL for production persistence. SQLite is for local development and tests only.
-- The current application is intentionally compact, but most Telegram handlers and persistence operations remain in `bot.py`; the repository has not yet been decomposed into the full module boundaries described in the engineering brief.
+- The polling entry point binds applicant, uploads, administration, invitations, notifications, moderation and maintenance handlers to one worker runtime. Configuration, database, evidence protection, Telegram formatting, recovery and operational status live in separate modules.
 
 ## Environment variables
 
@@ -226,3 +229,16 @@ these settings outside deployment and do not bypass them to merge. Check
 administration access and logs separately from this code change; rotate the bot
 token through BotFather and update the host secret if real log exposure is
 confirmed. Never copy credentials or applicant evidence into a GitHub issue.
+
+
+## Upgrade and operation
+
+Before switching workers, stop the old version and take a restricted backup. Set EVIDENCE_KEYS before starting this version. Both the SQLite development entry point and PostgreSQL worker require it. Startup under the worker lock seals legacy session JSON, review DOBs and Telegram media references with AES-256-GCM, binding each field to its account. It does not encrypt Telegram copies, invite URLs, profile data or provider backups. Old database snapshots may still include plaintext. Never start an older plaintext worker against a migrated database. Roll back with a compatible backup while the worker is stopped.
+
+To rotate, set EVIDENCE_KEYS to the new key followed by a comma and the previous key. Restart once to authenticate and reseal all current records. Verify the worker started, then remove the previous key from the worker and restart. Escrow old keys for the lifetime of any corresponding encrypted backups. Authentication failure aborts the migration transaction. Restore the correct keys instead of deleting records. After an offline SQLite import, start the new worker before allowing access.
+
+Each new submission has a random review identifier. For pre-upgrade albums use Review queue to open fresh controls. A missing, expired, superseded or ineligible record cannot be approved. The review deadline uses the original evidence timestamp even if an album is restored. Session expiry is based on inactivity. Applicants can correct DOB or replace the ID before sending a selfie. After submission use Withdraw request while pending. Approved applicants can reopen the bot to refresh expired invitations. Manual delivery remains under admin control.
+
+System status checks channel permissions, version, storage and overdue records. Delivery issues shows operational queues. Join decisions are persisted before calling Telegram, rechecked against current status and retried with backoff up to six attempts. Check permissions and actual channel state before retrying stopped joins. A lost Telegram response can leave an already processed request in the queue. The worker checks joins every 30 seconds and runs isolated privacy and notification jobs every 15 minutes. Review albums request Telegram content protection. This does not prevent all copies.
+
+Run `python -m unittest` using isolated test storage. For PostgreSQL set DATABASE_URL only to a disposable test database. Never point tests at production. After rollout use synthetic fixtures to verify both upload formats, approval, denial, withdrawal, expired invitation refresh, revocation, and restart recovery in a private test channel.

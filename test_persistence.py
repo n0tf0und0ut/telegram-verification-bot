@@ -15,6 +15,7 @@ from telegram.error import BadRequest, TelegramError
 
 # Isolate the bot's module-level SQLite connection from any real deployment data.
 _TEST_DIR = tempfile.TemporaryDirectory()
+os.environ.setdefault("EVIDENCE_KEYS", os.urandom(32).hex())
 os.environ.setdefault("BOT_TOKEN", "123456:TEST_TOKEN")
 os.environ.setdefault("ADMIN_ID", "10001")
 os.environ.setdefault("CHANNEL_ID", "-1001234567890")
@@ -303,6 +304,10 @@ class PersistentWorkflowTests(unittest.TestCase):
 
         stage, payload = (row["stage"], row["payload"]) if isinstance(row, dict) else row
         self.assertEqual(stage, "selfie")
+        from bot import vault
+        self.assertNotIn("2000-01-02", payload)
+        self.assertNotIn("file-id", payload)
+        payload = vault.open(f"payload:{user_id}", payload)
         self.assertIn('"dob": "2000-01-02"', payload)
         self.assertIn('"license_file_id": "file-id"', payload)
         clear_session(user_id)
@@ -1106,7 +1111,8 @@ class ButtonEndToEndTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
 
     def test_every_declared_inline_button_action_has_a_callback_branch(self):
-        source = Path(__file__).with_name("bot.py").read_text(encoding="utf-8")
+        source = "\n".join(Path(__file__).with_name(name + ".py").read_text(encoding="utf-8")
+            for name in ("bot", "applicant", "administration", "uploads", "operations", "invitations", "notifications", "moderation"))
         declared = set(__import__("re").findall(
             r"""callback_data\s*=\s*f?['"](?:user|admin):([a-z_]+)""", source
         ))
@@ -2346,12 +2352,12 @@ class ReviewEvidenceRetentionTests(unittest.IsolatedAsyncioTestCase):
         set_user(uid, "pending", [99301])
         db.execute("UPDATE users SET keep_review=1 WHERE user_id=?", (uid,))
         db.commit()
-        set_review_evidence(uid, "01/01/2000", (
+        case = set_review_evidence(uid, "01/01/2000", (
             {"kind": "photo", "file_id": "retention-license"},
             {"kind": "photo", "file_id": "retention-selfie"},
         ))
         query = SimpleNamespace(
-            data=f"admin:reject:{uid}",
+            data=f"admin:reject:{uid}:{case}",
             from_user=SimpleNamespace(id=ADMIN_ID),
             message=SimpleNamespace(
                 message_id=99301,

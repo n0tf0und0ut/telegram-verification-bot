@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from telegram.error import TelegramError
 
+os.environ.setdefault("EVIDENCE_KEYS", os.urandom(32).hex())
 # test_persistence.py initializes the shared isolated SQLite database first.
 from bot import (
     ADMIN_ID, db, record_profile, track_chat_message, set_setting,
@@ -421,6 +422,8 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
         from bot import admin_callback
         applicant = 880031
         set_user(applicant, "pending")
+        from bot import set_review_evidence
+        case = set_review_evidence(applicant, "01/01/2000", [{"kind":"photo", "file_id":key} for key in ("id", "face")])
         set_setting(f"ui_message:{ADMIN_ID}:home", "983")
         query = SimpleNamespace(
             from_user=SimpleNamespace(id=ADMIN_ID),
@@ -432,7 +435,7 @@ class NameBasedAdminTests(unittest.IsolatedAsyncioTestCase):
              patch("bot.send_invitation", new=AsyncMock(return_value="sent")), \
              patch("bot.upsert_admin_dashboard", new=AsyncMock(return_value=983)) as dashboard, \
              patch("bot.send_ui_message", new=AsyncMock()) as send:
-            await admin_callback(query, context, "approve", ["admin", "approve", str(applicant)])
+            await admin_callback(query, context, "approve", ["admin", "approve", str(applicant), case])
         dashboard.assert_awaited_once()
         self.assertEqual(dashboard.await_args.args[0], ADMIN_ID)
         self.assertIn("APPROVED", dashboard.await_args.args[1])

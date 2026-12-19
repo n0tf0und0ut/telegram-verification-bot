@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
+os.environ.setdefault("EVIDENCE_KEYS", os.urandom(32).hex())
 os.environ.setdefault("BOT_TOKEN", "123456:TEST_TOKEN")
 os.environ.setdefault("ADMIN_ID", "1")
 os.environ.setdefault("CHANNEL_ID", "-1001")
