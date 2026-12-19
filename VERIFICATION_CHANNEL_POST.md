@@ -1,17 +1,20 @@
-🚏 THE BUS STOP
+# Direct bot onboarding · 21+
 
-PRIVATE COMMUNITY · 18+
+THE BUS STOP
 
-Welcome to The Bus Stop.
-Access is restricted to adults aged 18 and over.
+Access is limited to adults aged 21 or older.
 
-BEFORE YOU BEGIN, HAVE READY:
-• Your date of birth
-• The front of your driver's license
-• A selfie
+Open the private verification bot from the community administrator's direct link.
+Tap **Start verification** for a new application or **Continue verification** to
+resume one. You'll need your date of birth, the front of your driver's license,
+and a selfie. The administrator reviews them manually.
 
-Complete the process privately through our verification bot.
+Do not post documents in a channel or group. Review the privacy notice before
+submitting. Use **Withdraw request** while an application is pending. For other
+removal requests, contact the community administrator privately; don't send your
+ID again.
 
-Do not post identification or personal information in this channel.
-
-[Inline button: START VERIFICATION → https://t.me/YOUR_BOT_USERNAME?start=verify]
+**Publishing note for the administrator:** Use the plain bot link
+`https://t.me/YOUR_BOT_USERNAME`, with the actual bot username. Do not publish
+`?start=verify` as the general entry link: that starts a fresh application and
+does not resume an existing draft.

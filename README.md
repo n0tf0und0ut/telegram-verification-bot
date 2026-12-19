@@ -28,9 +28,16 @@ Images may be sent as photos or as image documents. Accepted document formats ar
 
 ## Privacy and retention
 
+The bot explains the document requirements, the 24-hour expiry, withdrawal,
+and Telegram's deletion limit before applicants consent. Production operators
+must provide a private way for applicants to reach the administrator for
+remaining-data removal requests; never ask applicants to resend their ID or
+discuss it in a group. Use a plain direct bot link for onboarding so returning
+applicants can resume rather than restart. See [21+ onboarding copy](VERIFICATION_CHANNEL_POST.md).
+
 - The administrator manually reviews the submitted date of birth, license image, and selfie. The bot does not authenticate license security features, verify the issuing authority, or perform facial liveness checks.
 - DOB and Telegram file identifiers are held in the in-progress session and, while an application is pending, in the restricted review-evidence record needed to reconstruct the administrator review album. Abandoned sessions expire after **24 hours**; submitted, cancelled, and withdrawn sessions are cleared immediately.
-- Pending applications expire after **24 hours**, not 30 days, so the bot has time to attempt review-message deletion within Telegram's private-chat deletion window. Telegram does not permit deletion of messages older than 48 hours; if the worker is offline beyond that limit, the bot cannot guarantee removal of the administrator's Telegram copy. When an applicant's own old ID/selfie upload cannot be deleted, the bot tells that applicant to delete the message manually. Database cleanup cannot erase Telegram copies, screenshots, downloads, or backups.
+- Pending applications expire after **24 hours**, not 30 days, so the bot has time to attempt review-message deletion within Telegram's private-chat deletion window. [Telegram limits bot-side message deletion to 48 hours](https://core.telegram.org/bots/api#deletemessage); if the worker is offline beyond that limit, the bot cannot guarantee removal of the administrator's Telegram copy. When an applicant's own old ID/selfie upload cannot be deleted, the bot tells that applicant to delete the message manually. Database cleanup cannot erase Telegram copies, screenshots, downloads, or backups.
 - Review messages and stored review evidence are deleted after every approve/reject decision; there is no indefinite retention override. Applicant-submitted DOB and image messages are deleted where Telegram permits. If Telegram's deletion window has passed, the applicant is told to remove their own old upload manually.
 - Failed Telegram deletions are written to a durable retry queue. Due tasks are retried on startup and every 15 minutes with exponential backoff, up to 12 automatic attempts. Telegram's 48-hour limit is treated as a permanent bot-side failure; the administrator must manually delete the review message from the private bot chat and acknowledge that action in the cleanup screen before the affected revoked account can reapply.
 - A worker crash in the narrow interval after Telegram accepts a review album but before the database records its message IDs cannot be made atomic with Telegram's API. The bot recovers the evidence into the review queue, alerts the administrator, and includes a Case ID in every review album so any orphaned duplicate can be located and manually deleted. This is an explicit operational recovery step, not a claim that Telegram media can always be automatically reconciled.
@@ -205,3 +212,17 @@ python -m py_compile bot.py age_check.py admission.py
 ```
 
 CI runs the suite against both SQLite and PostgreSQL.
+
+## Dependency and merge checks
+
+The default install uses `requirements.lock` as constraints for the supported
+Python 3.12 runtime. Update the reviewed constraints as part of a dependency
+change and rerun both SQLite and PostgreSQL suites against disposable databases.
+A green unit suite does not validate behavior against a live Telegram bot.
+
+Recommended repository-owner controls: protect `main` with pull requests,
+resolved review conversations, and the SQLite and PostgreSQL test checks. Keep
+these settings outside deployment and do not bypass them to merge. Check
+administration access and logs separately from this code change; rotate the bot
+token through BotFather and update the host secret if real log exposure is
+confirmed. Never copy credentials or applicant evidence into a GitHub issue.
