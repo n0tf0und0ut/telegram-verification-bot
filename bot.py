@@ -5,6 +5,7 @@ import logging
 from html import escape
 from html.parser import HTMLParser
 import os
+import re
 import sqlite3
 import httpx
 from datetime import date, datetime, timedelta, timezone
@@ -12,7 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import Defaults
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application, CallbackQueryHandler, ChatJoinRequestHandler, ChatMemberHandler,
     CommandHandler, ContextTypes, MessageHandler, filters,
@@ -29,8 +30,32 @@ community_today(COMMUNITY_TIMEZONE)
 DATABASE_URL = os.environ.get("DATABASE_URL")
 DB_PATH = os.environ.get("DB_PATH", "verification.sqlite3")
 
+def redact_log_text(message):
+    for credential in (TOKEN, DATABASE_URL):
+        if credential:
+            message = message.replace(credential, "[redacted]")
+    return re.sub(r"https?://api\.telegram\.org/(?:file/)?bot[^\s\"'<>]+",
+                  "[redacted Telegram URL]", message, flags=re.IGNORECASE)
+
+
+class SafeLogFilter(logging.Filter):
+    def filter(self, record):
+        # Never render exception chains: their URLs or payloads can contain secrets.
+        message = record.getMessage()
+        if record.exc_info and record.exc_info[0]:
+            message += f" ({record.exc_info[0].__name__})"
+        record.msg, record.args = redact_log_text(message), ()
+        record.exc_info = record.exc_text = record.stack_info = None
+        return True
+
+
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
+log.addFilter(SafeLogFilter())
+for transport_logger in ("httpx", "httpcore"):
+    logging.getLogger(transport_logger).setLevel(logging.WARNING)
+for handler in logging.getLogger().handlers:
+    handler.addFilter(SafeLogFilter())
 
 API_CLIENT = None
 ACCOUNT_ACTION_LOCK = None
@@ -45,6 +70,38 @@ def local_community_date():
     return community_today(COMMUNITY_TIMEZONE)
 
 
+_SAFE_TELEGRAM_ERRORS = (
+    "message to delete not found", "message to edit not found", "message not found",
+    "message is not modified", "message can't be edited",
+    "bot can't initiate conversation with a user", "bot was blocked by the user",
+    "user is deactivated", "chat not found", "bot can't send messages to bots",
+)
+
+
+def telegram_result(data, status=None):
+    """Surface stable Telegram categories without propagating response content."""
+    if not isinstance(data, dict):
+        raise TelegramError("Telegram API request failed: invalid response")
+    if data.get("ok") is True and (status is None or 200 <= status < 300):
+        return data.get("result")
+    code = data.get("error_code", status)
+    if code == 403 or status == 403:
+        raise Forbidden("Forbidden: Telegram denied delivery")
+    description = data.get("description")
+    description = description.lower() if isinstance(description, str) else ""
+    if code == 400 or status == 400:
+        if "48 hours" in description or "48-hour" in description:
+            raise BadRequest("Message can't be deleted after 48 hours")
+        label = next((part for part in _SAFE_TELEGRAM_ERRORS if part in description), None)
+        raise BadRequest(label or "Telegram rejected request")
+    if code == 429 or status == 429:
+        raise TelegramError("Telegram rate limit")
+    if code == 401 or status == 401:
+        raise TelegramError("Telegram rejected authentication")
+    # A server/intermediary failure may occur after a POST was accepted.
+    raise TelegramError("Telegram API request failed: unconfirmed response")
+
+
 async def telegram_api(method, payload):
     """Call Bot API methods added after the pinned PTB model, including Rich Messages."""
     global API_CLIENT
@@ -56,10 +113,8 @@ async def telegram_api(method, payload):
         )
         data = response.json()
     except (httpx.HTTPError, ValueError) as exc:
-        raise TelegramError(f"Telegram API request failed: {type(exc).__name__}") from exc
-    if not data.get("ok"):
-        raise TelegramError(data.get("description", f"Telegram API {method} failed"))
-    return data.get("result")
+        raise TelegramError(f"Telegram API request failed: {type(exc).__name__}") from None
+    return telegram_result(data, getattr(response, "status_code", None))
 
 
 def rich_reply_markup(markup):
@@ -257,16 +312,13 @@ async def send_review_album(chat_id, assets, caption, caption_entities, reply_ma
                 data={"chat_id": str(chat_id), "media": json.dumps(media)},
                 files=files,
             )
-            response.raise_for_status()
             data = response.json()
         except (httpx.HTTPError, ValueError) as exc:
             # HTTPX exceptions may contain the token-bearing request URL.
             raise TelegramError(
                 f"Telegram media-group upload failed: {type(exc).__name__}"
             ) from None
-        if not data.get("ok"):
-            raise TelegramError(data.get("description", "Telegram sendMediaGroup failed"))
-        messages = data.get("result", [])
+        messages = telegram_result(data, getattr(response, "status_code", None))
     else:
         messages = await telegram_api("sendMediaGroup", {"chat_id": chat_id, "media": media})
     if not messages or len(messages) != len(assets):
@@ -677,22 +729,69 @@ def clear_review_evidence(uid):
     db.commit()
 
 
+def queue_terminal_evidence_cleanup(uid, *, clear_applicant_session=True):
+    """Record every known review deletion and purge local evidence; caller owns the transaction."""
+    row = db.execute("SELECT review_message_ids FROM users WHERE user_id=?", (uid,)).fetchone()
+    try:
+        parsed = json.loads(row["review_message_ids"] or "[]") if row else []
+        message_ids = parsed if isinstance(parsed, list) else []
+    except (TypeError, json.JSONDecodeError):
+        message_ids = []
+    stamp = now()
+    for message_id in message_ids:
+        if type(message_id) is not int or message_id <= 0:
+            continue
+        db.execute(
+            "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO UPDATE SET reason=excluded.reason",
+            (ADMIN_ID, message_id, f"review:{uid}", stamp, stamp),
+        )
+    db.execute("DELETE FROM review_evidence WHERE user_id=?", (uid,))
+    if clear_applicant_session:
+        db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+
+
+def reconcile_terminal_review_evidence():
+    """Recover cleanup missed by pre-outbox account decisions, without touching active cases."""
+    rows = db.execute(
+        "SELECT user_id FROM users WHERE status NOT IN ('pending','submitting') "
+        "AND (review_message_ids NOT IN ('[]','') OR user_id IN (SELECT user_id FROM review_evidence)) "
+        "UNION SELECT e.user_id FROM review_evidence e "
+        "WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.user_id=e.user_id)"
+    ).fetchall()
+    for row in rows:
+        uid = row["user_id"]
+        with db.transaction():
+            current = db.execute("SELECT status FROM users WHERE user_id=?", (uid,)).fetchone()
+            if current and current["status"] in ("pending", "submitting"):
+                continue
+            # An expired or withdrawn applicant may already be drafting a new case.
+            queue_terminal_evidence_cleanup(
+                uid, clear_applicant_session=bool(current and current["status"] in
+                    ("approved", "rejected", "banned", "revoked", "unbanning")),
+            )
+
+
 def transition_user(uid, expected_status, new_status, review_ids=None):
     """Compare-and-set a workflow state; stale or duplicate actions cannot win."""
-    if review_ids is None:
-        cursor = db.execute(
-            "UPDATE users SET status=?,dob=NULL,updated_at=? WHERE user_id=? AND status=?",
-            (new_status, now(), uid, expected_status),
-        )
-    else:
-        cursor = db.execute(
-            "UPDATE users SET status=?,dob=NULL,review_message_ids=?,updated_at=? "
-            "WHERE user_id=? AND status=?",
-            (new_status, json.dumps(review_ids), now(), uid, expected_status),
-        )
-    db.commit()
-    return cursor.rowcount == 1
-
+    with db.transaction():
+        if review_ids is None:
+            cursor = db.execute(
+                "UPDATE users SET status=?,dob=NULL,updated_at=? WHERE user_id=? AND status=?",
+                (new_status, now(), uid, expected_status),
+            )
+        else:
+            cursor = db.execute(
+                "UPDATE users SET status=?,dob=NULL,review_message_ids=?,updated_at=? "
+                "WHERE user_id=? AND status=?",
+                (new_status, json.dumps(review_ids), now(), uid, expected_status),
+            )
+        if cursor.rowcount != 1:
+            return False
+        if (expected_status == "pending" and new_status in ("approved", "rejected", "expired", "new")
+                or expected_status == "submitting" and new_status == "new"):
+            queue_terminal_evidence_cleanup(uid)
+    return True
 
 def audit(actor_id, target_id, event, detail=None):
     db.execute("INSERT INTO audit_events(actor_id,target_id,event,detail,created_at) VALUES(?,?,?,?,?)",
@@ -893,17 +992,20 @@ async def retry_community_removals(context, limit=50, only_user_id=None):
             except TelegramError as exc:
                 error = exc
 
-            if succeeded and invite_revoked and (
-                (action == "unban" and current_status in ("unbanning", "revoked"))
-                or (action == "direct_remove" and current_status == "unbanning")
-            ):
-                db.execute(
-                    "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',keep_review=0,updated_at=?,source='unbanned' WHERE user_id=? AND status IN ('unbanning','revoked')",
-                    (now(), uid),
-                )
-                db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+            with db.transaction():
+                if succeeded and invite_revoked and (
+                    (action == "unban" and current_status in ("unbanning", "revoked"))
+                    or (action == "direct_remove" and current_status == "unbanning")
+                ):
+                    db.execute(
+                        "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',keep_review=0,updated_at=?,source='unbanned' WHERE user_id=? AND status IN ('unbanning','revoked')",
+                        (now(), uid),
+                    )
+                    db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                    queue_user_status_notice(uid, "reinstated")
+                if succeeded and invite_revoked:
+                    db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
             if succeeded and invite_revoked:
-                db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (uid,))
                 if action == "direct_remove":
                     audit(ADMIN_ID, uid, "unauthorized_direct_join_removed")
             else:
@@ -929,7 +1031,7 @@ async def retry_community_removals(context, limit=50, only_user_id=None):
                     except TelegramError:
                         log.exception("Could not alert administrator about failed %s for %s", action, uid)
             db.commit()
-            if succeeded and invite_revoked and action == "unban" and get_status(uid) == "new":
+            if succeeded and invite_revoked and action in ("unban", "direct_remove") and get_status(uid) == "new":
                 await deliver_user_status_notice(uid, "reinstated")
 
     # Sweep eligible revoked users as well as the task just retried. This also
@@ -1102,7 +1204,7 @@ async def disable_message_keyboard(chat_id, message_id):
                 or "message not found" in lowered
                 or "message can't be edited" in lowered):
             return False
-        raise TelegramError("Could not safely disable the previous dashboard keyboard.") from None
+        raise
 
 
 async def upsert_ui_message(chat_id, uid, purpose, html, reply_markup=None):
@@ -1206,12 +1308,21 @@ def is_permanent_status_notice_delivery_error(exc):
     """Return true for Telegram rejections that cannot succeed without user action."""
     message = str(exc).strip().lower()
     return (
-        message.startswith("forbidden")
+        isinstance(exc, Forbidden)
+        or message.startswith("forbidden")
         or "bot can't initiate conversation with a user" in message
         or "bot was blocked by the user" in message
         or "user is deactivated" in message
         or "chat not found" in message
         or "bot can't send messages to bots" in message
+    )
+
+
+def queue_user_status_notice(uid, status):
+    """Queue within the caller's status-transition transaction; never commit here."""
+    db.execute(
+        "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING",
+        (f"user_status_notice:{uid}:{status}", "pending"),
     )
 
 
@@ -1523,6 +1634,12 @@ def consent_text():
         "<li>The front of your driver's license</li>"
         "<li>A selfie showing your face</li></ul>"
         "<p>Your materials go directly to the administrator for manual review.</p>"
+        "<p>Unfinished and pending applications expire after 24 hours. After a decision or withdrawal, "
+        "the bot removes stored application evidence and requests deletion of the Telegram messages.</p>"
+        "<p>Telegram limits bot-side deletion to 48 hours. Delete older uploads from this chat yourself. "
+        "Removal cannot erase screenshots, saved copies, or provider backups.</p>"
+        "<p>Use Withdraw request while pending. For other removal requests, contact the community administrator privately "
+        "through the same contact that gave you this bot link. Do not send your ID again.</p>"
         "<footer>Continue only if you agree to submit these materials.</footer>"
     )
 
@@ -1707,32 +1824,7 @@ async def delete_review_messages(context, uid):
 
 def claim_expiration_and_queue_cleanup(uid):
     """Atomically claim expiry and persist all review deletions before any API call."""
-    with db.transaction():
-        row = db.execute(
-            "SELECT review_message_ids FROM users WHERE user_id=? AND status='pending'",
-            (uid,),
-        ).fetchone()
-        if not row:
-            return False
-        cursor = db.execute(
-            "UPDATE users SET status='expired',dob=NULL,updated_at=? "
-            "WHERE user_id=? AND status='pending'",
-            (now(), uid),
-        )
-        if cursor.rowcount != 1:
-            return False
-        try:
-            message_ids = json.loads(row["review_message_ids"] or "[]")
-        except (TypeError, json.JSONDecodeError):
-            message_ids = []
-        for message_id in message_ids:
-            db.execute(
-                "INSERT INTO deletion_tasks(chat_id,message_id,reason,created_at,next_attempt_at) "
-                "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO NOTHING",
-                (ADMIN_ID, message_id, f"review:{uid}", now(), now()),
-            )
-        db.execute("DELETE FROM review_evidence WHERE user_id=?", (uid,))
-    return True
+    return transition_user(uid, "pending", "expired")
 
 
 async def restore_review_evidence(context, uid):
@@ -2325,7 +2417,6 @@ async def admin_callback(q, context, action, parts):
         # Claim the decision before external side effects; duplicate taps cannot
         # overwrite the decision or trigger a second invitation.
         await delete_review_messages(context, applicant)
-        clear_review_evidence(applicant)
         audit(uid, applicant, status)
         if status == "approved":
             delivery = await send_invitation(context, applicant)
@@ -2933,11 +3024,11 @@ async def ban_account(context, target_id, actor_id=ADMIN_ID):
         if not has_interacted_with_bot(target_id):
             raise ValueError("Cannot ban an account that has never interacted with the bot.")
         previous_status = get_status(target_id)
-        if previous_status != "banned":
-            db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:banned",))
-        db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:reinstated",))
-        db.commit()
         with db.transaction():
+            if previous_status != "banned":
+                db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:banned",))
+            db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:reinstated",))
+            queue_user_status_notice(target_id, "banned")
             db.execute(
                 "INSERT INTO users(user_id,status,dob,updated_at,review_message_ids,keep_review,source) "
                 "VALUES(?,'banned',NULL,?,'[]',0,'admin_ban') "
@@ -2949,9 +3040,7 @@ async def ban_account(context, target_id, actor_id=ADMIN_ID):
                 "VALUES(?,0,?,?,'ban') ON CONFLICT(user_id) DO UPDATE SET attempts=0,last_error=NULL,next_attempt_at=excluded.next_attempt_at,action='ban'",
                 (target_id, now(), now()),
             )
-            # A permanent ban also invalidates any in-progress applicant payload.
-            db.execute("DELETE FROM sessions WHERE user_id=?", (target_id,))
-            db.execute("DELETE FROM review_evidence WHERE user_id=?", (target_id,))
+            queue_terminal_evidence_cleanup(target_id)
         await delete_review_messages(context, target_id)
         invite = db.execute("SELECT invite_link FROM invite_links WHERE user_id=?", (target_id,)).fetchone()
         invite_revoked = invite is None
@@ -2996,12 +3085,10 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
     async with account_action_lock():
         if get_status(target_id) != "banned":
             return False
-        db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:reinstated",))
-        db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:banned",))
-        db.commit()
-        # Keep admission closed while Telegram processes the unban. Once the
-        # unban succeeds, reset the account to a clean new-applicant state.
+        # Keep admission closed until Telegram completes the unban.
         with db.transaction():
+            db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:reinstated",))
+            db.execute("DELETE FROM settings WHERE key=?", (f"user_status_notice:{target_id}:banned",))
             db.execute(
                 "UPDATE users SET status='unbanning',dob=NULL,updated_at=?,source='unbanning' WHERE user_id=? AND status='banned'",
                 (now(), target_id),
@@ -3025,19 +3112,20 @@ async def unban_account(context, target_id, actor_id=ADMIN_ID):
                 except TelegramError:
                     invite_revoked = False
                     log.warning("Unbanned account %s still has an invitation awaiting revocation", target_id)
-            if invite_revoked:
-                db.execute(
-                    "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',keep_review=0,updated_at=?,source='unbanned' WHERE user_id=? AND status='unbanning'",
-                    (now(), target_id),
-                )
-            if invite_revoked:
-                db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
-            else:
-                db.execute(
-                    "UPDATE community_removal_tasks SET attempts=1,last_error='InviteRevocationPending',next_attempt_at=? WHERE user_id=?",
-                    ((datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(), target_id),
-                )
-            db.commit()
+            with db.transaction():
+                if invite_revoked:
+                    db.execute(
+                        "UPDATE users SET status='new',dob=NULL,review_message_ids='[]',keep_review=0,updated_at=?,source='unbanned' WHERE user_id=? AND status='unbanning'",
+                        (now(), target_id),
+                    )
+                if invite_revoked:
+                    queue_user_status_notice(target_id, "reinstated")
+                    db.execute("DELETE FROM community_removal_tasks WHERE user_id=?", (target_id,))
+                else:
+                    db.execute(
+                        "UPDATE community_removal_tasks SET attempts=1,last_error='InviteRevocationPending',next_attempt_at=? WHERE user_id=?",
+                        ((datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(), target_id),
+                    )
         except TelegramError as exc:
             task = db.execute("SELECT attempts FROM community_removal_tasks WHERE user_id=?", (target_id,)).fetchone()
             attempts = (task["attempts"] if task else 0) + 1
@@ -3092,6 +3180,7 @@ async def process_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fil
     if is_admin(uid):
         return
 
+    enqueue_deletion(uid, update.message.message_id, "applicant_identity_upload")
     await delete_message_tracked(context, uid, update.message.message_id, "applicant_identity_upload")
 
     async with submission_lock(uid):
@@ -3298,6 +3387,8 @@ async def startup_maintenance(app):
     pending_expired = await expire_pending_applications(app)
     if expired or pending_expired:
         log.info("Expired %s abandoned sessions and %s stale applications.", expired, pending_expired)
+    async with account_action_lock():
+        reconcile_terminal_review_evidence()
     await retry_deletions(app)
     await retry_community_removals(app)
     await retry_pending_user_status_notices()
